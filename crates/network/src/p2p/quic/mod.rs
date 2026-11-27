@@ -37,6 +37,7 @@ pub fn create_endpoint(server_config: Option<Arc<ServerConfig>>) -> Result<Endpo
 /// makes quiet connections self-sustaining.
 fn transport_config(congestion: &TolerantCubicConfig) -> Arc<quinn_proto::TransportConfig> {
     let mut tc = quinn_proto::TransportConfig::default();
+    //tc.initial_rtt(Duration::from_millis(100));
     tc.max_idle_timeout(Some(quinn_proto::IdleTimeout::try_from(IDLE_TIMEOUT).unwrap()));
     tc.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
     tc.receive_window(CONNECTION_RECEIVE_WINDOW);
