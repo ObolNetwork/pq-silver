@@ -632,6 +632,7 @@ impl Peer {
                 rx_datagrams: stats.udp_rx.datagrams,
                 tx_datagrams: stats.udp_tx.datagrams,
                 cwnd,
+                send_window: send_window(cwnd),
                 streams: self.streams.len() as u64,
                 inbound: self.connection.side() == Side::Server,
             }
