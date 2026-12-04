@@ -91,7 +91,9 @@ impl Duties {
                 self.sign_payload_attestations(id, &data, signs)
             }
             BeaconEvent::Accepted { id, request } => self.on_answered(id, request, true, signs),
-            BeaconEvent::Failed { id, request } => self.on_failed(id, request, slot, signs),
+            BeaconEvent::Failed { id, request, transient: _transient } => {
+                self.on_failed(id, request, slot, signs)
+            }
             BeaconEvent::NoContent { id, request } => match request {
                 BeaconRequest::AttestationData => self.attestations.on_no_data(id),
                 BeaconRequest::PayloadAttestationData => self.payload_attestations.on_no_data(id),
