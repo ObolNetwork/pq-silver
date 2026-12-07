@@ -305,6 +305,24 @@ mod tests {
         *,
     };
 
+    #[test]
+    fn empty_commitment_lists_are_recognized_across_block_layouts() {
+        for (layout, block) in [
+            (SignedBlockLayout::Fulu, block_bytes(1, [0; 32])),
+            (SignedBlockLayout::Gloas, gloas_block_bytes(GLOAS_FORK_SLOT, &[])),
+            (SignedBlockLayout::Pq, pq_chain_block(32, [0; 32], &[])),
+        ] {
+            let mut spec = (*fixtures::spec()).clone();
+            if layout == SignedBlockLayout::Pq {
+                spec.pq_fork_epoch = 0;
+            }
+            assert_eq!(
+                PayloadFacts::at_slot(&block, layout.slot(&block), &spec).has_blobs,
+                Some(false)
+            );
+        }
+    }
+
     /// A builder that never revealed its payload left no envelope and no
     /// columns behind. The child's bid builds on the last revealed payload, so
     /// it is what says which. Without a child the payload is taken as revealed.
