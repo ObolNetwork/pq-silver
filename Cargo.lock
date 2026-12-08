@@ -2828,7 +2828,7 @@ dependencies = [
 [[package]]
 name = "keccak256"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.3#30aca5341476737441f6b6a1e943269ffa44d936"
 
 [[package]]
 name = "kv-log-macro"
@@ -2854,7 +2854,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 [[package]]
 name = "lean_xmss"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.3#30aca5341476737441f6b6a1e943269ffa44d936"
 dependencies = [
  "keccak256",
 ]
