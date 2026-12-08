@@ -47,6 +47,7 @@ use crate::{
         exit_pool::ExitPool,
         fork_data_roots::ForkDataRoots,
         gossip::BatchedVote,
+        parked_slashings::ParkedSlashings,
         payload_attestation_pool::PayloadAttestationPool,
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
@@ -80,6 +81,7 @@ mod fork_choice;
 mod fork_data_roots;
 mod gossip;
 mod orphan_pool;
+mod parked_slashings;
 mod payload_attestation_pool;
 mod payload_attributes;
 mod payload_execution_requests;
@@ -311,6 +313,7 @@ pub struct BeaconStateTile {
     sig_batch: bls::SigBatch,
     pending_blocks: PendingBlocks,
     /// Gloas: payload envelopes seen before their block entered fork choice.
+    parked_slashings: ParkedSlashings,
     pending_envelopes: PendingEnvelopes,
     /// Signature → block root.
     el_rejected_envelopes: FxHashMap<B256, B256>,
@@ -429,6 +432,7 @@ impl BeaconStateTile {
             stf_scratch: stf::StfScratch::new(val_cap),
             sig_batch: bls::SigBatch::new(),
             pending_blocks: PendingBlocks::new(&syncing.pending),
+            parked_slashings: ParkedSlashings::default(),
             pending_envelopes: PendingEnvelopes::new(syncing.pending.max_dc),
             el_rejected_envelopes: FxHashMap::default(),
             envelope_arrivals: EnvelopeArrivals::default(),
@@ -1071,6 +1075,7 @@ impl BeaconStateTile {
 
     fn syncing_loop(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         self.consume_shared(adapter);
+        self.drop_parked_pq_slashings();
 
         adapter.consume(|m: NewGossipMsg, producers| {
             if m.topic == GossipTopic::BeaconBlock &&
@@ -1195,6 +1200,9 @@ impl BeaconStateTile {
         adapter.consume(|m: NewGossipMsg, producers| self.on_gossip(m, producers));
         self.flush_votes(&mut adapter.producers);
         self.flush_aggregates(&mut adapter.producers);
+        if self.verify_parked_pq_slashing(&mut adapter.producers) {
+            adapter.mark_work();
+        }
         self.publish_slashings(&mut adapter.producers);
         self.reader.free();
 
@@ -1223,6 +1231,13 @@ impl BeaconStateTile {
             _ => self.flush_aggregates(producers),
         }
         self.flush_votes(producers);
+        if m.domain.format() == silver_common::ForkName::Pq &&
+            m.topic == GossipTopic::AttesterSlashing &&
+            m.stream_id != silver_common::LOCAL_GOSSIP_STREAM_ID
+        {
+            self.park_pq_slashing(m, producers);
+            return;
+        }
         self.handle_gossip(m.ssz, m, false, producers);
     }
 

@@ -48,6 +48,7 @@ use super::{
     attestation_pool::{InsertOutcome, Participants},
     block::lookahead_proposer,
     fork_data_roots::ForkDataRoots,
+    parked_slashings::ParkedSlashing,
     payload_execution_requests::requests_layout_at,
     pending_blocks::{BlockArrival, BlockBlocker},
     pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
@@ -2770,6 +2771,40 @@ impl BeaconStateTile {
         self.seen_bls_changes.mark(vi);
         self.bls_change_pool.insert(buf);
         Feedback::Accept
+    }
+
+    pub(super) fn park_pq_slashing(&mut self, m: NewGossipMsg, producers: &mut Producers) {
+        let pin = self.reader.acquire_in::<PersistCaches>(m.ssz);
+        let Ok((data, _)) = pin.buffer() else { return };
+        let checked = self.precheck_pq_gossip(m.topic, data);
+        match checked {
+            Ok(()) => {
+                if let Some(dropped) = self.parked_slashings.park(ParkedSlashing { msg: m, pin }) {
+                    dropped.log_lost("queue full");
+                }
+            }
+            Err(Feedback::Reject { reason, .. }) => self.reject_gossip(&m, data, reason, producers),
+            Err(feedback) => Self::local_verdict(&m, feedback, producers),
+        }
+    }
+
+    pub(super) fn verify_parked_pq_slashing(&mut self, producers: &mut Producers) -> bool {
+        let Some(slashing) = self.parked_slashings.pop_front() else { return false };
+        let m = slashing.msg;
+        let Ok((data, _)) = slashing.pin.buffer() else {
+            slashing.log_lost("unreadable");
+            return true;
+        };
+        if self.precheck_pq_gossip(m.topic, data).is_ok() {
+            self.handle_pinned_gossip(slashing.pin, m, false, producers);
+        }
+        true
+    }
+
+    pub(super) fn drop_parked_pq_slashings(&mut self) {
+        while let Some(slashing) = self.parked_slashings.pop_front() {
+            slashing.log_lost("syncing");
+        }
     }
 
     fn precheck_pq_gossip(&self, topic: GossipTopic, bytes: &[u8]) -> Result<(), Feedback> {
