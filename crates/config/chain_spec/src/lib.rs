@@ -184,8 +184,8 @@ pub struct SpecConfig {
     /// past its merge, so these gate nothing here; they are carried because a
     /// client that builds its whole runtime spec from the served config aborts
     /// on a missing key.
-    #[serde(default = "default_terminal_total_difficulty", with = "quoted_u128")]
-    pub terminal_total_difficulty: u128,
+    #[serde(default = "default_terminal_total_difficulty", deserialize_with = "difficulty")]
+    pub terminal_total_difficulty: String,
     #[serde(default, with = "hex_0x")]
     pub terminal_block_hash: [u8; 32],
     #[serde(default = "unscheduled")]
@@ -352,8 +352,8 @@ pub struct SpecConfig {
 }
 
 /// Mainnet's merge threshold, crossed 2022-09-15.
-const fn default_terminal_total_difficulty() -> u128 {
-    58_750_000_000_000_000_000_000
+fn default_terminal_total_difficulty() -> String {
+    "58750000000000000000000".into()
 }
 
 /// Mainnet deposit contract, live since 2020-11-04. Hoodi reuses the very
@@ -402,29 +402,44 @@ mod hex_0x {
     }
 }
 
-/// Serde adapter for a decimal too wide for the `i64` a TOML integer holds
-/// (mainnet's `TERMINAL_TOTAL_DIFFICULTY` needs 76 bits), so it is written
-/// quoted — as the beacon-API also serves it. A testnet's small value is
-/// accepted either quoted or bare.
-mod quoted_u128 {
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+/// The API serves this merge parameter as a decimal string. Ask YAML for
+/// the original scalar so the 256-bit minimal value never passes through a
+/// float. TOML also permits small integer values without quotes.
+fn difficulty<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    use serde::de::{Error, Visitor};
 
-    pub fn serialize<S: Serializer>(value: &u128, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&value.to_string())
+    struct Decimal;
+
+    impl Visitor<'_> for Decimal {
+        type Value = String;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a decimal uint256")
+        }
+
+        fn visit_str<E: Error>(self, value: &str) -> Result<String, E> {
+            const MAX: &str =
+                "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(E::custom("expected decimal digits for terminal total difficulty"));
+            }
+            let digits = value.trim_start_matches('0');
+            if (digits.len(), digits) > (MAX.len(), MAX) {
+                return Err(E::custom("terminal total difficulty exceeds uint256"));
+            }
+            Ok(if digits.is_empty() { "0" } else { digits }.to_owned())
+        }
+
+        fn visit_i64<E: Error>(self, value: i64) -> Result<String, E> {
+            Ok(u64::try_from(value).map_err(E::custom)?.to_string())
+        }
+
+        fn visit_u64<E: Error>(self, value: u64) -> Result<String, E> {
+            Ok(value.to_string())
+        }
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Written {
-            Quoted(String),
-            Bare(u64),
-        }
-        match Written::deserialize(d)? {
-            Written::Quoted(text) => text.parse().map_err(D::Error::custom),
-            Written::Bare(value) => Ok(value.into()),
-        }
-    }
+    d.deserialize_str(Decimal)
 }
 
 impl SpecConfig {
@@ -700,6 +715,11 @@ impl SpecConfig {
     /// The network `genesis_fork_version` picks out, for the networks silver
     /// knows by name; `None` for a devnet.
     pub fn known_network(&self) -> Option<&'static str> {
+        // No public network started at PQ. An Orbit config copied from a
+        // public preset must boot from the supplied genesis and registry.
+        if self.is_pq_at(0) {
+            return None;
+        }
         match self.genesis_fork_version {
             [0x00, 0x00, 0x00, 0x00] => Some("mainnet"),
             [0x90, 0x00, 0x00, 0x69] => Some("sepolia"),
@@ -738,7 +758,7 @@ impl SpecConfig {
             altair_fork_epoch: 0,
             bellatrix_fork_version: default_fork_version::<0x30000910>(),
             bellatrix_fork_epoch: 0,
-            terminal_total_difficulty: 0,
+            terminal_total_difficulty: "0".into(),
             terminal_block_hash: [0; 32],
             terminal_block_hash_activation_epoch: unscheduled(),
             capella_fork_version: default_fork_version::<0x40000910>(),
@@ -815,7 +835,7 @@ impl SpecConfig {
             altair_fork_epoch: 50,
             bellatrix_fork_version: default_fork_version::<0x90000071>(),
             bellatrix_fork_epoch: 100,
-            terminal_total_difficulty: 17_000_000_000_000_000,
+            terminal_total_difficulty: "17000000000000000".into(),
             terminal_block_hash: [0; 32],
             terminal_block_hash_activation_epoch: unscheduled(),
             capella_fork_version: default_fork_version::<0x90000072>(),
@@ -956,14 +976,16 @@ impl SpecConfig {
     }
 
     /// `consensus-specs/configs/minimal.yaml`, the network every
-    /// minimal-preset EF vector runs on. Its `TERMINAL_TOTAL_DIFFICULTY` of
-    /// `2**256 - 2**10` overflows the field; no vector reads it.
+    /// minimal-preset EF vector runs on.
     pub fn minimal() -> Self {
         let fork_version = |ordinal: u8| [ordinal, 0x00, 0x00, 0x01];
         Self {
             config_name: Some("minimal".to_owned()),
             preset_base: Preset::Minimal,
             genesis_fork_version: fork_version(0x00),
+            terminal_total_difficulty:
+                "115792089237316195423570985008687907853269984665640564039457584007913129638912"
+                    .into(),
             min_genesis_active_validator_count: 64,
             min_genesis_time: 1_578_009_600,
             genesis_delay: 300,
@@ -1036,7 +1058,7 @@ mod tests {
         assert_eq!(spec.electra_fork_epoch, 364032);
         assert_eq!(spec.fulu_fork_epoch, 411392);
         assert_eq!(spec.gloas_fork_epoch, u64::MAX);
-        assert_eq!(spec.pq_fork_version, [0xe0, 0x00, 0x00, 0x00]);
+        assert_eq!(spec.pq_fork_version, [0xef, 0x00, 0x00, 0x00]);
         assert_eq!(spec.pq_fork_epoch, u64::MAX);
         assert_eq!(spec.deposit_chain_id, 1);
         assert_eq!(spec.deposit_network_id, 1);
@@ -1044,7 +1066,7 @@ mod tests {
         assert_eq!(spec.min_genesis_time, 1_606_824_000);
         assert_eq!(spec.genesis_delay, 604_800);
         assert_eq!(spec.seconds_per_eth1_block, 14);
-        assert_eq!(spec.terminal_total_difficulty, 58_750_000_000_000_000_000_000);
+        assert_eq!(spec.terminal_total_difficulty, "58750000000000000000000");
         assert_eq!(spec.terminal_block_hash, [0; 32]);
         assert_eq!(spec.terminal_block_hash_activation_epoch, u64::MAX);
     }
@@ -1055,10 +1077,14 @@ mod tests {
     fn terminal_total_difficulty_parses_quoted_or_bare() {
         let quoted: SpecConfig =
             toml::from_str(r#"TERMINAL_TOTAL_DIFFICULTY = "58750000000000000000000""#).unwrap();
-        assert_eq!(quoted.terminal_total_difficulty, 58_750_000_000_000_000_000_000);
+        assert_eq!(quoted.terminal_total_difficulty, "58750000000000000000000");
 
         let bare: SpecConfig = toml::from_str("TERMINAL_TOTAL_DIFFICULTY = 0").unwrap();
-        assert_eq!(bare.terminal_total_difficulty, 0);
+        assert_eq!(bare.terminal_total_difficulty, "0");
+        for bad in ["-1", "1.2", "invalid", "", &"9".repeat(78)] {
+            let config = format!(r#"TERMINAL_TOTAL_DIFFICULTY = "{bad}""#);
+            assert!(toml::from_str::<SpecConfig>(&config).is_err());
+        }
     }
 
     #[test]
@@ -1068,7 +1094,7 @@ mod tests {
         assert_eq!(spec.min_genesis_time, 1_742_212_800);
         assert_eq!(spec.genesis_delay, 600);
         assert_eq!(spec.seconds_per_eth1_block, 12);
-        assert_eq!(spec.terminal_total_difficulty, 0);
+        assert_eq!(spec.terminal_total_difficulty, "0");
         assert_eq!(spec.gloas_fork_epoch, 143616);
         // assert_eq!(spec.blob_schedule, [
         //     BlobParameters { epoch: 52480, max_blobs_per_block: 15 },
@@ -1309,7 +1335,7 @@ mod tests {
         };
         assert_eq!(spec.fork_at(599_999), ForkName::Gloas);
         assert_eq!(spec.fork_at(600_000), ForkName::Pq);
-        assert_eq!(spec.fork_version_at(600_000), [0xe0, 0x00, 0x00, 0x00]);
+        assert_eq!(spec.fork_version_at(600_000), [0xef, 0x00, 0x00, 0x00]);
         assert_eq!(spec.next_fork(599_999), (spec.pq_fork_version, 600_000));
         assert_eq!(spec.next_fork(600_000), (spec.pq_fork_version, u64::MAX));
     }

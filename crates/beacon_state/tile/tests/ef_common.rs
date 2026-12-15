@@ -17,12 +17,9 @@ use silver_common::{ForkName, NodeId, TCacheId};
 #[path = "support/loaded_state.rs"]
 mod loaded_state;
 #[allow(unused_imports)]
-pub use loaded_state::{LoadedState, load_state, load_state_gloas, loader_for, snappy_decode};
-
-#[path = "support/pq_variant.rs"]
-mod pq_variant;
-#[allow(unused_imports)]
-pub use pq_variant::pq_config;
+pub use loaded_state::{
+    LoadedState, load_state, load_state_gloas, loader_for, pq_config, snappy_decode,
+};
 
 impl LoadedState {
     /// The loaded state's working slot number (resolved through the slot
@@ -391,7 +388,89 @@ fn diff_proposer_lookahead(diffs: &mut Vec<String>, ea: &EpochView, eb: &EpochVi
     });
 }
 
+/// Read a single override without converting unrelated wide YAML scalars.
+pub fn config_u64(dir: &Path, key: &str) -> Option<u64> {
+    let yaml = fs::read_to_string(dir.join("config.yaml")).ok()?;
+    yaml.lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
+        .and_then(|value| value.trim().parse().ok())
+}
+
 pub fn iter_test_cases(handler_path: &Path) -> Vec<(String, PathBuf)> {
+    let cases = discover_test_cases(handler_path);
+    // A missing vector must not turn a positive case into a skip or an expected
+    // rejection. Each inherited handler has at least one case in pq_variant.mk.
+    if let Ok(handler) = handler_path.strip_prefix(preset_tests_dir().join("pq")) {
+        let minimal = silver_preset::PRESET_BASE == "minimal";
+        let minimum = match handler.to_str().unwrap() {
+            "networking/gossip_beacon_attestation" => 5,
+            "epoch_processing/attesting_set_update" => {
+                if minimal {
+                    14
+                } else {
+                    13
+                }
+            }
+            "epoch_processing/pending_deposits" => 10,
+            "epoch_processing/preregistration_expiry" => 6,
+            "operations/builder_deposit_request" => 6,
+            "operations/builder_preregistration_request" => {
+                if minimal {
+                    12
+                } else {
+                    9
+                }
+            }
+            "operations/deposit_request" => 5,
+            "operations/parent_execution_payload" => 13,
+            "operations/validator_preregistration_request" => {
+                if minimal {
+                    5
+                } else {
+                    4
+                }
+            }
+            "operations/voluntary_exit_request" => 11,
+            "operations/withdrawal_request" => 7,
+            "sanity/blocks" if minimal => 11,
+            "sanity/blocks" => 7,
+            "sanity/slots" => 2,
+            "epoch_processing/justification_and_finalization" => 2,
+            "epoch_processing/rewards_and_penalties" => 3,
+            "operations/randao" | "operations/proposer_slashing" => 2,
+            "operations/attester_slashing" => 4,
+            "operations/attestation" if minimal => 11,
+            "operations/attestation" => 6,
+            "rewards/basic" => 11,
+            "rewards/leak" => 13,
+            "rewards/random" => 10,
+            "rewards/inactivity_scores" => 12,
+            _ => 1,
+        };
+        assert!(
+            cases.len() >= minimum,
+            "missing Orbit vectors at {}, run make pq PRESETS='mainnet minimal'",
+            handler_path.display()
+        );
+        if handler.starts_with("operations") ||
+            handler.starts_with("epoch_processing") ||
+            handler.starts_with("sanity") ||
+            handler.starts_with("finality")
+        {
+            for (name, dir) in &cases {
+                assert_eq!(
+                    dir.join("post.ssz_snappy").is_file(),
+                    !name.starts_with("pyspec_tests/invalid_"),
+                    "{}: unexpected post-state presence",
+                    dir.display()
+                );
+            }
+        }
+    }
+    cases
+}
+
+fn discover_test_cases(handler_path: &Path) -> Vec<(String, PathBuf)> {
     let mut cases = Vec::new();
     let Ok(suites) = fs::read_dir(handler_path) else {
         return cases;

@@ -6,10 +6,12 @@ use std::{
 
 use quinn_proto::StreamId;
 use silver_common::{
-    RpcInbound, TCache, TCacheId, TCacheProducer, TCacheTable, TRead, TReadMode, encode_varint,
+    METADATA_V4_SIZE, RpcInbound, TCache, TCacheId, TCacheProducer, TCacheTable, TRead, TReadMode,
+    encode_varint,
     ssz_view::{
         DATA_COLUMN_SIDECAR_MIN, DC_BY_ROOT_REQ_MAX, DataColumnsByRootRequestView,
-        MAX_PAYLOAD_SIZE, MAX_REQUEST_BLOCKS_DENEB, NUMBER_OF_COLUMNS, SIGNED_BEACON_BLOCK_MIN,
+        MAX_PAYLOAD_SIZE, MAX_REQUEST_BLOCKS_DENEB, METADATA_SIZE, NUMBER_OF_COLUMNS,
+        SIGNED_BEACON_BLOCK_MIN,
     },
     typed,
 };
@@ -114,6 +116,41 @@ fn data_columns_by_root_request_bound_fits_the_largest_valid_request() {
     );
     assert!(alloc_incoming_rpc(&mut producer, &id, DC_BY_ROOT_REQ_MAX).is_ok());
     assert!(alloc_incoming_rpc(&mut producer, &id, DC_BY_ROOT_REQ_MAX + 1).is_err());
+}
+
+#[test]
+fn metadata_wire_length_and_custody_follow_the_negotiated_version() {
+    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
+    let mut local = [0; METADATA_SIZE];
+    local[..8].copy_from_slice(&123u64.to_le_bytes());
+    local[8] = 1;
+    local[16] = 0b101;
+    local[17..].copy_from_slice(&64u64.to_le_bytes());
+    for (protocol, len, other_len) in [
+        (StreamProtocol::Metadata, METADATA_SIZE, METADATA_V4_SIZE),
+        (StreamProtocol::MetadataV4, METADATA_V4_SIZE, METADATA_SIZE),
+    ] {
+        let id = P2pStreamId::new(PeerConnectionId::new(0, 0), 0, protocol, false);
+        assert!(alloc_incoming_rpc(&mut producer, &id, other_len).is_err());
+        let mut reservation = alloc_incoming_rpc(&mut producer, &id, len).unwrap();
+        let outgoing = RpcMetadata::from_local(&local, protocol);
+        assert_eq!(outgoing.as_bytes().len(), len);
+        assert_eq!(&outgoing.as_bytes()[..16], &local[..16]);
+        assert_eq!(&outgoing.as_bytes()[len - 8..], &local[17..]);
+        for chunk in outgoing.as_bytes().chunks(5) {
+            reservation.remaining_buffer().unwrap()[..chunk.len()].copy_from_slice(chunk);
+            reservation.increment_offset(chunk.len()).unwrap();
+        }
+        assert!(reservation.remaining_buffer().unwrap().is_empty());
+        let Rpc::Response(RpcResponse::MetaData(incoming)) = reservation.into_rpc() else {
+            panic!("expected metadata");
+        };
+        let mut expected = local;
+        if protocol == StreamProtocol::MetadataV4 {
+            expected[16] = 0;
+        }
+        assert_eq!(incoming.into_local(), expected);
+    }
 }
 
 #[test]
@@ -250,12 +287,22 @@ fn multipart_response_past_the_requested_count_is_rejected() {
 /// Fetched columns wait for their blocks in their own ring, so they lap
 /// neither blocks nor envelopes.
 #[test]
-fn column_response_chunks_land_in_their_own_ring() {
-    for (protocol, len, ring) in [
-        (StreamProtocol::BeaconBlocksByRange, SIGNED_BEACON_BLOCK_MIN, TCacheId::NetworkProcessing),
-        (StreamProtocol::DataColumnSidecarsByRange, DATA_COLUMN_SIDECAR_MIN, TCacheId::RpcColumns),
+fn pq_and_legacy_response_chunks_preserve_their_digest_bytes_and_ring() {
+    use silver_common::test_util::{SynthBid, SynthBlock, empty_signed_envelope_pq};
+
+    let block = SynthBlock::pq(42, SynthBid::new(&[])).into_bytes();
+    let envelope = empty_signed_envelope_pq(42, silver_common::block_root_pq(&block));
+    let rpc = TCacheId::NetworkProcessing;
+    let columns = TCacheId::RpcColumns;
+    for (protocol, ssz, ring) in [
+        (StreamProtocol::BeaconBlocksByRange, vec![0x11; SIGNED_BEACON_BLOCK_MIN], rpc),
+        (StreamProtocol::BeaconBlocksByRange, block.clone(), rpc),
+        (StreamProtocol::BeaconBlocksByRoot, block, rpc),
+        (StreamProtocol::ExecutionPayloadEnvelopesByRange, envelope.clone(), rpc),
+        (StreamProtocol::ExecutionPayloadEnvelopesByRoot, envelope, rpc),
+        (StreamProtocol::DataColumnSidecarsByRange, vec![0x11; DATA_COLUMN_SIDECAR_MIN], columns),
+        (StreamProtocol::DataColumnSidecarsByRoot, vec![0x11; DATA_COLUMN_SIDECAR_MIN], columns),
     ] {
-        let ssz = vec![0x11u8; len];
         let mut body = Vec::new();
         SnappyEncoder::new().compress(&ssz, &mut body).unwrap();
         let mut chunk = vec![0u8, 1, 2, 3, 4];
@@ -295,13 +342,23 @@ fn column_response_chunks_land_in_their_own_ring() {
             &mut |e| {
                 if let NetEvent::RpcInbound(RpcInbound::Response(rsp)) = e {
                     match rsp.response {
-                        RpcResponse::BeaconBlock { ssz, .. } => landed.push(ssz.id()),
-                        RpcResponse::DataColumnSidecar { ssz, .. } => landed.push(ssz.id()),
+                        RpcResponse::BeaconBlock { ssz, fork_digest } |
+                        RpcResponse::ExecutionPayloadEnvelope { ssz, fork_digest } => {
+                            landed.push((fork_digest, ssz.into_untyped()));
+                        }
+                        RpcResponse::DataColumnSidecar { ssz, fork_digest } => {
+                            landed.push((fork_digest, ssz.into_untyped()));
+                        }
                         _ => {}
                     }
                 }
             },
         );
-        assert_eq!(landed, [ring], "{protocol:?}");
+        let [(digest, read)] = landed.as_slice() else { panic!("missing chunk for {protocol:?}") };
+        assert_eq!(*digest, [1, 2, 3, 4], "{protocol:?}");
+        assert_eq!(read.id(), ring, "{protocol:?}");
+        let producer =
+            if ring == rpc { &context.rpc_producer } else { &context.rpc_columns_producer };
+        assert_eq!(producer.read_buffer(*read).unwrap(), ssz);
     }
 }

@@ -3,7 +3,8 @@
 mod ef_common;
 
 use ef_common::{
-    LoadedState, compare_states, iter_test_cases, loader_for, pq_config, preset_tests_dir,
+    LoadedState, compare_states, config_u64, iter_test_cases, loader_for, pq_config,
+    preset_tests_dir,
 };
 use silver_beacon_state::stf::{self, HISTORICAL_SUMMARY_PERIOD};
 use silver_beacon_state_data::EPOCHS_PER_SYNC_COMMITTEE_PERIOD;
@@ -37,6 +38,10 @@ fn epoch_handler(handler_name: &str, run: impl Fn(&mut LoadedState)) {
 }
 
 fn epoch_handler_fork(fork: &str, handler_name: &str, run: impl Fn(&mut LoadedState)) {
+    epoch_cases(fork, handler_name, |s, _| run(s));
+}
+
+fn epoch_cases(fork: &str, handler_name: &str, run: impl Fn(&mut LoadedState, &std::path::Path)) {
     let base = preset_tests_dir().join(fork).join("epoch_processing").join(handler_name);
     let cases = iter_test_cases(&base);
     if cases.is_empty() {
@@ -56,7 +61,7 @@ fn epoch_handler_fork(fork: &str, handler_name: &str, run: impl Fn(&mut LoadedSt
         }
 
         let mut pre = loader(&pre_path);
-        run(&mut pre);
+        run(&mut pre, dir);
         let mut post = loader(&post_path);
 
         let diffs = compare_states(name, &mut pre, &mut post);
@@ -521,6 +526,27 @@ fn ptc_window(fork: &str) {
         let lookahead =
             stf::EpochShuffling::lookahead(&view, &epoch_w.reader(), current_epoch, &mut buf);
         stf::process_ptc_window(&view, &mut epoch_w, current_epoch, &lookahead);
+        s.state_id = view.commit(Some(epoch_w.commit()), sid.longtail_idx);
+    });
+}
+
+#[test]
+fn pq_attesting_set_update() {
+    epoch_cases("pq", "attesting_set_update", |s, dir| {
+        // Each case fixes churn and set sizes independently of the preset.
+        let mut cfg = pq_config();
+        let value = |key| {
+            config_u64(dir, key).unwrap_or_else(|| panic!("{}: missing {key}", dir.display()))
+        };
+        cfg.pq.core_size = value("CORE_SIZE");
+        cfg.pq.orbit_size = value("ORBIT_SIZE");
+        cfg.churn_limit_quotient_gloas = value("CHURN_LIMIT_QUOTIENT_GLOAS");
+        cfg.min_per_epoch_churn_limit_electra = value("MIN_PER_EPOCH_CHURN_LIMIT_ELECTRA");
+        let sid = s.state_id;
+        let (view, epoch, _) = s.view();
+        let current_epoch = view.slot.reader().current_epoch();
+        let mut epoch_w = epoch.roll_inheriting(sid.epoch_idx);
+        stf::process_attesting_set_update(&cfg, &view, &mut epoch_w, current_epoch);
         s.state_id = view.commit(Some(epoch_w.commit()), sid.longtail_idx);
     });
 }

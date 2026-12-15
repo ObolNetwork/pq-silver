@@ -41,6 +41,10 @@ const OPPORTUNISTIC_GRAFT_INTERVAL: Duration = Duration::from_secs(60);
 const OPPORTUNISTIC_GRAFT_PEERS: usize = 2;
 
 impl PeerManager {
+    pub(super) fn current_format(&self) -> silver_common::ForkName {
+        self.active_gossip_domains[0].expect("current domain").format()
+    }
+
     fn digests(
         domains: [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS],
     ) -> [Option<[u8; 4]>; MAX_ROUTABLE_GOSSIP_DOMAINS] {
@@ -202,8 +206,7 @@ impl PeerManager {
         // Custody comes from the ENR or MetaData. A peer that dialled us may
         // have no ENR, and pings wait for the next round.
         let request_metadata =
-            self.database.by_peer_id(&peer_id).is_none_or(|record| record.metadata.is_none()) &&
-                state.try_admit_outbound(conn, StreamProtocol::Metadata, 1, now, true);
+            self.database.by_peer_id(&peer_id).is_none_or(|record| record.metadata.is_none());
 
         self.peers_by_id.insert(peer_id, conn);
         self.database.add_peer_id(peer_id, conn);
@@ -221,13 +224,7 @@ impl PeerManager {
         }
 
         if request_metadata {
-            emit(PeerControl::P2pSend(P2pSend::Rpc(silver_common::RpcOutbound::Request(
-                RpcRequestOutbound {
-                    application_id: 0,
-                    peer: conn,
-                    request: silver_common::RpcRequest::MetaData,
-                },
-            ))));
+            self.request_metadata(conn, now, emit);
         }
 
         if !self.our_topics.is_empty() {
@@ -397,8 +394,7 @@ impl PeerManager {
         other: Option<[u8; 4]>,
         emit: &mut impl FnMut(PeerControl),
     ) {
-        let current_format =
-            self.active_gossip_domains[0].map_or(silver_common::ForkName::Fulu, |d| d.format());
+        let current_format = self.current_format();
         self.set_active_gossip_domains(
             GossipDomain::new(current, current_format),
             other.map(|digest| GossipDomain::new(digest, current_format)),
@@ -628,19 +624,15 @@ impl PeerManager {
     }
 
     fn advertise_syncnets(&mut self, emit: &mut impl FnMut(PeerControl)) {
-        let syncnets = if self.active_gossip_domains[0]
-            .is_some_and(|domain| domain.format() == silver_common::ForkName::Pq)
-        {
-            0
-        } else {
-            self.long_lived_syncnets | self.required_syncnets
-        };
-        if syncnets == MetadataView::syncnets(&self.metadata) {
+        let syncnets = (self.current_format() != silver_common::ForkName::Pq)
+            .then_some(self.long_lived_syncnets | self.required_syncnets);
+        if syncnets == self.advertised_syncnets {
             return;
         }
         let seq = MetadataView::seq_number(&self.metadata) + 1;
         self.metadata[..8].copy_from_slice(&seq.to_le_bytes());
-        self.metadata[16] = syncnets;
+        self.advertised_syncnets = syncnets;
+        self.metadata[16] = syncnets.unwrap_or_default();
         emit(PeerControl::UpdateEnrSyncnets { syncnets });
     }
 
@@ -1361,7 +1353,13 @@ impl PeerManager {
                         }
                         Some((
                             *conn,
-                            scoring::selection_score(p, &topic, &self.params, now),
+                            scoring::selection_score(
+                                p,
+                                &topic,
+                                &self.params,
+                                now,
+                                self.current_format(),
+                            ),
                             p.peer_id,
                             p.local_dialler,
                         ))
@@ -1429,7 +1427,13 @@ impl PeerManager {
             if now.saturating_duration_since(since).as_secs_f64() < activation {
                 continue;
             }
-            local_scores.push(scoring::selection_score(peer, &topic, &self.params, now));
+            local_scores.push(scoring::selection_score(
+                peer,
+                &topic,
+                &self.params,
+                now,
+                self.current_format(),
+            ));
             global_scores.push(scoring::candidate_score(peer));
         }
         if local_scores.len() <= 1 {
@@ -1437,7 +1441,8 @@ impl PeerManager {
         }
 
         // Trigger on topic-local merit: is *this* mesh underperforming?
-        let saturation = scoring::topic_local_saturation(&topic, &self.params);
+        let saturation =
+            scoring::topic_local_saturation(&topic, &self.params, self.current_format());
         if median(&mut local_scores) >= self.params.opportunistic_graft_fraction * saturation {
             return;
         }
@@ -1600,7 +1605,7 @@ mod tests {
             cap.0
                 .iter()
                 .filter_map(|event| match event {
-                    PeerControl::UpdateEnrSyncnets { syncnets } => Some(*syncnets),
+                    PeerControl::UpdateEnrSyncnets { syncnets } => *syncnets,
                     _ => None,
                 })
                 .collect()
@@ -1619,6 +1624,80 @@ mod tests {
         mgr.update_duty_subnets(0, [], left, now, &mut |c| cap.0.push(c));
         assert_eq!(syncnet_updates(&cap), [0b0001]);
         assert_eq!(MetadataView::seq_number(mgr.metadata()), 9);
+    }
+
+    #[test]
+    fn pq_metadata_and_subscriptions_follow_the_current_domain() {
+        use silver_common::{
+            ForkName, METADATA_V4_SIZE, P2pStreamId, RpcInbound, RpcMetadata, RpcOutbound,
+            RpcRequest, RpcRequestInbound, RpcResponse, RpcResponseInbound,
+        };
+
+        let topics = vec![
+            GossipTopic::BeaconAttestation(0),
+            GossipTopic::BeaconAttestation(5),
+            GossipTopic::BeaconAggregateAndProof,
+            GossipTopic::SyncCommittee(1),
+        ];
+        let (mut mgr, mut cap) = fixture(topics, ScoreParams::default());
+        let pq = GossipDomain::new([9; 4], ForkName::Pq);
+        let heze = GossipDomain::new([8; 4], ForkName::Heze);
+        mgr.set_active_gossip_domains(heze, Some(pq), &mut |c| cap.0.push(c));
+        assert_eq!(MetadataView::syncnets(mgr.metadata()), 2);
+        let requests = |cap: &Captured| {
+            cap.0
+                .iter()
+                .filter_map(|event| match event {
+                    PeerControl::P2pSend(P2pSend::Rpc(RpcOutbound::Request(req))) => {
+                        Some(req.request.protocol())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        connect(&mut mgr, &mut cap, connection_id(1), 1, Instant::now());
+        assert_eq!(requests(&cap), [StreamProtocol::Metadata]);
+
+        cap.0.clear();
+        mgr.set_active_gossip_domains(pq, Some(heze), &mut |c| cap.0.push(c));
+        assert!(
+            cap.0.iter().any(|c| matches!(c, PeerControl::UpdateEnrSyncnets { syncnets: None }))
+        );
+        assert_eq!(MetadataView::syncnets(mgr.metadata()), 0);
+        mgr.set_active_gossip_domains(pq, None, &mut |c| cap.0.push(c));
+        assert_eq!(mgr.our_subscriptions().collect::<Vec<_>>(), [(
+            GossipTopic::BeaconAttestation(0),
+            pq.digest()
+        )]);
+        assert_eq!(mgr.required_attnets, 1u64.to_le_bytes());
+        assert_eq!(mgr.required_syncnets, 0);
+        let peer = connection_id(2);
+        let now = Instant::now();
+        connect(&mut mgr, &mut cap, peer, 2, now);
+        assert_eq!(requests(&cap), [StreamProtocol::MetadataV4]);
+
+        let ping = RpcInbound::Request(RpcRequestInbound {
+            stream_id: P2pStreamId::new(peer, 0, StreamProtocol::Ping, true),
+            request: RpcRequest::Ping(123u64.to_le_bytes()),
+        });
+        mgr.on_rpc_inbound(ping, now, &mut |c| cap.0.push(c));
+        assert_eq!(requests(&cap), [StreamProtocol::MetadataV4; 2]);
+
+        let mut bytes = [0; METADATA_V4_SIZE];
+        bytes[..8].copy_from_slice(&123u64.to_le_bytes());
+        bytes[8] = 1;
+        bytes[16..].copy_from_slice(&64u64.to_le_bytes());
+        let reply = RpcInbound::Response(RpcResponseInbound {
+            stream_id: P2pStreamId::new(peer, 1, StreamProtocol::MetadataV4, false),
+            application_id: 0,
+            response: RpcResponse::MetaData(RpcMetadata::V4(bytes)),
+        });
+        mgr.on_rpc_inbound(reply, now, &mut |c| cap.0.push(c));
+        let stored = mgr.database.by_p2p_id(peer).unwrap().metadata.unwrap();
+        assert_eq!(MetadataView::seq_number(&stored), 123);
+        assert_eq!(MetadataView::attnets(&stored), &1u64.to_le_bytes());
+        assert_eq!(MetadataView::syncnets(&stored), 0);
+        assert_eq!(MetadataView::custody_group_count(&stored), 64);
     }
 
     #[test]

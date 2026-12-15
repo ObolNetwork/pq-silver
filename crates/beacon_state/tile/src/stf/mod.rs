@@ -1,4 +1,5 @@
 mod attestation;
+mod attesting_sets;
 mod block;
 mod common;
 mod deposit_signatures;
@@ -9,6 +10,8 @@ mod fork_transition;
 mod gloas;
 mod heze;
 mod operations;
+#[cfg(test)]
+mod pq_attestations;
 mod slashings;
 mod sync_aggregate;
 mod validator;
@@ -17,8 +20,9 @@ mod withdrawals;
 pub(crate) use attestation::ParsedAttestationData;
 pub use attestation::{
     AttestedCommittees, BlockAttestations, collect_sigs_attestations,
-    collect_sigs_single_attestation,
+    collect_sigs_single_attestation, verify_attestation_pq,
 };
+pub use attesting_sets::{initialize_attesting_sets, process_attesting_set_update};
 #[cfg(feature = "ef_tests")]
 pub use block::apply_signed_block_debug;
 pub use block::{
@@ -31,10 +35,11 @@ pub use deposit_signatures::DepositSignatures;
 pub use epoch::*;
 pub(crate) use epoch::{
     BASE_REWARD_FACTOR, EFFECTIVE_BALANCE_INCREMENT, PROPOSER_WEIGHT, WEIGHT_DENOMINATOR,
-    is_valid_builder_deposit_signature, unrealized_checkpoints,
+    get_beacon_proposer_indices, is_valid_builder_deposit_signature, unrealized_checkpoints,
 };
 pub use epoch_shuffling::{EpochShuffling, ShufflingRef};
 pub use epoch_transition::{EpochTransition, process_epoch};
+pub(crate) use fork_transition::build_ptc_window;
 pub use fork_transition::{upgrade_to_gloas, upgrade_to_heze};
 pub use gloas::*;
 pub(crate) use gloas::{
@@ -49,11 +54,15 @@ pub use operations::{
     process_validator_preregistration_requests, process_voluntary_exit_requests,
     process_voluntary_exits, process_withdrawal_requests,
 };
-pub(crate) use slashings::signing_root_for_block_header;
 pub use slashings::{
     attester_slashing_names_unseen, collect_sigs_attester_slashings,
     collect_sigs_proposer_slashings, process_attester_slashings, process_proposer_slashings,
-    validate_attester_slashing_for_gossip, verify_proposer_slashing_signatures_pq,
+    validate_attester_slashing_for_gossip, verify_indexed_attestation_pq,
+    verify_proposer_slashing_signatures_pq,
+};
+pub(crate) use slashings::{
+    for_each_sorted_intersection, indices_name_unseen, is_slashable_attestation_data,
+    signing_root_for_block_header,
 };
 pub use sync_aggregate::{collect_sigs_sync_aggregate, process_sync_aggregate};
 pub(crate) use validator::{

@@ -15,6 +15,9 @@ pub(crate) fn aggregate_attestation(req: &Request<'_>, ctx: &ApiCtx, resp: &mut 
     let Some(committee) = CommitteeQuery::parse(req, ctx, resp) else {
         return;
     };
+    if ctx.spec.is_pq_at_slot(committee.slot) {
+        return resp.error(400, "aggregate attestations are unavailable at PQ");
+    }
     let Some(data_root) =
         req.query_value("attestation_data_root").and_then(|root| parse_root(&root))
     else {
@@ -72,7 +75,7 @@ mod tests {
     use super::*;
     use crate::{
         http::router::Outcome,
-        submission::tests::{SLOT, ctx},
+        submission::tests::{SLOT, ctx, pq_ctx},
         testing::{dispatch, request, status_code},
     };
 
@@ -88,6 +91,12 @@ mod tests {
             "slot={slot}&attestation_data_root=0x{}&committee_index={committee_index}",
             "ab".repeat(32)
         )
+    }
+
+    #[test]
+    fn pq_orbit_does_not_request_aggregates() {
+        let response = get(&pq_ctx(), &query(SLOT, 0)).1;
+        assert_eq!(status_code(&response), "400");
     }
 
     #[test]

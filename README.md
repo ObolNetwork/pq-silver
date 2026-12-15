@@ -5,7 +5,22 @@
 
 A high-performance Ethereum consensus client.
 
-Silver runs Fulu and Gloas. Prebuilt binaries are linux-x86_64 only.
+## orb-devnet-0
+
+This branch starts at PQ genesis. It follows [Orbit at `eda0e51e`](https://github.com/ethereum/consensus-specs/tree/eda0e51e7ff0411b57e2947a285225c4f5ad059a/specs/_features/pq)
+with [the #5997 orbit signature cap](https://github.com/ethereum/consensus-specs/pull/5997)
+and leanVM `bindings-v0.24.0-beta.1`. Use a devnet network directory with
+`config.yaml` and `genesis.ssz`. Proposals use the connected execution client.
+Live upgrades from Heze, external bid selection and clustered signing are outside this devnet.
+
+```bash
+cargo build --release --locked -p silver -p silver_vc
+make -C crates/beacon_state/tile -j2 pq-test PRESETS="mainnet minimal"
+```
+
+Read the [genesis checks and signer setup](kurtosis/README.md#orbit-at-genesis)
+before starting a node. The public-network examples below apply to the
+released Fulu and Gloas client. Prebuilt releases are linux-x86_64 only.
 
 Storage uses io_uring on Linux 5.15 or newer. Where io_uring is unavailable or
 blocked, it falls back to a thread pool.
@@ -171,7 +186,7 @@ In a pod pinned to CPUs 1, 2, 5 and 6 it is `[1]`.
 | 2 | BeaconState + Storage; Network + Controller + DataColumns + ApplicationBoundary |
 | 1 | all six |
 
-The default is one core: all six tiles share one thread, which leaves the most cores to the leanVM prover.
+By default all six tiles share one thread on one core.
 
 Tiles on one thread take turns, so one long turn delays the rest.
 On one core, a request can wait out an epoch transition, about 250 ms on mainnet.
@@ -180,21 +195,16 @@ On one core, a request can wait out an epoch transition, about 250 ms on mainnet
 Threads that are not tiles (logging, DNS lookups, disk I/O workers) run on `background_core`.
 Unset, they share Storage's core, so they use no core outside `tile_cores`; `tile_cores = [3]` runs everything on core 3.
 On a core that runs tiles they run only while those tiles sleep, except disk I/O workers.
-The leanVM prover takes the physical cores above `tile_cores` and `background_core`; `leanvm_cores` caps how many.
 
-### PQ aggregation
+### Orbit attestations
 
-Set the strategy at the top level of the node’s TOML file, before any table headers.
-The names match the replay’s `--strategy` option.
-
-```toml
-pq_aggregator_strategy = "predict-merge-time"  # default
-```
-
-`predict-merge-time` budgets time for a second merge. `predict-distribution` also forecasts
-incoming votes. `greedy` starts with the first vote, and `one-shot` collects votes for a
-single committee proof. For block proofs, `predict-distribution` and `one-shot` use
-the `predict-merge-time` rules to merge incoming aggregates.
+All nodes subscribe to attestation subnet 0. Validators publish individual
+XMSS signatures. Proposers group votes by attestation data and order the
+signatures by validator index. The mainnet preset allows 1,024 signatures
+across attestations and attester slashings, including up to 128 slashing
+signatures and up to 128 orbit vote signatures. Orbit membership comes from
+each vote's target epoch. A missed slot can delay inclusion without changing
+these limits.
 
 ### Overriding a network's defaults
 
@@ -235,6 +245,9 @@ For example, `histogram_quantile(0.99, sum by (le, source) (rate(silver_timer_du
 Use `beacon_clock_time_slot - beacon_head_slot` for the head's distance from the clock in slots. Skipped slots also contribute to that distance.
 
 ## PQ measurement events
+
+Orbit has no aggregate gossip or prover duties. The aggregate and prover
+events described below apply only to the older aggregation experiment.
 
 Silver exports three families of the [PQ measurement spec](https://github.com/ethDreamer/pq-measurement-spec) (`eth.telemetry/0.6`) over OTLP gRPC:
 

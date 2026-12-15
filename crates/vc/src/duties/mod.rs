@@ -108,6 +108,7 @@ impl Duties {
             BeaconEvent::Head(head) => {
                 silver_log::debug!(slot = head.slot, block = %hex::encode(head.block), "head");
                 self.schedule.on_head(&head);
+                self.discard_stale_fetches();
                 if head.slot == slot {
                     self.attestations.due(slot);
                 }
@@ -132,7 +133,7 @@ impl Duties {
             SignAnswer::VrfProof(_) | SignAnswer::Refused => None,
         };
         match request.purpose {
-            SignPurpose::Attestation { validator_index, committee_index } => {
+            SignPurpose::Attestation { validator_index, committee_index, .. } => {
                 if let (Some(signature), Some(data)) =
                     (signature, self.attestations.signed_json(slot))
                 {
@@ -154,7 +155,14 @@ impl Duties {
                 }
             }
             SignPurpose::ProposerPreferences { validator_index, dependent_root } => {
-                if let (Some(signature), Some(proposer)) = (signature, &self.proposer) {
+                if let (Some(signature), Some(proposer)) = (signature, &self.proposer) &&
+                    self.current_slot().is_none_or(|now| now < slot) &&
+                    self.schedule.proposals().any(|(duty, root)| {
+                        duty.slot == slot &&
+                            duty.validator_index == validator_index &&
+                            root == &dependent_root
+                    })
+                {
                     proposer.publish_preferences(
                         slot,
                         validator_index,
@@ -371,9 +379,16 @@ impl Duties {
     /// Duties are kept only for keys with an index.
     fn indices_learned(&mut self) {
         self.schedule.refetch_all();
+        self.discard_stale_fetches();
         if let Some(proposer) = &mut self.proposer {
             proposer.prepare_again();
         }
+    }
+
+    fn discard_stale_fetches(&mut self) {
+        self.attestations.discard_stale_fetch(|slot| !self.schedule.attesters_at(slot).is_empty());
+        self.payload_attestations
+            .discard_stale_fetch(|slot| !self.schedule.ptc_at(slot).is_empty());
     }
 
     fn sign_attestations(
@@ -395,6 +410,7 @@ impl Duties {
                 let purpose = SignPurpose::Attestation {
                     validator_index: duty.validator_index,
                     committee_index: duty.committee_index,
+                    source_epoch: view.source_epoch(),
                 };
                 signs.sign(slot, purpose, validators.pubkey(duty.key), signing_root);
             }
@@ -448,7 +464,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        beacon_link::{AttesterDuties, ProducedBlock, SlotDuties, ValidatorIndices},
+        beacon_link::{AttesterDuties, Head, ProducedBlock, SlotDuties, ValidatorIndices},
         config::{ProposalConfig, SignerConfig},
     };
 
@@ -655,7 +671,7 @@ mod tests {
     fn proposer_duties() -> Value {
         json!({"dependent_root": hex32(0xd0), "data": [
             {"pubkey": pubkey_hex(PUBKEY_A), "validator_index": "7", "slot": SLOT.to_string()},
-            {"pubkey": pubkey_hex([0xcc; 32]), "validator_index": "100", "slot": "66"},
+            {"pubkey": pubkey_hex([0xcc; size_of::<XMSSPubkey>()]), "validator_index": "100", "slot": "66"},
         ]})
     }
 
@@ -678,8 +694,16 @@ mod tests {
         };
         let asked = signing.iter().map(|request| (request.pubkey, request.purpose));
         assert!(asked.eq([
-            (PUBKEY_A, SignPurpose::Attestation { validator_index: 7, committee_index: 3 }),
-            (PUBKEY_B, SignPurpose::Attestation { validator_index: 9, committee_index: 4 }),
+            (PUBKEY_A, SignPurpose::Attestation {
+                validator_index: 7,
+                committee_index: 3,
+                source_epoch: 1
+            }),
+            (PUBKEY_B, SignPurpose::Attestation {
+                validator_index: 9,
+                committee_index: 4,
+                source_epoch: 1
+            }),
         ]));
         assert!(signing.iter().all(|request| request.work == work && request.slot == SLOT));
 
@@ -701,6 +725,39 @@ mod tests {
         harness.duties.attestations.due(SLOT);
         harness.duties.fetch_due_data(SLOT, &mut harness.requests);
         assert!(harness.sent().is_empty(), "fetched once per slot");
+    }
+
+    #[test]
+    fn a_reorg_discards_in_flight_data_but_never_restarts_a_signed_round() {
+        let mut harness = Harness::attesters();
+        harness.duties.attestations.due(SLOT);
+        harness.duties.fetch_due_data(SLOT, &mut harness.requests);
+        let stale = harness.sent()[0].0;
+        let head = |root| {
+            BeaconEvent::Head(Head {
+                slot: SLOT,
+                previous_duty_dependent_root: [root; 32],
+                ..Head::default()
+            })
+        };
+        harness.event(head(0xd0));
+        assert!(!harness.duties.attestations.is_due(SLOT));
+        harness.event(head(0xe0));
+        assert!(harness.duties.attestations.is_due(SLOT));
+        let id = harness.fetched("/eth/v1/validator/duties/attester/2");
+        let answer = json!({"dependent_root": hex32(0xe0), "data": [
+            {"pubkey": pubkey_hex(PUBKEY_B), "validator_index": "9",
+             "committee_index": "2", "committees_at_slot": "8", "slot": SLOT.to_string()},
+        ]});
+        harness.event(BeaconEvent::AttesterDuties { id, duties: AttesterDuties(leaked(answer)) });
+        let data = AttestationData(leaked(json!({"data": data_json(SLOT, EPOCH)})));
+        harness.event(BeaconEvent::AttestationData { id: stale, data });
+        assert!(harness.signing().is_empty());
+        let signing = harness.attest(data_json(SLOT, EPOCH));
+        assert_eq!(signing.len(), 1);
+        assert_eq!(signing[0].pubkey, PUBKEY_B);
+        harness.event(head(0xf0));
+        assert!(!harness.duties.attestations.is_due(SLOT));
     }
 
     #[test]
@@ -864,7 +921,7 @@ mod tests {
         let root = PayloadAttestationDataView::hash_tree_root(&ssz);
         assert_eq!(signing[0].purpose, SignPurpose::PayloadAttestation { validator_index: 7 });
         assert_eq!(signing[0].work, KeyWork::Sign {
-            signing_root: signing_root(DOMAIN_PTC_ATTESTER, &root),
+            signing_root: signing_root(DOMAIN_PTC_ATTESTER, &root)
         });
 
         harness.sign(&signing[0], 0xa1);
@@ -874,6 +931,38 @@ mod tests {
             publish[0].2,
             json!([{"validator_index": "7", "data": data, "signature": signature_hex(0xa1)}])
         );
+    }
+
+    #[test]
+    fn preferences_are_suppressed_only_for_a_non_genesis_upgrade_epoch() {
+        for (upgrade, epoch, allowed) in [(0, 0, true), (2, 2, false), (2, 3, true)] {
+            let mut harness = Harness::attesters();
+            let spec = SpecConfig { pq_fork_epoch: upgrade, ..SpecConfig::mainnet() };
+            harness.duties.domains = SigningDomains::new(&spec, GVR);
+            harness.duties.schedule.roll(epoch);
+            let slot = epoch * SLOTS_PER_EPOCH + 1;
+            let answer = json!({"dependent_root": hex32(0xd0), "data": [
+                {"pubkey": pubkey_hex(PUBKEY_A), "validator_index": "7", "slot": slot.to_string()},
+            ]});
+            harness
+                .answer_slot_duties(&format!("/eth/v2/validator/duties/proposer/{epoch}"), answer);
+            let Harness { duties, signs, .. } = &mut harness;
+            let Duties { domains, validators, schedule, proposer, .. } = duties;
+            assert!(schedule.proposer_at(slot).is_some());
+            proposer.as_mut().unwrap().send_preferences(
+                slot - 1,
+                schedule,
+                validators,
+                domains,
+                signs,
+            );
+            let queued = harness.signing();
+            assert_eq!(queued.len(), usize::from(allowed));
+            if allowed {
+                harness.sign(&queued[0], 0x11);
+                assert_eq!(harness.sent_json()[0].1, "/eth/v1/validator/proposer_preferences");
+            }
+        }
     }
 
     #[test]
@@ -892,7 +981,7 @@ mod tests {
         assert_eq!(signing.len(), 1, "only our proposal");
         assert_eq!(signing[0].purpose, SignPurpose::ProposerPreferences {
             validator_index: 7,
-            dependent_root: [0xd0; 32],
+            dependent_root: [0xd0; 32]
         });
 
         harness.sign(&signing[0], 0xb2);
@@ -910,6 +999,14 @@ mod tests {
         assert!(send(&mut harness).is_empty());
         harness.answer_slot_duties("/eth/v2/validator/duties/proposer/2", proposer_duties());
         assert!(send(&mut harness).is_empty(), "a refetch does not sign again");
+        let mut changed = proposer_duties();
+        changed["dependent_root"] = json!(hex32(0xe0));
+        harness.answer_slot_duties("/eth/v2/validator/duties/proposer/2", changed);
+        harness.sign(&signing[0], 0xb2);
+        assert!(harness.sent().is_empty(), "drop an old answer after a reorg");
+        let fresh = send(&mut harness);
+        assert_eq!(fresh.len(), 1, "a new dependent root needs its own preferences");
+        assert_ne!(fresh[0].work, signing[0].work);
     }
 
     /// A block produced with its payload, signed by `proposer_index`, and its
@@ -964,7 +1061,7 @@ mod tests {
         let signing = harness.signing();
         assert_eq!(signing.len(), 1, "the envelope waits for its block");
         assert_eq!(signing[0].work, KeyWork::Sign {
-            signing_root: signing_root(DOMAIN_BEACON_PROPOSER, &block_root),
+            signing_root: signing_root(DOMAIN_BEACON_PROPOSER, &block_root)
         });
         harness.sign(&signing[0], 0xb1);
         let publish = harness.sent();
@@ -978,7 +1075,7 @@ mod tests {
         let signing = harness.signing();
         let envelope_root = ExecutionPayloadEnvelopeView::hash_tree_root_pq(&envelope);
         assert_eq!(signing[0].work, KeyWork::Sign {
-            signing_root: signing_root(DOMAIN_BEACON_BUILDER, &envelope_root),
+            signing_root: signing_root(DOMAIN_BEACON_BUILDER, &envelope_root)
         });
         harness.sign(&signing[0], 0xe1);
         let envelope_publish = harness.sent();

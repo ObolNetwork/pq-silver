@@ -285,7 +285,9 @@ fn read_message_length(
 mod tests {
     use silver_common::{
         ForkName, PeerConnectionId, StreamProtocol, TCache, TCacheId, TReadMode, encode_varint,
-        publish_payload_len, ssz_view::SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX, test_util::TestReader,
+        publish_payload_len,
+        ssz_view::{ATTESTER_SLASHING_PQ_MAX, SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX},
+        test_util::TestReader,
     };
 
     use super::*;
@@ -355,10 +357,14 @@ mod tests {
 
     #[test]
     fn pq_variable_size_gossip_bounds_before_decompression() {
-        for (topic, max) in
-            [(GossipTopic::ExecutionPayloadBid, SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX)]
-        {
+        for (topic, max) in [
+            (GossipTopic::ExecutionPayloadBid, SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX),
+            (GossipTopic::AttesterSlashing, ATTESTER_SLASHING_PQ_MAX),
+        ] {
             let read = |n| read_message_length(&snappy_length_prefix(n), &topic, ForkName::Pq);
+            let min = topic.min_uncompressed_size(ForkName::Pq);
+            assert!(matches!(read(min - 1), Err(Error::GossipPayloadTooSmall)));
+            assert_eq!(read(min).unwrap(), min);
             assert_eq!(read(max).unwrap(), max);
             assert!(matches!(read(max + 1), Err(Error::GossipPayloadTooLarge)));
         }

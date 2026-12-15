@@ -8,11 +8,14 @@ pub struct EpochBalances {
     /// Validators active in this epoch, including slashed validators until
     /// exit.
     pub active_validators: u64,
-    /// Spec `get_total_active_balance`: slashed included, ≥ one increment.
+    /// All active stake including slashed validators until exit, ≥ one
+    /// increment.
     pub total_active: u64,
-    /// Unslashed previous-epoch-active TIMELY_TARGET effective balance.
+    /// PQ `get_total_active_balance` counts only the current attesting set.
+    pub pq_attesting: Option<u64>,
+    /// Pre-PQ unslashed previous-epoch-active TIMELY_TARGET effective balance.
     pub previous_target: u64,
-    /// Unslashed current-epoch-active TIMELY_TARGET effective balance.
+    /// Pre-PQ unslashed current-epoch-active TIMELY_TARGET effective balance.
     pub current_target: u64,
 }
 
@@ -21,6 +24,7 @@ impl Default for EpochBalances {
         Self {
             active_validators: 0,
             total_active: EFFECTIVE_BALANCE_INCREMENT,
+            pq_attesting: None,
             previous_target: 0,
             current_target: 0,
         }
@@ -79,15 +83,25 @@ impl EpochBalances {
         Self {
             active_validators,
             total_active: total_active.max(EFFECTIVE_BALANCE_INCREMENT),
+            pq_attesting: None,
             previous_target,
             current_target,
         }
     }
 
-    /// Updates effective balance sum in case attested validators moved back
-    /// from slashed state
+    /// PQ weighs the two cores directly from the participation columns.
+    pub fn set_pq_attesting_balance(&mut self, balance: u64) {
+        self.pq_attesting = Some(balance.max(EFFECTIVE_BALANCE_INCREMENT));
+        self.previous_target = 0;
+        self.current_target = 0;
+    }
+
+    /// Count newly set target flags on unslashed validators.
     #[inline]
     pub fn add_target_attesters(&mut self, is_current: bool, effective_balance: u64) {
+        if self.pq_attesting.is_some() {
+            return;
+        }
         if is_current {
             self.current_target += effective_balance;
         } else {
@@ -100,6 +114,9 @@ impl EpochBalances {
     #[inline]
     pub fn remove_slashed(&mut self, row: EpochBalancesRow, current_epoch: Epoch) {
         debug_assert!(!row.slashed, "remove_slashed on an already-slashed validator");
+        if self.pq_attesting.is_some() {
+            return;
+        }
         if row.counts_current_target(current_epoch) {
             self.current_target -= row.effective_balance;
         }

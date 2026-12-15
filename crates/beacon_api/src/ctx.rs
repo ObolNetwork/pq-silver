@@ -68,7 +68,7 @@ impl ApiCtx {
             .expect("beacon api needs the anchor state published");
         Self {
             statics: StaticBodies::new(spec),
-            identity: Identity::new(keypair, local_enr, identify),
+            identity: Identity::new(keypair, local_enr, identify, spec.is_pq_at(anchor_epoch)),
             spec: spec.clone(),
             state,
             node_status: NodeStatus::at_anchor(anchor_header.slot, anchor_root, anchor_epoch),

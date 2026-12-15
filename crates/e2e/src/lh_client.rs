@@ -49,10 +49,11 @@ pub const IDENTIFY_AGENT_VERSION: &str = "lh-test/0.1";
 pub const PING_PROTOCOL: &str = "/eth2/beacon_chain/req/ping/1/ssz_snappy";
 pub const STATUS_V2_PROTOCOL: &str = "/eth2/beacon_chain/req/status/2/ssz_snappy";
 pub const METADATA_V3_PROTOCOL: &str = "/eth2/beacon_chain/req/metadata/3/ssz_snappy";
+pub const METADATA_V4_PROTOCOL: &str = "/eth2/beacon_chain/req/metadata/4/ssz_snappy";
 
 /// Whether a given protocol has a SSZ request body. MetaData is empty.
 fn has_request_body(p: &StreamProtocol) -> bool {
-    p.as_ref() != METADATA_V3_PROTOCOL
+    !matches!(p.as_ref(), METADATA_V3_PROTOCOL | METADATA_V4_PROTOCOL)
 }
 
 #[derive(Default, Clone)]
@@ -480,7 +481,7 @@ impl Default for LhClient {
 }
 
 fn eth2_protocols() -> Vec<(StreamProtocol, ProtocolSupport)> {
-    [PING_PROTOCOL, STATUS_V2_PROTOCOL, METADATA_V3_PROTOCOL]
+    [PING_PROTOCOL, STATUS_V2_PROTOCOL, METADATA_V3_PROTOCOL, METADATA_V4_PROTOCOL]
         .into_iter()
         .map(|p| (StreamProtocol::new(p), ProtocolSupport::Full))
         .collect()
@@ -493,6 +494,7 @@ fn static_protocol(p: &str) -> &'static str {
         PING_PROTOCOL => PING_PROTOCOL,
         STATUS_V2_PROTOCOL => STATUS_V2_PROTOCOL,
         METADATA_V3_PROTOCOL => METADATA_V3_PROTOCOL,
+        METADATA_V4_PROTOCOL => METADATA_V4_PROTOCOL,
         other => panic!("unknown eth2 protocol {other}"),
     }
 }

@@ -59,6 +59,20 @@ pub(crate) fn weak_subjectivity_period_gloas(
     scratch: &mut Vec<u32>,
 ) -> u64 {
     let epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
+    if view.is_pq() {
+        // Unlike LMD weights, both totals include slashed members.
+        let set = view.epoch.pq_tail().get(epoch).expect("current attesting set");
+        let stake = |indices: &[u32]| {
+            indices.iter().map(|&i| view.validators.effective_balance(i as usize)).sum::<u64>()
+        };
+        let core = stake(&set.core);
+        let attesting = core + stake(&set.orbit);
+        return ws_period_gloas_impl(
+            cfg,
+            attesting.max(EFFECTIVE_BALANCE_INCREMENT),
+            Some(core.max(EFFECTIVE_BALANCE_INCREMENT)),
+        );
+    }
     scratch.clear();
     view.validators.active_indices_into(epoch, scratch);
     if scratch.is_empty() {
@@ -71,13 +85,12 @@ pub(crate) fn weak_subjectivity_period_gloas(
         .sum::<u64>()
         .max(EFFECTIVE_BALANCE_INCREMENT);
 
-    ws_period_gloas_impl(cfg, total)
+    ws_period_gloas_impl(cfg, total, None)
 }
 
-/// EIP-8061 weak-subjectivity period from the total active balance (Gwei).
-/// Pure arithmetic, split out so it can be unit-tested without a materialised
-/// state.
-fn ws_period_gloas_impl(cfg: &SpecConfig, total_active_balance: u64) -> u64 {
+/// All churn limits use the total active balance (the attesting set at PQ).
+/// At PQ the stake whose safety decays is just the core.
+fn ws_period_gloas_impl(cfg: &SpecConfig, total_active_balance: u64, core: Option<u64>) -> u64 {
     let floor_to_increment = |gwei: u64| gwei - gwei % EFFECTIVE_BALANCE_INCREMENT;
 
     // Base balance churn (spec `get_balance_churn_limit`, Gloas quotient).
@@ -92,20 +105,28 @@ fn ws_period_gloas_impl(cfg: &SpecConfig, total_active_balance: u64) -> u64 {
     let consolidation =
         floor_to_increment(total_active_balance / cfg.consolidation_churn_limit_quotient);
 
-    // Weighted churn: exit ×4/3, activation ×2/3, consolidation ×2 — the shared
-    // ÷2 is folded into the denominator below, matching the spec expression.
-    let delta = 2 * exit / 3 + activation / 3 + consolidation;
+    // PQ core entry churn equals the exit limit. Keep the two divisions
+    // separate since the spec rounds each term down in Gwei.
+    let mut delta = 2 * exit / 3 + activation / 3 + consolidation;
+    let (stake, delay) = if let Some(core) = core {
+        delta += exit / 3;
+        (core, cfg.min_validator_withdrawability_delay)
+    } else {
+        (total_active_balance, MIN_WITHDRAWABILITY_DELAY)
+    };
     // `base >= min_per_epoch_churn_limit_electra > 0`, so `delta > 0` (no
     // div-by-zero). u128 numerator is defensive; u64 doesn't overflow at
     // realistic stake.
-    let churn_epochs =
-        (SAFETY_DECAY as u128 * total_active_balance as u128) / (2 * delta as u128 * 100);
-    MIN_WITHDRAWABILITY_DELAY + churn_epochs as u64
+    let churn_epochs = (SAFETY_DECAY as u128 * stake as u128) / (2 * delta as u128 * 100);
+    delay + churn_epochs as u64
 }
 
 #[cfg(test)]
 mod tests {
-    use silver_beacon_state_data::SpecConfig;
+    use silver_beacon_state_data::{
+        BeaconState, EpochStateFinalized, SpecConfig, ValSeed,
+        pq_variant::{AttestingSet, PQ_FORK_VERSION},
+    };
 
     use super::*;
 
@@ -113,15 +134,60 @@ mod tests {
     #[test]
     fn gloas_ws_period_roughly_seven_days() {
         let total = 1_000_000u64 * 32 * EFFECTIVE_BALANCE_INCREMENT;
-        assert_eq!(ws_period_gloas_impl(&SpecConfig::mainnet(), total), 1563);
+        assert_eq!(ws_period_gloas_impl(&SpecConfig::mainnet(), total, None), 1563);
     }
 
     /// A degenerate near-empty active set clamps to the withdrawability floor.
     #[test]
     fn gloas_ws_period_min_floor() {
         assert_eq!(
-            ws_period_gloas_impl(&SpecConfig::mainnet(), EFFECTIVE_BALANCE_INCREMENT),
+            ws_period_gloas_impl(&SpecConfig::mainnet(), EFFECTIVE_BALANCE_INCREMENT, None),
             MIN_WITHDRAWABILITY_DELAY
         );
+    }
+
+    #[test]
+    fn pq_ws_counts_core_entry_as_a_separately_rounded_third_of_exit_churn() {
+        // Pinned minimal-vector balances, with the mainnet churn quotients.
+        // Exit, activation and core entry are each 64 ETH, consolidation 4.
+        let cfg = SpecConfig {
+            churn_limit_quotient_gloas: 32_768,
+            consolidation_churn_limit_quotient: 65_536,
+            ..SpecConfig::minimal()
+        };
+        let core = 262_144 * EFFECTIVE_BALANCE_INCREMENT;
+        let total = core + 1024 * EFFECTIVE_BALANCE_INCREMENT;
+        assert_eq!(ws_period_gloas_impl(&cfg, total, Some(core)), 402);
+    }
+
+    #[test]
+    fn pq_ws_uses_core_for_stake_and_the_whole_attesting_set_for_churn() {
+        let seeds: Vec<_> = (0..64)
+            .map(|_| ValSeed {
+                effective_balance: 1500 * EFFECTIVE_BALANCE_INCREMENT,
+                activation_epoch: 0,
+                ..Default::default()
+            })
+            .collect();
+        let mut state =
+            BeaconState::for_test(EpochStateFinalized::default(), &seeds, SLOTS_PER_EPOCH);
+        let mut fork = state.fresh_fork_writer();
+        let mut epoch = fork.epoch.roll_inheriting(None);
+        epoch.state_mut().fork.current_version = PQ_FORK_VERSION;
+        epoch.pq_tail_mut().set(AttestingSet {
+            epoch: 1,
+            core: (0..32).collect(),
+            orbit: (32..48).collect(),
+            orbit_candidate_count: 32,
+        });
+        fork.epoch_idx = Some(epoch.commit());
+        let cfg = SpecConfig {
+            churn_limit_quotient_gloas: 128,
+            consolidation_churn_limit_quotient: 256,
+            ..SpecConfig::mainnet()
+        };
+        // 48,000 ETH of core and 72,000 ETH for the churn limits yield
+        // two epochs. Counting only core for churn gives three, all active one.
+        assert_eq!(weak_subjectivity_period_gloas(&cfg, &fork.read(), &mut vec![]), 258);
     }
 }

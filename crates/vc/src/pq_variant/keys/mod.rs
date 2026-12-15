@@ -27,7 +27,7 @@ use crate::config::SignerConfig;
 pub struct ValidatorKey {
     pub privkey: Box<[u8; 32]>,
     pub vrf_seed: Box<[u8; 32]>,
-    /// Stated by a JSON key file. A keystore's is derived as its key loads.
+    /// Stated by JSON keys and keystores. Derived for mnemonic accounts.
     pub pubkey: Option<XMSSPubkey>,
     /// Where it was read from.
     pub source: PathBuf,

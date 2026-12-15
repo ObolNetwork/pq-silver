@@ -1,11 +1,109 @@
 mod pending;
 
 pub(super) use pending::{Pending, VerifiedColumns, envelope_block_root, sidecar_head};
-use silver_beacon_state_data::SpecConfig;
-use silver_common::{
-    SignedBlockLayout, block_root, body_offsets::BodyOffsets, merkle::B256,
-    ssz_view::ExecutionPayloadBidView,
+use silver_beacon_state_data::{
+    BUILDER_INDEX_SELF_BUILD, BeaconStateReader, SLOTS_PER_EPOCH, SpecConfig, bls, pq::xmss_pubkey,
+    xmss::SignatureCheck,
 };
+use silver_common::{
+    GossipTopic, SignedBlockLayout, block_root,
+    body_offsets::BodyOffsets,
+    merkle::B256,
+    ssz_view::{
+        BYTES_PER_KZG_COMMITMENT, ExecutionPayloadBidView, SignedBeaconBlockPqView, XMSSPubkey,
+    },
+};
+
+/// The response context is checked against the resolved block's slot, even
+/// when the response is a column or an envelope fetched by root.
+#[derive(Clone, Copy)]
+pub(crate) struct BackfillContext<'a> {
+    pub(crate) state: &'a BeaconStateReader,
+    pub(crate) fork_digest: [u8; 4],
+}
+
+enum Signer {
+    Known { pubkey: XMSSPubkey, domain: B256 },
+    UnknownBuilder,
+}
+
+impl BackfillContext<'_> {
+    pub(super) fn matches_fork(self, spec: &SpecConfig, slot: u64) -> bool {
+        self.state.read(|view| view.imm.genesis_validators_root).is_some_and(|root| {
+            self.fork_digest == spec.fork_digest_at(slot / SLOTS_PER_EPOCH, &root)
+        })
+    }
+
+    /// Validator indices are stable. A builder index can be reused, so a
+    /// later snapshot identifies its original holder only if the current
+    /// deposit predates the block's epoch. Copy keys out before verification.
+    fn signer(
+        self,
+        spec: &SpecConfig,
+        slot: u64,
+        proposer: u64,
+        builder: u64,
+        domain_type: u32,
+    ) -> Option<Signer> {
+        let epoch = slot / SLOTS_PER_EPOCH;
+        self.state
+            .read(|view| {
+                if !view.is_pq() || view.slot.state().slot < slot {
+                    return None;
+                }
+                let pubkey = if builder == BUILDER_INDEX_SELF_BUILD {
+                    let index = usize::try_from(proposer).ok()?;
+                    if index >= view.validators.count() {
+                        return None;
+                    }
+                    *view.validator_xmss_pubkey(index)?
+                } else {
+                    let Some(original) = view
+                        .builders
+                        .get(usize::try_from(builder).ok()?)
+                        .filter(|b| b.deposit_epoch < epoch)
+                    else {
+                        return Some(Signer::UnknownBuilder);
+                    };
+                    *xmss_pubkey(&original.pubkey)
+                };
+                let domain = bls::compute_domain(
+                    domain_type,
+                    spec.fork_version_at(epoch),
+                    &view.imm.genesis_validators_root,
+                );
+                Some(Signer::Known { pubkey, domain })
+            })
+            .flatten()
+    }
+
+    pub(super) fn verify_block(self, spec: &SpecConfig, facts: &BlockFacts, block: &[u8]) -> bool {
+        if !self.matches_fork(spec, facts.slot) {
+            return false;
+        }
+        if !spec.is_pq_at_slot(facts.slot) {
+            return true;
+        }
+        if facts.slot == 0 {
+            return super::genesis::GenesisBlock::valid_pq_block(block);
+        }
+        let Some(Signer::Known { pubkey, domain }) = self.signer(
+            spec,
+            facts.slot,
+            SignedBeaconBlockPqView::proposer_index(block),
+            BUILDER_INDEX_SELF_BUILD,
+            bls::DOMAIN_BEACON_PROPOSER,
+        ) else {
+            return false
+        };
+        SignatureCheck {
+            public_key: &pubkey,
+            signing_root: bls::compute_signing_root(&facts.block_root, &domain),
+            signature: SignedBeaconBlockPqView::signature(block),
+        }
+        .verify()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PayloadFacts {
@@ -74,8 +172,18 @@ impl BlockFacts {
         let fork = spec.body_fork_at_slot(slot);
         // the root hashes some malformed bodies like a valid one, so linkage alone does
         // not pin the bytes
-        if !fork.check_canonical(layout.body(buffer)) {
-            silver_log::warn!(slot, "backfill block has non-canonical body");
+        let valid = if layout == SignedBlockLayout::Pq {
+            let max_blobs =
+                spec.blob_params_at(slot / SLOTS_PER_EPOCH).max_blobs_per_block as usize;
+            GossipTopic::BeaconBlock.check_pq_signed_message(buffer).is_ok() &&
+                layout
+                    .blob_kzg_commitments(buffer)
+                    .is_some_and(|list| list.len() / BYTES_PER_KZG_COMMITMENT <= max_blobs)
+        } else {
+            fork.check_canonical(layout.body(buffer))
+        };
+        if !valid {
+            silver_log::warn!(slot, "backfill block has invalid body");
             return None;
         }
         Some(Self {
@@ -102,15 +210,24 @@ pub(in crate::store) mod fixtures {
         sync::{Arc, LazyLock},
     };
 
-    use silver_beacon_state_data::{SLOTS_PER_EPOCH, SpecConfig};
+    use silver_beacon_state_data::{
+        BeaconState, BeaconStateOwner, BeaconStateReader, Builder, EpochState, EpochStateFinalized,
+        FinalizedValidators, Fork, HashFormat, SLOTS_PER_EPOCH, SpecConfig, ValidatorsGroup,
+        pq::{PQ_FORK_VERSION, xmss_pubkey_padded},
+    };
     use silver_common::{
-        TCache, TCacheProducer, TRead, body_root, column_util,
+        ExecutionBlockHeader, SignedBlockLayout, TCache, TCacheProducer, TRead, body_root,
+        column_util,
         merkle::B256,
         ssz_hash::kzg_commitments_inclusion_proof,
+        ssz_hash_gloas::RequestsLayout,
+        ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ_ROOT,
         ssz_view::{
-            EXECUTION_PAYLOAD_FIXED_GLOAS, NUMBER_OF_COLUMNS, SIGNED_BLS_FIXED, SIGNED_PQ_FIXED,
+            EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_FIXED_GLOAS,
+            ExecutionPayloadEnvelopeView, NUMBER_OF_COLUMNS, SIGNED_BLS_FIXED, SIGNED_PQ_FIXED,
+            VRF_NODE_SIZE, XMSSPubkey,
         },
-        test_util::{SynthBid, SynthBlock},
+        test_util::{SynthBid, SynthBlock, empty_signed_envelope, empty_signed_envelope_pq},
     };
 
     pub(in crate::store) const GLOAS_FORK_EPOCH: u64 = 1;
@@ -163,6 +280,85 @@ pub(in crate::store) mod fixtures {
         SynthBlock::pq(slot, gloas_bid(commitments).parent_block_hash(BID_BLOCK_HASH))
             .parent_root(parent_root)
             .into_bytes()
+    }
+
+    pub(in crate::store) fn pq_reader(pubkey: &XMSSPubkey, slot: u64) -> BeaconStateReader {
+        let epoch = EpochStateFinalized::from_state(EpochState {
+            fork: Fork {
+                previous_version: PQ_FORK_VERSION,
+                current_version: PQ_FORK_VERSION,
+                epoch: 0,
+            },
+            ..Default::default()
+        });
+        let mut state = BeaconState::for_test(epoch, &[], slot);
+        let mut record = pubkey.to_vec();
+        record.extend_from_slice(&[0; VRF_NODE_SIZE + 32]);
+        record.extend_from_slice(&32_000_000_000u64.to_le_bytes());
+        record.push(0);
+        for epoch in [0, 0, u64::MAX, u64::MAX] {
+            record.extend_from_slice(&epoch.to_le_bytes());
+        }
+        state.validators = ValidatorsGroup::new(
+            FinalizedValidators::try_new_xmss(&record).unwrap(),
+            HashFormat::Progressive,
+        );
+        let mut id = state.roll_fresh();
+        let mut builders = state.builders.roll_from(id.builders_idx);
+        for deposit_epoch in [0, 1] {
+            builders.push(Builder {
+                pubkey: xmss_pubkey_padded(pubkey),
+                deposit_epoch,
+                ..Default::default()
+            });
+        }
+        id.builders_idx = builders.commit();
+        let mut owner = BeaconStateOwner::new(state);
+        owner.publish_state_id(id);
+        owner.reader()
+    }
+
+    pub(in crate::store) fn payload_pair(
+        slot: u64,
+        builder: u64,
+        layout: SignedBlockLayout,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let (mut signed, offset, requests_root) = match layout {
+            SignedBlockLayout::Pq => (
+                empty_signed_envelope_pq(slot, [0; 32]),
+                SIGNED_PQ_FIXED,
+                *EMPTY_EXECUTION_REQUESTS_PQ_ROOT,
+            ),
+            SignedBlockLayout::Gloas => (
+                empty_signed_envelope(slot, [0; 32]),
+                SIGNED_BLS_FIXED,
+                RequestsLayout::Gloas.empty_root(),
+            ),
+            _ => unreachable!(),
+        };
+        let message = &mut signed[offset..];
+        message[8..16].copy_from_slice(&builder.to_le_bytes());
+        let hash = ExecutionBlockHeader::gloas(
+            ExecutionPayloadEnvelopeView::payload(message),
+            &[0; 32],
+            ExecutionPayloadEnvelopeView::execution_requests(message),
+        )
+        .unwrap()
+        .hash();
+        let payload = &mut message[EXECUTION_PAYLOAD_ENVELOPE_MIN..];
+        payload[472..504].copy_from_slice(&hash);
+        let bid = SynthBid::new(&[])
+            .builder_index(builder)
+            .block_hash(hash)
+            .execution_requests_root(requests_root);
+        let block = match layout {
+            SignedBlockLayout::Pq => SynthBlock::pq(slot, bid),
+            SignedBlockLayout::Gloas => SynthBlock::gloas(slot, bid),
+            _ => unreachable!(),
+        }
+        .into_bytes();
+        message[16..48].copy_from_slice(&layout.block_root(&block));
+        (block, signed)
     }
 
     pub(in crate::store) fn fulu_blob_block(
@@ -304,6 +500,19 @@ mod tests {
         },
         *,
     };
+
+    #[test]
+    fn pq_genesis_requires_the_unsigned_genesis_encoding() {
+        let spec = SpecConfig { gloas_fork_epoch: 0, pq_fork_epoch: 0, ..SpecConfig::mainnet() };
+        let mut block = pq_chain_block(0, [0; 32], &[]);
+        let state = silver_beacon_state_data::BeaconStateOwner::published_empty_test(0).reader();
+        let context =
+            BackfillContext { state: &state, fork_digest: spec.fork_digest_at(0, &[0; 32]) };
+        let facts = BlockFacts::of(&block, &spec).unwrap();
+        assert!(context.verify_block(&spec, &facts, &block));
+        block[4] = 1;
+        assert!(!context.verify_block(&spec, &facts, &block));
+    }
 
     #[test]
     fn empty_commitment_lists_are_recognized_across_block_layouts() {

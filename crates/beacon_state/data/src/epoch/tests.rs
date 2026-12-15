@@ -31,7 +31,7 @@ fn ptc_window_seeds_overrides_and_folds() {
     let mut base = EpochStateFinalized::default();
     let mut base_win = zeroed_ptc_window();
     base_win[1][2] = 0xBEEF;
-    base.ptc_window = PtcWindow::new(base_win);
+    base.ptc_window = PtcWindow::new(base_win, PTC_SIZE);
 
     let mut g = EpochGroup::new(base);
     let winner = {

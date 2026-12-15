@@ -85,11 +85,10 @@ impl<'a> PtcDuty<'a> {
         committees.iter().enumerate().flat_map(move |(slot_in_epoch, committee)| {
             let slot = epoch * SLOTS_PER_EPOCH + slot_in_epoch as u64;
 
-            // The committee may contain duplicates (a/c the spec) so we need top remove
-            // any.
+            // A validator can occupy several positions in the same slot.
             let mut seen = FxHashSet::default();
 
-            committee
+            committee[..view.epoch.ptc_window().committee_size()]
                 .iter()
                 .filter(|ix| indices.binary_search(ix).is_ok())
                 .filter(move |ix| seen.insert(*ix))

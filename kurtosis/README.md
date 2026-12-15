@@ -27,6 +27,8 @@ Linux only. The host process joins the enclave over the Docker bridge.
 | `run-reth.sh` | Runs silver's own reth from the files in `el/`. |
 | `net-vc.yaml` | Fulu, two silver nodes, with a Lighthouse VC and a Prysm VC. |
 | `net-vc-gloas.yaml` | Silver with a Lighthouse VC, crossing Fulu to Gloas at epoch 4. |
+| `net-pq.yaml` | Network parameters for an organizer-supplied orb-devnet-0 package. |
+| `check-orbit.py` | Verify the supplied Orbit genesis and compare beacon REST endpoints. |
 | `gloas-proposals.yaml` | Assertoor test for `net-vc-gloas.yaml`. |
 | `prepare-package.sh` | Downloads the pinned ethereum-package and adds the Assertoor test. Prints its path. |
 | `build-image.sh` | Builds the Dockerfile's `kurtosis` target, `silver:proposing` by default. It adds the busybox shell that the launcher's `sh -c` needs. |
@@ -34,6 +36,83 @@ Linux only. The host process joins the enclave over the Docker bridge.
 `setup.sh` generates `silver-devnet.toml`, `silver-devnet-network/` and `el/`.
 `prepare-package.sh` and `build-image.sh` write to `.cache/`.
 All of these are gitignored.
+
+## Orbit at genesis
+
+Generate the pinned PQ fixtures and replay them in Silver from the repository root.
+This uses Git, Python 3 with venv support, and uv 0.13.4 or newer. If uv is
+absent, Make installs a private copy under the spec checkout. The first run
+fetches the spec and its locked Python dependencies.
+
+```bash
+make -C crates/beacon_state/tile -j2 pq-test PRESETS="mainnet minimal"
+```
+
+Use `pq` in place of `pq-test` to generate only. Add
+`PQ_SPEC_REPO=/absolute/path/to/consensus-specs` to fetch the pinned commit
+from a local Git repository. The default Make target also prepares the
+ordinary EF release for `just test`. The Orbit cases go under
+`crates/beacon_state/tile/consensus-spec-tests/tests/<preset>/pq/`.
+Use `make -B` with the same arguments to rebuild a damaged fixture cache.
+The Python generator skips tests marked for other forks in shared directories.
+The Rust runners require the selected PQ cases to be present.
+Upstream block fixtures marked `bls_setting: 2` carry placeholder signatures.
+Only those fixtures use the preverified import path. They still check RANDAO
+and state roots, and an over-budget block must fail a signature-count check.
+
+The signed block in `sanity/blocks/orb_devnet_0/late_mixed_vote` includes
+slot 1 votes from a core and an orbit validator at slot 3. Silver checks
+the genesis SSZ round trip, state and duty roots, block import and rejection
+of corrupted signatures. These deterministic test keys and VRF secrets are
+public and unsafe for a live network.
+
+### Check a shared network
+
+Merge the `network_params` in `net-pq.yaml` into a compatible ethereum-package
+configuration. Keep the organizer's three participants, CL/VC and EL images,
+network identifiers and genesis inputs. The overlay ships with no participants
+because those images are still undecided. The historical `net-pq-prysm.yaml`
+uses an incompatible protocol.
+
+The network needs leanVM 0.24 keys and VRF roots registered at genesis.
+The devnet-0 EIP-8483 contracts at `ethereum/sys-asm@fa4dbd67` still expect
+the older key format. Do not submit new registrations after genesis.
+Supply 24,000 compounding validators in groups of 75. Each group contains
+one chunk of 25 at 1,000–2,000 ETH and two chunks of 25 at 32–100 ETH.
+The mainnet preset retains
+the 2,048 ETH cap and uses a 7,168-validator core and a 1,024-validator orbit.
+The organizer's genesis generator must encode this distribution and the
+initial duties in `genesis.ssz`.
+
+Use one signing owner and a durable `--data-dir` for each validator key.
+On first boot, `silver-vc` can load a generator's `--xmss-cache-url` and its
+sibling files or generate pruned trees from `--key-ranges`. It verifies the
+XMSS and VRF caches against genesis before accepting signing requests.
+Allow time and memory for both caches at startup.
+
+Use `--init-leaf-records` once for new keys. If any registration proofs were
+signed, also supply `--pq-registrations` with the complete JSON lines from
+`eth2-val-tools pq-registration`, including unsubmitted proofs. This file must
+cover every key in the signing process. Run unused keys separately if needed.
+On restart, reuse the same data directory and omit `--init-leaf-records`.
+Never recreate a lost counter or share keys with a builder.
+
+After `make pq`, point `NETWORK_DIR` at the actual `config.yaml` and
+`genesis.ssz` directory. The first command below checks the files offline.
+The second also checks that running nodes agree on the genesis block,
+head and finalized checkpoint. Use beacon REST base URLs without the
+`/eth/v1` path.
+
+```bash
+spec=crates/beacon_state/tile/target/consensus-specs-eda0e51e7ff0411b57e2947a285225c4f5ad059a
+"$spec/.venv/bin/python" kurtosis/check-orbit.py "$NETWORK_DIR"
+"$spec/.venv/bin/python" kurtosis/check-orbit.py "$NETWORK_DIR" \
+  "$SILVER_URL" "$PEER1_URL" "$PEER2_URL" --minimum-epoch 2
+```
+
+Run the comparison again with a later minimum epoch to check progress,
+including after a node catches up. The check takes a snapshot. If a block
+arrives between queries, repeat it once all nodes have processed that block.
 
 ## Host process
 

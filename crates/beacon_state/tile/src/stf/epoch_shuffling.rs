@@ -4,10 +4,7 @@ use silver_beacon_state_data::{
     StateWriterView, ValidatorsView, committee_range, pq_variant::StateTail,
 };
 
-use crate::{
-    pq_variant,
-    shuffling::{DOMAIN_BEACON_ATTESTER, Seed},
-};
+use crate::shuffling::{DOMAIN_BEACON_ATTESTER, Seed};
 
 /// One epoch's attester shuffling and the committee split it implies.
 pub struct EpochShuffling<'a> {
@@ -28,8 +25,8 @@ impl<'a> EpochShuffling<'a> {
             &rv.validators,
             &rv.randao_mixes,
             epoch,
-            rv.imm.committee_count(epoch),
-            (epoch >= rv.imm.pq_fork_epoch).then(|| rv.epoch.pq_tail()),
+            rv.imm.committee_count(),
+            rv.is_pq().then(|| rv.epoch.pq_tail()),
             buf,
         )
     }
@@ -45,7 +42,7 @@ impl<'a> EpochShuffling<'a> {
             &view.validators.reader(),
             &view.randao_mixes.reader(),
             target_epoch,
-            view.imm.committee_count(target_epoch),
+            view.imm.committee_count(),
             state.is_pq(view.imm).then(|| state.pq_tail()),
             buf,
         )
@@ -65,7 +62,7 @@ impl<'a> EpochShuffling<'a> {
         Self::new(buf, required_validator_count, committee_count)
     }
 
-    /// `epoch`'s active set, sorted, and the seed that shuffles it.
+    /// `epoch`'s attesters, sorted, and the seed that shuffles them.
     pub(crate) fn unshuffled_into(
         validators: &ValidatorsView,
         randao: &RandaoMixesView,
@@ -74,7 +71,11 @@ impl<'a> EpochShuffling<'a> {
         buf: &mut Vec<u32>,
     ) -> Seed {
         if let Some(tail) = tail {
-            pq_variant::attesting_indices(validators, tail, epoch, buf);
+            buf.clear();
+            if let Some(set) = tail.get(epoch) {
+                buf.extend(set.indices());
+                buf.sort_unstable();
+            }
         } else {
             validators.active_indices_into(epoch, buf);
         }
@@ -120,7 +121,7 @@ impl<'a> EpochShuffling<'a> {
     }
 
     /// Proportional split, so sizes differ by at most one and the committees
-    /// partition `shuffled` exactly — every active validator lands in one.
+    /// partition `shuffled` exactly. Every selected attester lands in one.
     pub fn committee(&self, slot: Slot, committee_index: usize) -> &'a [u32] {
         &self.shuffled
             [committee_range(self.shuffled.len(), self.committees_per_slot, slot, committee_index)]
@@ -154,11 +155,13 @@ impl<'a> ShufflingRef<'a> {
 
 #[cfg(test)]
 mod tests {
+    use silver_beacon_state_data::SLOTS_PER_EPOCH;
+
     use super::EpochShuffling;
 
     #[test]
     fn committee_slicing() {
-        let shuffled: Vec<u32> = (0..640).collect();
+        let shuffled: Vec<u32> = (0..20 * SLOTS_PER_EPOCH as u32).collect();
         let shuffling = EpochShuffling::with_committees_per_slot(&shuffled, 2);
 
         let c = shuffling.committee(0, 0);
@@ -168,7 +171,7 @@ mod tests {
         assert_eq!(c1.len(), 10);
         assert_ne!(c[0], c1[0]);
 
-        let c_last = shuffling.committee(31, 1);
+        let c_last = shuffling.committee(SLOTS_PER_EPOCH - 1, 1);
         assert_eq!(c_last.len(), 10);
     }
 }

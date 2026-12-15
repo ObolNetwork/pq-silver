@@ -1,52 +1,38 @@
-use silver_beacon_state_data::{
-    Epoch, SpecConfig, StateReadView, pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ,
-};
-use silver_common::{
-    SubnetsBySlot,
-    ssz_view::{BeaconBlockBodyPqView, MAX_ATTESTATIONS_PQ, MAX_COMMITTEES_PER_SLOT_PQ},
-};
-
-use crate::{
-    ctx::ApiCtx,
-    http::{json::Json, response::Response, router::Request},
-    validator::attester_duties::AttesterDuty,
+use silver_beacon_state_data::SpecConfig;
+use silver_preset::{
+    PREREGISTRATION_EXPIRY_EPOCHS, PREREGISTRATIONS_LIMIT,
+    pq_variant::{
+        ATTESTING_SET_EPOCHS, ATTESTING_SET_LIMIT, MAX_ATTESTATION_SIGNATURES_PER_BLOCK,
+        MAX_ATTESTATIONS_PQ, MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK, MAX_ATTESTER_SLASHINGS_PQ,
+        MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK, PTC_SIZE_PQ,
+    },
 };
 
-pub(crate) fn configured(spec: &SpecConfig) -> [(&'static str, u64); 5] {
+pub(crate) fn configured(spec: &SpecConfig) -> [(&'static str, u64); 15] {
     [
-        ("MAX_COMMITTEES_PER_SLOT_PQ", MAX_COMMITTEES_PER_SLOT_PQ as u64),
-        ("MIN_ATTESTATION_INCLUSION_DELAY_PQ", MIN_ATTESTATION_INCLUSION_DELAY_PQ),
         ("MAX_ATTESTATIONS_PQ", MAX_ATTESTATIONS_PQ as u64),
-        ("X_MAX_COMMITTEE_COUNT_PER_SLOT", spec.pq.committee_limit),
+        ("MAX_ATTESTER_SLASHINGS_PQ", MAX_ATTESTER_SLASHINGS_PQ as u64),
+        ("MAX_ATTESTATION_SIGNATURES_PER_BLOCK", MAX_ATTESTATION_SIGNATURES_PER_BLOCK as u64),
+        (
+            "MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK",
+            MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK as u64,
+        ),
+        (
+            "MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK",
+            MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK as u64,
+        ),
+        ("PTC_SIZE_PQ", PTC_SIZE_PQ as u64),
+        ("ATTESTING_SET_EPOCHS", ATTESTING_SET_EPOCHS as u64),
+        ("ATTESTING_SET_LIMIT", ATTESTING_SET_LIMIT as u64),
+        ("PREREGISTRATIONS_LIMIT", PREREGISTRATIONS_LIMIT as u64),
+        ("PREREGISTRATION_EXPIRY_EPOCHS", PREREGISTRATION_EXPIRY_EPOCHS),
+        ("CORE_SIZE", spec.pq.core_size),
+        ("ORBIT_SIZE", spec.pq.orbit_size),
+        (
+            "UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY",
+            spec.pq.unregistered_validator_withdrawability_delay,
+        ),
         ("ATTESTATION_SUBNET_COUNT_PQ", spec.pq.subnet_count),
+        ("SUBNETS_PER_NODE_PQ", spec.pq.subnets_per_node),
     ]
-}
-
-pub(crate) fn post_attester_slashing(_req: &Request, _ctx: &ApiCtx, resp: &mut Response) {
-    resp.error(400, "PQ attester slashings unavailable");
-}
-
-#[derive(Default)]
-pub(crate) struct DutyFields {}
-
-impl DutyFields {
-    pub(crate) fn read(_view: &StateReadView, _epoch: Epoch, _index: u64) -> Option<Self> {
-        Some(Self::default())
-    }
-    pub(crate) fn subscribe(&self, _duty: &AttesterDuty, _by_slot: &mut SubnetsBySlot) {}
-    pub(crate) fn write(&self, _json: &mut Json) {}
-}
-
-impl Json<'_> {
-    pub(crate) fn pq_attestations(&mut self, body: &[u8]) {
-        debug_assert!(BeaconBlockBodyPqView::check_variant_fields(body));
-        self.key("attester_slashings");
-        self.begin_array();
-        self.end_array();
-        self.key("attestations");
-        self.begin_array();
-        self.end_array();
-    }
-
-    pub(crate) fn pq_body_tail(&mut self, _body: &[u8]) {}
 }

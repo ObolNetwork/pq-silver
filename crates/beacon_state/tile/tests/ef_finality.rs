@@ -68,6 +68,9 @@ fn finality_fork(fork: &str, cfg: SpecConfig) {
             }
         }
 
+        if fork == "pq" {
+            assert_eq!(block_count, 2 * silver_preset::SLOTS_PER_EPOCH as usize, "{name}");
+        }
         let mut pre = loader(&pre_path);
 
         let mut ok = true;
@@ -97,5 +100,8 @@ fn finality_fork(fork: &str, cfg: SpecConfig) {
         }
     }
     eprintln!("finality[{fork}]: {pass} passed, {fail} failed, {skip} skipped");
+    if fork == "pq" {
+        assert_eq!(skip, 0, "skipped Orbit finality cases");
+    }
     assert_eq!(fail, 0, "finality[{fork}]: {fail} test(s) failed");
 }

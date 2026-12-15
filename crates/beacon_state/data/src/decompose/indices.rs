@@ -5,7 +5,7 @@ impl BeaconState {
     /// The STF indexes the registries with these unchecked. A canonical state
     /// keeps them in range and the STF preserves that, so one check at load
     /// covers every fork built on it.
-    pub(super) fn check_indices(&self) -> Result<(), DecomposeError> {
+    pub(super) fn check_indices(&self, cfg: &crate::SpecConfig) -> Result<(), DecomposeError> {
         let validators = self.validators.finalized().validator_count();
         let builders = self.builders.finalized().len();
         let slot = self.slot_states.finalized().state();
@@ -28,6 +28,10 @@ impl BeaconState {
         }
         for &index in &epoch.state().proposer_lookahead {
             in_range("proposer_lookahead", index, validators)?;
+        }
+        if self.is_finalized_pq() {
+            let current = slot.slot / crate::SLOTS_PER_EPOCH;
+            epoch.pq_tail.validate_checkpoint(cfg, current, validators)?;
         }
 
         self.pending.partial_withdrawals.with_finalized_locked(|q| {

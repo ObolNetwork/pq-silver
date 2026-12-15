@@ -15,12 +15,17 @@ use silver_common::ssz_view::{
     PROPOSER_SLASHING_PQ_SIZE, PROPOSER_SLASHING_SIZE, ProposerSlashingPqView,
     ProposerSlashingView,
 };
-use silver_ssz::ssz_view::{IndexedAttestationView, MAX_ATTESTING_INDICES};
+use silver_ssz::ssz_view::{
+    AttesterSlashingPqView, IndexedAttestationPqView, IndexedAttestationView, MAX_ATTESTING_INDICES,
+};
 
 use crate::{
     error::{AttesterSlashingError, ProposerSlashingError, Result},
     ssz_hash,
-    stf::{for_each_ssz_list_item, get_beacon_proposer_index, initiate_validator_exit},
+    stf::{
+        attestation::verify_attesters_pq, for_each_ssz_list_item, get_beacon_proposer_index,
+        initiate_validator_exit,
+    },
     validate,
 };
 
@@ -267,7 +272,97 @@ fn index_values(indices: &[u8]) -> impl Iterator<Item = u64> + '_ {
     indices.as_chunks::<8>().0.iter().map(|vi| u64::from_le_bytes(*vi))
 }
 
-/// Pass 2 — validate data + state, slash the intersection. BLS verified.
+fn check_pq_indices(indexed: &[u8], count: usize) -> Result<(), AttesterSlashingError> {
+    if !IndexedAttestationPqView::has_valid_indices(indexed) {
+        let n = IndexedAttestationPqView::indices(indexed).len();
+        return Err(if n == 0 {
+            AttesterSlashingError::NoAttestingIndices
+        } else if n != IndexedAttestationPqView::signatures(indexed).len() {
+            AttesterSlashingError::Malformed { len: indexed.len() }
+        } else {
+            AttesterSlashingError::IndicesNotSorted
+        });
+    }
+    let vi = IndexedAttestationPqView::indices(indexed).last().expect("nonempty indices");
+    if vi >= count as u64 {
+        return Err(AttesterSlashingError::ValidatorOutOfRange { vi: vi as usize, count });
+    }
+    Ok(())
+}
+
+/// Spec `is_valid_indexed_attestation` for slashing evidence. Its target
+/// need not be in the block's two-epoch attestation inclusion window.
+pub fn verify_indexed_attestation_pq(
+    imm: &Immutable,
+    epoch: &EpochView,
+    validators: &ValidatorsView,
+    indexed: &[u8],
+) -> Result<(), AttesterSlashingError> {
+    if !IndexedAttestationPqView::check_canonical(indexed) {
+        return Err(AttesterSlashingError::Malformed { len: indexed.len() });
+    }
+    check_pq_indices(indexed, validators.count())?;
+    if !verify_attesters_pq(
+        imm,
+        epoch,
+        validators,
+        IndexedAttestationPqView::data(indexed),
+        IndexedAttestationPqView::indices(indexed),
+        IndexedAttestationPqView::signatures(indexed),
+    ) {
+        return Err(AttesterSlashingError::BadSignature);
+    }
+    Ok(())
+}
+
+fn slashing_indices(
+    slashing: &[u8],
+    is_pq: bool,
+    count: usize,
+) -> Result<(&[u8], &[u8]), AttesterSlashingError> {
+    if is_pq {
+        if !AttesterSlashingPqView::check_canonical(slashing) {
+            return Err(AttesterSlashingError::Malformed { len: slashing.len() });
+        }
+        let a = AttesterSlashingPqView::attestation_1(slashing);
+        let b = AttesterSlashingPqView::attestation_2(slashing);
+        if !is_slashable_attestation_data(
+            IndexedAttestationPqView::data(a).as_bytes(),
+            IndexedAttestationPqView::data(b).as_bytes(),
+        ) {
+            return Err(AttesterSlashingError::NotSlashableData);
+        }
+        check_pq_indices(a, count)?;
+        check_pq_indices(b, count)?;
+        return Ok((
+            IndexedAttestationPqView::attesting_indices(a),
+            IndexedAttestationPqView::attesting_indices(b),
+        ));
+    }
+
+    let (off1, off2) = attester_slashing_inner_offsets(slashing)?;
+    let d1 = &slashing[off1 + 4..off1 + 132];
+    let d2 = &slashing[off2 + 4..off2 + 132];
+    if !is_slashable_attestation_data(d1, d2) {
+        return Err(AttesterSlashingError::NotSlashableData);
+    }
+    let i1 = attesting_indices_bytes(slashing, off1, off2);
+    let i2 = attesting_indices_bytes(slashing, off2, slashing.len());
+    if !indices_sorted_unique(i1) || !indices_sorted_unique(i2) {
+        return Err(AttesterSlashingError::IndicesNotSorted);
+    }
+    for indices in [i1, i2] {
+        if let Some(last) = indices.as_chunks::<8>().0.last() {
+            let vi = u64::from_le_bytes(*last);
+            if vi >= count as u64 {
+                return Err(AttesterSlashingError::ValidatorOutOfRange { vi: vi as usize, count });
+            }
+        }
+    }
+    Ok((i1, i2))
+}
+
+/// Pass 2 — validate data + state, slash the intersection. Signatures verified.
 pub fn process_attester_slashings(
     view: &mut StateWriterView,
     epoch: EpochView,
@@ -279,6 +374,7 @@ pub fn process_attester_slashings(
         return Ok(0);
     }
     let since_gloas = epoch.since_gloas(view.imm);
+    let is_pq = epoch.is_pq(view.imm);
     let proposer_index = get_beacon_proposer_index(&view.slot, epoch);
     let n = view.validators.count();
     let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
@@ -288,45 +384,24 @@ pub fn process_attester_slashings(
         data,
         |start, end| AttesterSlashingError::BadOffsets { start, end, parent_len: data.len() },
         |slashing| {
-            let (off1, off2) = attester_slashing_inner_offsets(slashing)?;
-            let d1 = &slashing[off1 + 4..off1 + 132];
-            let d2 = &slashing[off2 + 4..off2 + 132];
-            if !is_slashable_attestation_data(d1, d2) {
-                return Err(AttesterSlashingError::NotSlashableData);
-            }
-            let i1 = attesting_indices_bytes(slashing, off1, off2);
-            let i2 = attesting_indices_bytes(slashing, off2, slashing.len());
-            if !indices_sorted_unique(i1) || !indices_sorted_unique(i2) {
-                return Err(AttesterSlashingError::IndicesNotSorted);
-            }
-
-            for indices in [i1, i2] {
-                if let Some(last) = indices.as_chunks::<8>().0.last() {
-                    let vi = u64::from_le_bytes(*last);
-                    if vi >= n as u64 {
-                        return Err(AttesterSlashingError::ValidatorOutOfRange {
-                            vi: vi as usize,
-                            count: n,
-                        });
-                    }
-                }
-            }
-
-            // Spec requires ≥1 currently-slashable validator in the
-            // intersection; a no-op slashing makes the block invalid.
-            let start = slashed_sink.len();
-            let validators = view.validators.reader();
+            let (i1, i2) = slashing_indices(slashing, is_pq, n)?;
+            let mut slashed_any = false;
             for_each_sorted_intersection(index_values(i1), index_values(i2), |vi| {
-                if validators.is_slashable(vi, current_epoch) {
+                let slashable = view.validators.reader().is_slashable(vi, current_epoch);
+                // Fork choice records every equivocator in PQ evidence, even
+                // if the state transition has already slashed that validator.
+                if is_pq || slashable {
                     slashed_sink.push(vi as u32);
+                }
+                if slashable {
+                    proposer_reward +=
+                        slash_validator(cfg, view, since_gloas, vi as u32, proposer_index);
+                    slashed_any = true;
                 }
                 false
             });
-            if slashed_sink.len() == start {
+            if !slashed_any {
                 return Err(AttesterSlashingError::NoSlashedIntersection);
-            }
-            for &vi in &slashed_sink[start..] {
-                proposer_reward += slash_validator(cfg, view, since_gloas, vi, proposer_index);
             }
             Ok(())
         },
@@ -348,6 +423,15 @@ pub fn attester_slashing_names_unseen(
     let (off1, off2) = attester_slashing_inner_offsets(slashing).ok()?;
     let i1 = attesting_indices_bytes(slashing, off1, off2);
     let i2 = attesting_indices_bytes(slashing, off2, slashing.len());
+    Some(indices_name_unseen(i1, i2, seen, sort_buf))
+}
+
+pub(crate) fn indices_name_unseen(
+    i1: &[u8],
+    i2: &[u8],
+    seen: impl Fn(usize) -> bool,
+    sort_buf: &mut Vec<u64>,
+) -> bool {
     let mut unseen = false;
     let mut check = |vi| {
         unseen = !seen(vi);
@@ -365,7 +449,7 @@ pub fn attester_slashing_names_unseen(
         let (s1, s2) = sort_buf.split_at(n1);
         for_each_sorted_intersection(s1.iter().copied(), s2.iter().copied(), &mut check);
     }
-    Some(unseen)
+    unseen
 }
 
 /// Gossip-side `AttesterSlashing` validator (single slashing, not the

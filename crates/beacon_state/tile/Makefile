@@ -2,10 +2,6 @@
 # hash downloads the vectors .github/workflows/spec_tests.yaml generated at that
 # commit, which must have run first.
 CONSENSUS_SPECS_TEST_VERSION ?= v1.7.0-beta.6
-# Each branch supplies the workflow run for its PQ layout.
-# Each preset artifact holds just `tests/<preset>/pq`, overlaid on the vectors above.
-# Downloading artifacts needs an authenticated `gh` (CI passes GH_TOKEN).
-include pq_variant.mk
 OUTPUT_DIR := ./consensus-spec-tests
 # One tarball per preset. `just test-minimal` needs `PRESETS="mainnet minimal"`,
 # which only an upstream release tag provides.
@@ -13,9 +9,6 @@ PRESETS ?= mainnet
 empty :=
 space := $(empty) $(empty)
 STAMP := $(OUTPUT_DIR)/.version-$(CONSENSUS_SPECS_TEST_VERSION)-$(subst $(space),-,$(PRESETS))
-PQ_STAMP := $(OUTPUT_DIR)/.pq-run-$(PQ_TESTS_RUN_ID)
-SPECS_API := repos/ethereum/consensus-specs/actions
-
 ifneq ($(filter v%,$(CONSENSUS_SPECS_TEST_VERSION)),)
 TARBALL_BASE := https://github.com/ethereum/consensus-specs/releases/download/$(CONSENSUS_SPECS_TEST_VERSION)
 else
@@ -24,7 +17,9 @@ endif
 
 .PHONY: all clean
 
-all: $(if $(PQ_TESTS_RUN_ID),$(PQ_STAMP),$(STAMP))
+# Extract the base release first. It replaces OUTPUT_DIR when its pin changes.
+all: $(STAMP)
+	$(MAKE) pq
 
 clean:
 	rm -rf *.tar.gz $(OUTPUT_DIR)
@@ -43,16 +38,4 @@ $(STAMP):
 	done
 	touch $(STAMP)
 
-# The run's artifacts are uploaded unzipped, so the API serves the raw tarball.
-$(PQ_STAMP): $(STAMP)
-	rm -f $(OUTPUT_DIR)/.pq-run-*
-	for preset in $(PRESETS); do \
-		id=$$(gh api "$(SPECS_API)/runs/$(PQ_TESTS_RUN_ID)/artifacts" \
-			--jq ".artifacts[] | select(.name == \"$$preset.tar.gz\") | .id") && \
-		test -n "$$id" && \
-		gh api "$(SPECS_API)/artifacts/$$id/zip" > pq-$$preset.tar.gz && \
-		rm -rf $(OUTPUT_DIR)/tests/$$preset/pq && \
-		tar -xzf pq-$$preset.tar.gz -C $(OUTPUT_DIR) && \
-		rm -f pq-$$preset.tar.gz || exit 1; \
-	done
-	touch $(PQ_STAMP)
+include pq_variant.mk

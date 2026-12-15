@@ -1,7 +1,5 @@
 use serde::{Deserialize, Serialize};
-use silver_preset::pq_variant::{
-    ATTESTATION_SUBNETS_PQ, MAX_COMMITTEES_PER_SLOT_PQ, PQ_FORK_VERSION,
-};
+use silver_preset::pq_variant::{ATTESTATION_SUBNETS_PQ, PQ_FORK_VERSION};
 
 pub(crate) const fn fork_version() -> [u8; 4] {
     PQ_FORK_VERSION
@@ -10,17 +8,47 @@ pub(crate) const fn fork_version() -> [u8; 4] {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, rename_all = "SCREAMING_SNAKE_CASE")]
 pub struct PqConfig {
-    #[serde(rename = "X_MAX_COMMITTEE_COUNT_PER_SLOT")]
-    pub committee_limit: u64,
+    pub core_size: u64,
+    pub orbit_size: u64,
+    pub unregistered_validator_withdrawability_delay: u64,
     #[serde(rename = "ATTESTATION_SUBNET_COUNT_PQ")]
     pub subnet_count: u64,
+    #[serde(rename = "SUBNETS_PER_NODE_PQ")]
+    pub subnets_per_node: u64,
 }
 
 impl Default for PqConfig {
     fn default() -> Self {
         Self {
-            committee_limit: MAX_COMMITTEES_PER_SLOT_PQ as u64,
+            core_size: 7168,
+            orbit_size: 1024,
+            unregistered_validator_withdrawability_delay: 16_384,
             subnet_count: ATTESTATION_SUBNETS_PQ as u64,
+            subnets_per_node: 1,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::SpecConfig;
+
+    #[test]
+    fn orbit_defaults_and_network_overrides() {
+        let main = SpecConfig::mainnet();
+        assert_eq!(main.pq_fork_version, [0xef, 0, 0, 0]);
+        assert_eq!((main.pq.core_size, main.pq.orbit_size), (7168, 1024));
+        let custom: SpecConfig = toml::from_str(
+            r#"CORE_SIZE = 52
+               ORBIT_SIZE = 12
+               PQ_FORK_VERSION = "0x90000069"
+               PQ_FORK_EPOCH = 0"#,
+        )
+        .unwrap();
+        assert_eq!((custom.pq.core_size, custom.pq.orbit_size), (52, 12));
+        assert_eq!(custom.pq_fork_version, [0x90, 0, 0, 0x69]);
+        assert_eq!(custom.pq.subnet_count, 1);
+        assert_eq!(custom.pq.subnets_per_node, 1);
+        assert_eq!(custom.pq.unregistered_validator_withdrawability_delay, 16384);
     }
 }

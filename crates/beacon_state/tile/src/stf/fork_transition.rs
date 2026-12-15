@@ -6,6 +6,7 @@ use silver_beacon_state_data::{
     gloas::{
         EXECUTION_PAYLOAD_AVAILABILITY_BYTES, PTC_WINDOW_LEN, PtcCommittee, zeroed_ptc_window,
     },
+    pq_variant::StateTail,
 };
 use silver_common::ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS_ROOT;
 
@@ -61,7 +62,7 @@ pub fn upgrade_to_gloas(
         // which is the inherited slot state's default.
     }
 
-    let window = build_ptc_window(view);
+    let window = build_ptc_window(view, None);
     epoch.set_ptc_window(window);
 
     onboard_builders_from_pending_deposits(view, signatures);
@@ -88,7 +89,10 @@ pub fn upgrade_to_heze(view: &mut StateWriterView, epoch: &mut EpochWriteView) {
 
 /// `initialize_ptc_window`: the empty previous epoch followed by the PTCs for
 /// the current and lookahead epochs.
-fn build_ptc_window(view: &StateWriterView) -> Box<[PtcCommittee; PTC_WINDOW_LEN]> {
+pub(crate) fn build_ptc_window(
+    view: &StateWriterView,
+    tail: Option<&StateTail>,
+) -> Box<[PtcCommittee; PTC_WINDOW_LEN]> {
     let mut window = zeroed_ptc_window();
     let randao = view.randao_mixes.reader();
     let validators = view.validators.reader();
@@ -104,8 +108,8 @@ fn build_ptc_window(view: &StateWriterView) -> Box<[PtcCommittee; PTC_WINDOW_LEN
             &validators,
             &randao,
             target_epoch,
-            view.imm.committee_count(target_epoch),
-            None,
+            view.imm.committee_count(),
+            tail,
             &mut active,
         );
         fill_epoch_ptc(

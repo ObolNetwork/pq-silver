@@ -11,10 +11,17 @@ use silver_beacon_state_data::{
     xmss::SignatureCheck,
 };
 #[cfg(feature = "ef_tests")]
-use silver_beacon_state_data::{BodyFork, ValidatorsView};
-use silver_common::ssz_view::{BeaconBlockBodyPqView, ETH1_DATA_SIZE, Eth1DataView};
+use silver_beacon_state_data::{BodyFork, ValidatorsView, pq::xmss_pubkey};
+use silver_common::ssz_view::{
+    AttesterSlashingPqView, BeaconBlockBodyPqView, ETH1_DATA_SIZE, Eth1DataView,
+    variable_list_items,
+};
 #[cfg(feature = "ef_tests")]
-use silver_common::{SignedBlockLayout, ssz_hash::HashedBody, ssz_view::SignedBeaconBlockView};
+use silver_common::{
+    SignedBlockLayout,
+    ssz_hash::HashedBody,
+    ssz_view::{SignedBeaconBlockPqView, SignedBeaconBlockView},
+};
 use silver_preset::EPOCHS_PER_ETH1_VOTING_PERIOD;
 
 use crate::{
@@ -31,8 +38,9 @@ use crate::{
         process_execution_payload, process_execution_payload_bid, process_execution_requests,
         process_parent_execution_payload, process_payload_attestations, process_proposer_slashings,
         process_sync_aggregate, process_voluntary_exits, process_withdrawals_fulu,
-        process_withdrawals_gloas, upgrade_to_gloas, upgrade_to_heze,
-        verify_execution_payload_bid_signature_pq, verify_proposer_slashing_signatures_pq,
+        process_withdrawals_gloas, upgrade_to_gloas, upgrade_to_heze, verify_attestation_pq,
+        verify_execution_payload_bid_signature_pq, verify_indexed_attestation_pq,
+        verify_proposer_slashing_signatures_pq,
     },
 };
 
@@ -129,7 +137,7 @@ pub fn apply_signed_block_debug(
         return Err(Error::invalid_block([0; 32], BlockError::Malformed { len }));
     };
     let block_slot = layout.slot(block_bytes);
-    let proposer_index = layout.proposer_index(block_bytes) as u32;
+    let proposer_index = layout.proposer_index(block_bytes);
     let state_root = layout.state_root(block_bytes);
     let (head_slot, head_block_header_slot) =
         (fork.view.slot.state().slot, fork.view.slot.state().latest_block_header.slot);
@@ -146,13 +154,12 @@ pub fn apply_signed_block_debug(
 
     let mut scratch = StfScratch::new(0);
 
-    check_proposer_lookahead(&fork.epoch_view(), block_slot, head_slot, proposer_index)
-        .map_err(wrap)?;
-
     let count = fork.view.validators.count();
-    if proposer_index as usize >= count {
-        return Err(wrap(BlockError::ProposerOutOfRange { idx: proposer_index as u64, count }));
+    if proposer_index >= count as u64 {
+        return Err(wrap(BlockError::ProposerOutOfRange { idx: proposer_index, count }));
     }
+    check_proposer_lookahead(&fork.epoch_view(), block_slot, head_slot, proposer_index as u32)
+        .map_err(wrap)?;
     if block_slot > head_slot {
         process_slots(cfg, fork, block_slot, &mut scratch);
     }
@@ -166,30 +173,28 @@ pub fn apply_signed_block_debug(
     // epoch view, so a block at the fork boundary uses the upgraded fork (Gloas
     // body layout / signing version), not the parent's.
     let body_fork = BodyFork::from(epoch_view.fork_name(view.imm));
+    if (layout == SignedBlockLayout::Pq) != (body_fork == BodyFork::Pq) {
+        return Err(Error::InvalidBlockSig);
+    }
     let offsets =
         BodyOffsets::validated(layout.body(block_bytes), body_fork).map_err(|e| wrap(e.into()))?;
     let HashedBody { root: body_root, fork: block_fork } = HashedBody::of(&offsets);
     let header = BeaconBlockHeader {
         slot: block_slot,
-        proposer_index: proposer_index as u64,
+        proposer_index,
         parent_root: layout.parent_root(block_bytes),
         state_root,
         body_root,
     };
     let block_root = hash_tree_root_block_header(&header);
-    // The pyspec stubs XMSS in its vectors, since an XMSS key takes minutes to
-    // generate: every PQ signature verifies, so none is checked.
-    let is_pq = layout == SignedBlockLayout::Pq;
-    if !is_pq &&
-        !verify_block_sig(
-            view.imm,
-            &epoch_view,
-            &view.validators.reader(),
-            &header,
-            &block_root,
-            SignedBeaconBlockView::signature(block_bytes),
-        )
-    {
+    if !verify_block_sig(
+        view.imm,
+        &epoch_view,
+        &view.validators.reader(),
+        &header,
+        &block_root,
+        block_bytes,
+    ) {
         return Err(Error::InvalidBlockSig);
     }
 
@@ -207,14 +212,13 @@ pub fn apply_signed_block_debug(
         fork: block_fork,
         shuffling: &sref,
     };
-    let sig_batch = (!is_pq).then_some(&mut sig_batch);
     process_block_body(
         cfg,
         fork,
         &input,
         head_block_header_slot,
         &mut scratch,
-        sig_batch,
+        Some(&mut sig_batch),
         &mut votes,
     )?;
 
@@ -267,7 +271,7 @@ fn verify_block_sig(
     validators: &ValidatorsView,
     header: &BeaconBlockHeader,
     block_root: &B256,
-    signature: &[u8; 96],
+    block_bytes: &[u8],
 ) -> bool {
     let fork_version = epoch.fork_version_at(header.slot / SLOTS_PER_EPOCH);
     let domain = bls::compute_domain(
@@ -276,8 +280,16 @@ fn verify_block_sig(
         &imm.genesis_validators_root,
     );
     let signing_root = bls::compute_signing_root(block_root, &domain);
+    if epoch.is_pq(imm) {
+        return SignatureCheck {
+            public_key: xmss_pubkey(validators.pubkey(header.proposer_index as usize)),
+            signing_root,
+            signature: SignedBeaconBlockPqView::signature(block_bytes),
+        }
+        .verify();
+    }
     let proposer = validators.pubkey_decompressed(header.proposer_index as usize);
-    bls::verify_one(proposer, signature, &signing_root)
+    bls::verify_one(proposer, SignedBeaconBlockView::signature(block_bytes), &signing_root)
 }
 
 /// Advance state from `view.slot`'s slot to `target_slot`, processing empty
@@ -355,7 +367,13 @@ pub(super) fn maybe_upgrade_fork(
         upgrade_to_heze(view, epoch);
     }
     if current_epoch == cfg.pq_fork_epoch && !epoch.reader().is_pq(view.imm) {
-        pq_variant::initialize_tail(view, epoch);
+        super::initialize_attesting_sets(
+            cfg,
+            &view.validators.reader(),
+            &view.randao_mixes.reader(),
+            current_epoch,
+            epoch.pq_tail_mut(),
+        );
     }
 }
 
@@ -441,14 +459,10 @@ pub fn process_block_header(
 
 /// Two-pass block body processing.
 ///
-/// Pass 1 — `collect_sigs_block_body` walks every op with a BLS signature and
-/// pushes `(pubkey, sig, signing_root)` tuples into `sig_batch`. The only
-/// state reads are validator pubkey lookups.
-///
-/// Verify — `sig_batch.verify_all()` runs one
-/// `Signature::verify_multiple_aggregate_signatures` over the whole block
-/// (except for deposits). A `None` batch skips pass 1 and the verify, for a
-/// body whose signatures were checked before it was built.
+/// Pass 1 — verify individual XMSS signatures at PQ. Earlier forks collect
+/// the BLS signatures (except deposits) into one batch and verify together.
+/// A `None` batch skips pass 1 for a body whose signatures were checked
+/// before it was built. The operation and signature limits still apply.
 ///
 /// Pass 2 — `process_*` functions run in spec order. Each does its own
 /// data + state-dependent validation and mutation, returning `Err` on any
@@ -480,13 +494,13 @@ pub fn process_block_body(
     offsets.check_no_deposits().map_err(|e| input.invalid(e.into()))?;
 
     if input.fork == BlockFork::Pq {
-        pq_variant::validate_body(offsets)?;
+        pq_variant::validate_body(input)?;
     }
     let StfScratch { active, .. } = scratch;
     if let Some(sig_batch) = sig_batch {
         // Pass 1 is read-only: hand it the read-only sibling over the same fork.
         if input.fork == BlockFork::Pq {
-            verify_xmss_signatures_pq(&fork.read(), offsets, input)?;
+            verify_xmss_signatures_pq(&fork.read(), input, active)?;
         } else {
             sig_batch.clear();
             collect_sigs_block_body(cfg, &fork.read(), active, sig_batch, offsets, input)?;
@@ -682,15 +696,28 @@ fn collect_sigs_block_body(
     Ok(())
 }
 
-/// XMSS has no aggregation to batch into, so each signature verifies on its
+/// Verify every XMSS signature, including signers outside the intersection
+/// of a slashing's two indexed attestations.
 #[timed]
 fn verify_xmss_signatures_pq(
     rv: &StateView,
-    offsets: &BodyOffsets<'_>,
     input: &BlockInput<'_>,
+    active: &mut Vec<u32>,
 ) -> Result<()> {
+    let offsets = &input.body;
     if let Some(section) = offsets.proposer_slashings() {
         verify_proposer_slashing_signatures_pq(rv.imm, &rv.epoch, &rv.validators, section)?;
+    }
+    for slashing in variable_list_items(offsets.attester_slashings().expect("validated PQ body")) {
+        for indexed in [
+            AttesterSlashingPqView::attestation_1(slashing),
+            AttesterSlashingPqView::attestation_2(slashing),
+        ] {
+            verify_indexed_attestation_pq(rv.imm, &rv.epoch, &rv.validators, indexed)?;
+        }
+    }
+    for att in variable_list_items(offsets.attestations().expect("validated PQ body")) {
+        verify_attestation_pq(rv, input.shuffling, att, active)?;
     }
     if let Some(bid) = offsets.signed_bid() {
         let current_epoch = input.header.slot / SLOTS_PER_EPOCH;
@@ -826,7 +853,7 @@ mod tests {
     fn eth1_data_vote_majority() {
         let mut st = fresh_state();
         let (mut view, _, _) = st.view();
-        view.slot.state_mut().slot = 32;
+        view.slot.state_mut().slot = SLOTS_PER_EPOCH;
 
         let mut eth1_data = [0u8; ETH1_DATA_SIZE];
         let deposit_root = [0xAA; 32];
@@ -834,14 +861,13 @@ mod tests {
         eth1_data[32..40].copy_from_slice(&42u64.to_le_bytes());
         eth1_data[40..].copy_from_slice(&[0xBB; 32]);
 
-        // slots_per_eth1_voting_period = 64 * 32 = 2048; need > 1024 votes.
-        process_eth1_data(&mut view.slot, &mut view.eth1, &eth1_data);
-        assert_eq!(view.eth1.len(), 1);
-        assert_ne!(view.slot.state().eth1_data.deposit_root, deposit_root);
-
-        for _ in 0..1024 {
+        let half_period = EPOCHS_PER_ETH1_VOTING_PERIOD * SLOTS_PER_EPOCH / 2;
+        for _ in 1..half_period {
             view.eth1.push(Eth1Data { deposit_root, deposit_count: 42, block_hash: [0xBB; 32] });
         }
+        process_eth1_data(&mut view.slot, &mut view.eth1, &eth1_data);
+        assert_eq!(view.eth1.len(), half_period as usize);
+        assert_ne!(view.slot.state().eth1_data.deposit_root, deposit_root);
         process_eth1_data(&mut view.slot, &mut view.eth1, &eth1_data);
         assert_eq!(view.slot.state().eth1_data.deposit_root, deposit_root);
     }

@@ -9,6 +9,7 @@ use ef_common::{
 };
 use silver_beacon_state::stf;
 use silver_beacon_state_data::{SLOTS_PER_EPOCH, SpecConfig};
+use silver_config::Network;
 
 #[test]
 fn fulu_sanity_slots() {
@@ -47,6 +48,8 @@ fn sanity_slots_fork(fork: &str, cfg: SpecConfig) {
     let mut pass = 0;
     let mut fail = 0;
     for (name, dir) in &cases {
+        let cfg =
+            if fork == "pq" { Network::Devnet(dir.clone()).spec().unwrap() } else { cfg.clone() };
         let pre_path = dir.join("pre.ssz_snappy");
         let post_path = dir.join("post.ssz_snappy");
         if !post_path.exists() {

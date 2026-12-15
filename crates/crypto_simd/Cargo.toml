@@ -17,12 +17,14 @@ spec_vectors = []
 [dependencies]
 # Not the workspace's blst: its `no-threads` would reach every consumer's blst.
 blst = "0.3.16"
+keccak256.workspace = true
+lean_xmss.workspace = true
 
 [dev-dependencies]
 c-kzg.workspace = true
+hex.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
-sha3.workspace = true
 
 [[test]]
 name = "proof_vectors"

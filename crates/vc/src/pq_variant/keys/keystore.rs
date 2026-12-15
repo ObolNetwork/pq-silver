@@ -190,7 +190,8 @@ mod tests {
     use crate::keys::Shard;
 
     /// ERC-8519's PBKDF2 test vector: the account seed of ERC-8517's test
-    /// case 0. Its password, `𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑`, is `testpassword🔑` once
+    /// case 0, with eth2-val-tools' public key for leaves 0 through 15.
+    /// Its password, `𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑`, is `testpassword🔑` once
     /// NFKD-normalised.
     const VECTOR: &str = r#"{
         "crypto": {
@@ -203,14 +204,15 @@ mod tests {
         },
         "description": "This is a test keystore that uses PBKDF2 to secure the secret.",
         "scheme": "leanxmss",
-        "pubkey": "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04",
+        "pubkey": "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06",
         "path": "m/5326/3600/1/0/0",
         "uuid": "3e1f7a92-6c4d-4b8e-b5a1-9d2c0f6e7b34",
         "version": 5
     }"#;
     const ACCOUNT_SEED: &str = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1";
     const XMSS_SEED: &str = "aa81fb7ad2abaadad451a643181480e0c96b3edbfd71a09aea5fe5032072227e";
-    const PUBKEY: &str = "0x9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04";
+    const PUBKEY: &str =
+        "0xa7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06";
     const MAINNET: u64 = 1;
 
     #[test]
@@ -279,6 +281,8 @@ mod tests {
         assert!(refusal(keystore_dirs(|text| text), 560048).contains("not a validator account"));
         let builder = keystore_dirs(|text| text.replace("m/5326/3600/1/0/0", "m/5326/3600/1/1/0"));
         assert!(refusal(builder, MAINNET).contains("not a validator account"));
+        let old = keystore_dirs(|text| text.replace(&PUBKEY[2..], &PUBKEY[2..66]));
+        assert!(refusal(old, MAINNET).contains("invalid hex pubkey"));
         let bls = keystore_dirs(|text| text.replace(r#""version": 5"#, r#""version": 4"#));
         assert!(refusal(bls, MAINNET).contains("BLS keystore"));
         let scheme = keystore_dirs(|text| text.replace(r#""leanxmss""#, r#""sphincs""#));

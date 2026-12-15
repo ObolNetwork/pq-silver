@@ -1,10 +1,16 @@
 use std::collections::BTreeMap;
 
-use silver_common::{PoolChange, TCacheRead, ssz_view::PROPOSER_SLASHING_PQ_SIZE};
+use silver_common::{
+    ForkName, PoolChange, TCacheRead,
+    ssz_view::{AttesterSlashingPqView, AttesterSlashingView, PROPOSER_SLASHING_PQ_SIZE},
+};
 
 use crate::{
     ctx::ApiCtx,
-    http::{response::Response, router::Request},
+    http::{
+        response::Response,
+        router::{Request, SSZ_MEDIA_TYPE},
+    },
 };
 
 /// Beacon State's operation pools, rebuilt from its `PoolChange` events.
@@ -44,7 +50,12 @@ impl OperationPools {
     }
 }
 
-pub(crate) fn get_proposer_slashings(_req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
+pub(crate) fn get_proposer_slashings(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
+    if req.accepts_ssz() {
+        let parts: Vec<_> =
+            ctx.pools.proposer_slashings.values().map(|ssz| ssz.as_slice()).collect();
+        return resp.send(200, Some(SSZ_MEDIA_TYPE), &[], &parts);
+    }
     resp.json_body(|json| {
         json.data_envelope(|json| {
             json.begin_array();
@@ -56,12 +67,36 @@ pub(crate) fn get_proposer_slashings(_req: &Request<'_>, ctx: &ApiCtx, resp: &mu
     });
 }
 
-pub(crate) fn get_attester_slashings(_req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
-    let version = ctx.spec.fork_at_slot(ctx.node_status.wall_slot).name();
+pub(crate) fn get_attester_slashings(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
+    let fork = ctx.wall_fork();
+    let version = fork.name();
+    let slashings = ctx.pools.attester_slashings.values().filter(|ssz| {
+        if fork == ForkName::Pq {
+            AttesterSlashingPqView::check_canonical(ssz)
+        } else {
+            AttesterSlashingView::check_size(ssz)
+        }
+    });
+    if req.accepts_ssz() {
+        let mut parts = vec![&[][..]];
+        parts.extend(slashings.map(Box::as_ref));
+        let mut offsets = Vec::with_capacity(4 * (parts.len() - 1));
+        let mut at = 4 * (parts.len() - 1);
+        for item in &parts[1..] {
+            offsets.extend_from_slice(&(at as u32).to_le_bytes());
+            at += item.len();
+        }
+        parts[0] = &offsets;
+        return resp.send(200, Some(SSZ_MEDIA_TYPE), &[("Eth-Consensus-Version", version)], &parts);
+    }
     resp.versioned_json(version, |json| {
         json.begin_array();
-        for ssz in ctx.pools.attester_slashings.values() {
-            json.attester_slashing(ssz);
+        for ssz in slashings {
+            if fork == ForkName::Pq {
+                json.attester_slashing_pq(ssz);
+            } else {
+                json.attester_slashing(ssz);
+            }
         }
         json.end_array();
     });

@@ -26,6 +26,11 @@ const _: () =
     assert!(MESSAGE_AT + AGGREGATE_IN_MESSAGE + ATTESTATION_FIXED == SIGNED_AGG_PROOF_MIN);
 
 pub(crate) fn post_aggregate_and_proofs(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
+    if ctx.spec.is_pq_at_slot(ctx.node_status.wall_slot) ||
+        req.eth_consensus_version == Some(silver_common::ForkName::Pq)
+    {
+        return resp.error(400, "aggregate and proofs are unavailable at PQ");
+    }
     post_submission::<SubmittedAggregate>(req, ctx, resp);
 }
 
@@ -56,8 +61,11 @@ struct SubmittedAggregateAttestation {
 }
 
 impl SubmittedEntry for SubmittedAggregate {
-    fn accept(&self, _ctx: &ApiCtx) -> Result<impl IntoIterator<Item = GossipTopic>, &'static str> {
+    fn accept(&self, ctx: &ApiCtx) -> Result<impl IntoIterator<Item = GossipTopic>, &'static str> {
         let aggregate = &self.message.aggregate;
+        if ctx.spec.is_pq_at_slot(aggregate.data.slot) {
+            return Err("aggregate and proofs are unavailable at PQ");
+        }
         if bitvector_word(&aggregate.committee_bits).count_ones() != 1 {
             return Err("committee_bits must name exactly one committee");
         }
@@ -100,7 +108,7 @@ mod tests {
     use super::*;
     use crate::{
         http::router::Outcome,
-        submission::tests::{SLOT, ctx},
+        submission::tests::{SLOT, ctx, pq_ctx},
         testing::{body, dispatch, dispatch_into, posting, status_code, submissions},
     };
 
@@ -127,6 +135,12 @@ mod tests {
 
     fn submit(ctx: &ApiCtx, body: &str) -> (Outcome, Vec<u8>) {
         dispatch(ctx, &posting("/eth/v2/validator/aggregate_and_proofs", body))
+    }
+
+    #[test]
+    fn pq_orbit_rejects_aggregate_and_proofs_before_submission() {
+        let body = format!("[{}]", entry("1a05", "0400000000000000"));
+        assert_eq!(status_code(&submit(&pq_ctx(), &body).1), "400");
     }
 
     #[test]

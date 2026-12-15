@@ -184,12 +184,7 @@ mod tests {
     }
 
     fn aggregating(slot: u64, subnets: &[u64]) -> SlotSubnets {
-        SlotSubnets {
-            slot,
-            attesting: mask(subnets),
-            aggregating: mask(subnets),
-            aggregator_positions: 0,
-        }
+        SlotSubnets { slot, attesting: mask(subnets), aggregating: mask(subnets) }
     }
 
     fn changes(join: &[u64], leave: &[u64], attesting: &[u64]) -> Option<SubnetChanges> {

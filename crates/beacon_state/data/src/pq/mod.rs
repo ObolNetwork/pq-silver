@@ -5,7 +5,6 @@ use silver_ssz::ssz_view::{
 pub use crate::pq_variant::{MIN_ATTESTATION_INCLUSION_DELAY_PQ, PQ_FORK_VERSION};
 use crate::{
     merkle::hash_fixed_bytes,
-    pq_variant::legacy_hash,
     types::{B256, BLSPubkey},
 };
 
@@ -34,11 +33,30 @@ impl KeyScheme {
         self == Self::Xmss && pubkey[..XMSS_DEPOSIT_PREFIX_LEN] != XMSS_DEPOSIT_PREFIX
     }
 
-    /// Spec `compute_deposit_pubkey`, in the registry's 48-byte form. A
-    /// legacy key is replaced by the XMSS key derived from it.
+    /// Spec `compute_deposit_pubkey` for builders, in the registry's 48-byte
+    /// form.
     pub fn deposit_pubkey(self, pubkey: &BLSPubkey) -> BLSPubkey {
         if self.is_legacy(pubkey) {
-            xmss_pubkey_padded(&legacy_hash(pubkey, LEGACY_XMSS_PUBKEY_DOMAIN))
+            xmss_pubkey_padded(&legacy_hash(&[pubkey, LEGACY_XMSS_PUBKEY_DOMAIN]))
+        } else {
+            *pubkey
+        }
+    }
+
+    /// Spec `compute_validator_deposit_pubkey`. Bind a pending legacy
+    /// deposit to its credentials so a different withdrawal address cannot
+    /// intercept it by depositing against the same BLS key first.
+    pub fn validator_deposit_pubkey(
+        self,
+        pubkey: &BLSPubkey,
+        withdrawal_credentials: &B256,
+    ) -> BLSPubkey {
+        if self.is_legacy(pubkey) {
+            xmss_pubkey_padded(&legacy_hash(&[
+                pubkey,
+                withdrawal_credentials,
+                LEGACY_DEPOSIT_PUBKEY_DOMAIN,
+            ]))
         } else {
             *pubkey
         }
@@ -60,12 +78,19 @@ impl KeyScheme {
     }
 }
 
-const LEGACY_XMSS_PUBKEY_DOMAIN: u8 = 0x00;
-const LEGACY_VRF_ROOT_DOMAIN: u8 = 0x01;
+const LEGACY_XMSS_PUBKEY_DOMAIN: &[u8] = &[0x00];
+const LEGACY_VRF_ROOT_DOMAIN: &[u8] = &[0x01];
+const LEGACY_DEPOSIT_PUBKEY_DOMAIN: &[u8] = &[0x02];
+
+fn legacy_hash(parts: &[&[u8]]) -> XMSSPubkey {
+    let mut digest = [0; VRF_NODE_SIZE];
+    keccak256::shake256(parts, &mut digest);
+    digest
+}
 
 pub fn deposit_vrf_root(pubkey: &BLSPubkey, signature: &[u8; 96]) -> VRFNode {
     if KeyScheme::Xmss.is_legacy(pubkey) {
-        legacy_hash(pubkey, LEGACY_VRF_ROOT_DOMAIN)
+        legacy_hash(&[pubkey, LEGACY_VRF_ROOT_DOMAIN])
     } else {
         signature[..VRF_NODE_SIZE].try_into().unwrap()
     }

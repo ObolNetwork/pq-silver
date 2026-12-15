@@ -17,13 +17,12 @@ use silver_columns::tile::DataColumnsTile;
 #[cfg(feature = "alloc-profile")]
 use silver_common::metrics::CountingAllocator;
 use silver_common::{
-    APP_NAME, ClientVersion, GossipTopic, Keypair, MAX_BLOBS_PER_BLOCK, MAX_CLUSTER_MESSAGE_BYTES,
-    PeerId, PersistedCustody, ProtoIdentify, RPC_COLUMNS_BYTES, SilverSpine, TCache, TCacheId,
-    TCacheProducer, TCacheTable,
+    APP_NAME, ClientVersion, ForkName, GossipTopic, Keypair, MAX_BLOBS_PER_BLOCK,
+    MAX_CLUSTER_MESSAGE_BYTES, PeerId, PersistedCustody, ProtoIdentify, RPC_COLUMNS_BYTES,
+    SilverSpine, StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheTable,
     cell_store::{CellStoreConfig, GOSSIP_DELIVERY_RETENTION},
     column_util::data_column_sidecar_len,
     profiler::enable_profiler,
-    set_attestation_subnets_pq,
     ssz_view::NUMBER_OF_COLUMNS,
     tracing::initialise_tracing_log_in_background,
     typed,
@@ -133,9 +132,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let chain_config = config.chain()?;
     chain_config.require_pq_from_genesis()?;
-    chain_config.require_committee_count_in_range()?;
-    chain_config.require_subnet_count_in_range()?;
-    set_attestation_subnets_pq(chain_config.spec.pq.subnet_count as usize);
+    chain_config.require_orbit_config()?;
     chain_config.claim_data_dir_preset()?;
     if config.pbs().is_some() {
         return Err("PQ has no PBS: remove the [pbs] table and --pbs-endpoint".into());
@@ -199,8 +196,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let ticker = SlotTicker::new(genesis.unix_secs, &spec, chain_config.playload_lookahead());
 
     // Long-lived subnets: advertised from boot (peer retention exempts us
-    // from excess-peer pruning); the gossip subscriptions themselves
-    // activate once Following — see `Controller::long_lived_pending`.
+    // from excess-peer pruning). Legacy subnet subscriptions activate once
+    // Following. PQ's sole voting topic is mandatory from boot.
     let boot_wall_slot = ticker.current_slot();
     let boot_epoch = boot_wall_slot / SLOTS_PER_EPOCH;
     let attnet_count = config.attestation_subnet_count();
@@ -208,6 +205,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         local_enr.node_id().attestation_subnets(spec.fork_at(boot_epoch), boot_epoch, attnet_count);
     let boot_format = spec.fork_at(boot_epoch);
     let mut gossip_topics = config.gossip_topics()?;
+    if boot_format == ForkName::Pq {
+        gossip_topics.retain(|topic| topic.supports_format(boot_format));
+        let votes = GossipTopic::BeaconAttestation(0);
+        if !gossip_topics.contains(&votes) {
+            gossip_topics.push(votes);
+        }
+    }
     let mut configured_attnets = 0u64;
     let mut long_lived_syncnets = config.sync_committee_subnets().long_lived();
     // Configured subnet topics subscribe at boot, so duties never leave them.
@@ -221,10 +225,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let long_lived_attnets = u64::from_le_bytes(subnets) | configured_attnets;
     let advertised = long_lived_attnets & silver_common::attestation_subnet_mask(boot_format);
     local_enr.set_attnets(advertised.to_le_bytes(), keypair.secret_key())?;
-    local_enr.set_syncnets(
-        if boot_format == silver_common::ForkName::Pq { 0 } else { long_lived_syncnets },
-        keypair.secret_key(),
-    )?;
+    if boot_format == ForkName::Pq {
+        long_lived_syncnets = 0;
+    } else {
+        local_enr.set_syncnets(long_lived_syncnets, keypair.secret_key())?;
+    }
     silver_log::info!(enr = local_enr.to_base64(), "local ENR on startup");
 
     // Cluster configuration
@@ -275,7 +280,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         congestion,
         backlog_marks,
     );
-    let identify = config.identify(&keypair)?;
+    let mut identify = config.identify(&keypair)?;
+    if boot_format == ForkName::Pq {
+        for protocol in [
+            StreamProtocol::MetadataV4,
+            StreamProtocol::ExecutionPayloadEnvelopesByRange,
+            StreamProtocol::ExecutionPayloadEnvelopesByRoot,
+        ] {
+            identify.protocols |= 1 << protocol.ordinal();
+        }
+    }
 
     let now = Instant::now();
 
@@ -380,7 +394,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
         .map_err(|error| format!("cell store construction: {error:?}"))?;
 
-    let checkpoint = boot_checkpoint.decompose(&chain_config.spec);
+    let checkpoint = boot_checkpoint.decompose(&chain_config.spec)?;
     control_tile
         .set_gossip_clock(ticker.clone(), &checkpoint.state().immutable.genesis_validators_root);
     let beacon_state_tile = BeaconStateTile::new(

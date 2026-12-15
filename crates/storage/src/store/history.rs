@@ -10,7 +10,7 @@ use silver_config::RetentionConfig;
 
 use super::{
     Head, Payload, PendingWrite, WriteQueue,
-    backfill::{self, BlockFacts, Pending, VerifiedColumns},
+    backfill::{self, BackfillContext, BlockFacts, Pending, VerifiedColumns},
     coverage::{self, Block, Floors},
     finalized::Finalized,
     unfinalized::UnfinalizedBlocks,
@@ -215,13 +215,15 @@ impl History {
     pub(super) fn backfill_block(
         &mut self,
         ssz: TRead,
+        context: BackfillContext<'_>,
         head: Head,
         finalized: &Finalized,
         unfinalized: &UnfinalizedBlocks,
         write_queue: &mut WriteQueue,
     ) {
         let facts = match ssz.buffer() {
-            Ok((buffer, _)) => BlockFacts::of(buffer, &self.spec),
+            Ok((buffer, _)) => BlockFacts::of(buffer, &self.spec)
+                .filter(|facts| context.verify_block(&self.spec, facts, buffer)),
             Err(e) => {
                 silver_log::error!(?e, "failed to read backfill beacon block cache buffer");
                 None
@@ -280,6 +282,7 @@ impl History {
     pub(super) fn backfill_envelope(
         &mut self,
         signed: TRead,
+        context: BackfillContext<'_>,
         finalized: &Finalized,
         write_queue: &mut WriteQueue,
         emit: &mut impl FnMut(IoEvent),
@@ -293,12 +296,14 @@ impl History {
             return;
         };
         let Some(slot) = finalized.slot_of(&block_root) else { return };
+        if !context.matches_fork(&self.spec, slot) {
+            return;
+        }
         if !finalized.coverage().envelope_missing(slot) {
             emit(IoEvent::Need(finalized.persisted(DataKind::Envelope, slot, None)));
             return;
         }
-        let layout = SignedBlockLayout::at_slot(&self.spec, slot);
-        if self.pending.add_envelope(buffer, slot, layout) {
+        if self.pending.add_envelope(buffer, slot, &self.spec, context) {
             write_queue.push_back(PendingWrite::BackfillEnvelope { slot, ssz: signed });
         }
     }
@@ -306,6 +311,7 @@ impl History {
     pub(super) fn backfill_data_column(
         &mut self,
         sidecar: TRead,
+        context: BackfillContext<'_>,
         peer: PeerConnectionId,
         now: Instant,
         finalized: &Finalized,
@@ -323,6 +329,9 @@ impl History {
             return None;
         };
         let slot = finalized.slot_of(&head.block_root)?;
+        if !context.matches_fork(&self.spec, slot) {
+            return None;
+        }
         if finalized.coverage().columns_missing(slot) == 0 {
             emit(IoEvent::Need(finalized.persisted(DataKind::Columns, slot, None)));
             return None;

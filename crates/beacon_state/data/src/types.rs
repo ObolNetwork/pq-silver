@@ -8,7 +8,7 @@ pub use silver_preset::{
     PTC_SIZE, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE,
     TARGET_COMMITTEE_SIZE,
 };
-use silver_ssz::ssz_view::{MAX_COMMITTEES_PER_SLOT, MAX_COMMITTEES_PER_SLOT_PQ};
+use silver_ssz::ssz_view::MAX_COMMITTEES_PER_SLOT;
 pub use silver_ssz::ssz_view::{SYNC_COMMITTEE_SUBNETS, SYNC_SUBCOMMITTEE_SIZE};
 pub use silver_state_hashing::HashFormat;
 
@@ -69,6 +69,7 @@ pub const TIMELY_TARGET_FLAG: u8 = 1 << 1;
 pub const TIMELY_HEAD_FLAG: u8 = 1 << 2;
 pub const PARTICIPATION_FLAGS: [u8; 3] = [TIMELY_SOURCE_FLAG, TIMELY_TARGET_FLAG, TIMELY_HEAD_FLAG];
 pub const PARTICIPATION_WEIGHTS: [u64; 3] = [14, 26, 14];
+pub const PARTICIPATION_WEIGHTS_PQ: [u64; 3] = [15, 26, 15];
 pub const MAX_ETH1_VOTES: usize = (EPOCHS_PER_ETH1_VOTING_PERIOD * SLOTS_PER_EPOCH) as usize;
 pub const MIN_SEED_LOOKAHEAD: u64 = 1;
 pub const PROPOSER_LOOKAHEAD_SIZE: usize =
@@ -241,7 +242,6 @@ pub struct Immutable {
     pub heze_fork_version: Version,
     pub pq_fork_version: Version,
     pub pq_fork_epoch: Epoch,
-    pub pq_committee_limit: usize,
 }
 
 impl Default for Immutable {
@@ -257,7 +257,6 @@ impl Default for Immutable {
             heze_fork_version: HEZE_FORK_VERSION,
             pq_fork_version: PQ_FORK_VERSION,
             pq_fork_epoch: FAR_FUTURE_EPOCH,
-            pq_committee_limit: MAX_COMMITTEES_PER_SLOT_PQ,
         }
     }
 }
@@ -286,11 +285,8 @@ impl Immutable {
     }
 
     #[inline]
-    pub fn committee_count(&self, epoch: Epoch) -> CommitteeCount {
-        if epoch < self.pq_fork_epoch {
-            return CommitteeCount::Capped(MAX_COMMITTEES_PER_SLOT as u64);
-        }
-        CommitteeCount::Capped(self.pq_committee_limit as u64)
+    pub fn committee_count(&self) -> CommitteeCount {
+        CommitteeCount::Capped(MAX_COMMITTEES_PER_SLOT as u64)
     }
 }
 

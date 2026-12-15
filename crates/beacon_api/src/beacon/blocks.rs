@@ -8,7 +8,7 @@ use silver_common::{
     routes,
     ssz_hash::hash_tree_root_body,
     ssz_view::{
-        AttestationView, SignedBeaconBlockPqView, SignedBeaconBlockView,
+        BeaconBlockBodyPqView, SignedBeaconBlockPqView, SignedBeaconBlockView,
         SignedExecutionPayloadEnvelopePqView, SignedExecutionPayloadEnvelopeView,
         XMSS_SIGNATURE_SIZE,
     },
@@ -35,6 +35,7 @@ pub(crate) enum Kind {
     Header,
     HeaderList,
     Attestations,
+    AttestationsSsz,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +59,8 @@ pub(crate) fn payload_envelope(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Respo
 
 pub(crate) fn block_attestations(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
     if let Some(target) = requested_block(req, ctx, resp) {
-        serve(target, Kind::Attestations, ctx, resp);
+        let kind = if req.accepts_ssz() { Kind::AttestationsSsz } else { Kind::Attestations };
+        serve(target, kind, ctx, resp);
     }
 }
 
@@ -184,9 +186,10 @@ impl GenesisBlock {
             Kind::EnvelopeSsz | Kind::EnvelopeJson => {
                 return resp.error(404, "execution payload envelope not found");
             }
-            Kind::Attestations => {
+            Kind::Attestations | Kind::AttestationsSsz => {
                 return respond_attestations(
                     resp,
+                    kind,
                     ctx.spec.fork_at_slot(0).name(),
                     flags,
                     &[],
@@ -202,7 +205,7 @@ impl GenesisBlock {
             root: self.root,
             canonical: true,
             header: self.header,
-            signature: &[0; XMSS_SIGNATURE_SIZE],
+            signature: if ctx.spec.is_pq_at_slot(0) { &[0; XMSS_SIGNATURE_SIZE] } else { &[0; 96] },
         };
         resp.json_body(|json| {
             json.flagged_envelope(flags, |json| match kind {
@@ -227,13 +230,20 @@ impl BlockRequest {
 
 impl Kind {
     fn fits(self, bytes: &[u8]) -> bool {
+        let pq_block = || {
+            SignedBeaconBlockPqView::check_size(bytes) &&
+                BeaconBlockBodyPqView::check_canonical(SignedBeaconBlockPqView::body(bytes))
+        };
         match self {
             Self::EnvelopeSsz => {
                 SignedExecutionPayloadEnvelopePqView::check_canonical(bytes) ||
                     SignedExecutionPayloadEnvelopeView::check_canonical(bytes)
             }
             Self::EnvelopeJson => SignedExecutionPayloadEnvelopePqView::check_canonical(bytes),
-            Self::Json => SignedBeaconBlockPqView::check_size(bytes),
+            Self::Json => pq_block(),
+            Self::Attestations | Self::AttestationsSsz | Self::Header | Self::HeaderList => {
+                pq_block() || SignedBeaconBlockView::check_size(bytes)
+            }
             _ => {
                 SignedBeaconBlockPqView::check_size(bytes) ||
                     SignedBeaconBlockView::check_size(bytes)
@@ -300,19 +310,22 @@ impl Kind {
                     });
                 })
             }
-            Self::Attestations => with_bytes(resp, &block, reader, self, |resp, bytes| {
-                let (body, fork) = if SignedBeaconBlockPqView::check_size(bytes) {
-                    (SignedBeaconBlockPqView::body(bytes), BodyFork::Pq)
-                } else {
-                    (SignedBeaconBlockView::body(bytes), ctx.spec.body_fork_at_slot(block.slot))
-                };
-                let Some(list) =
-                    BodyOffsets::new(body, fork).ok().and_then(|offsets| offsets.attestations())
-                else {
-                    return resp.error(500, "stored block is malformed");
-                };
-                respond_attestations(resp, version, flags, list, fork);
-            }),
+            Self::Attestations | Self::AttestationsSsz => {
+                with_bytes(resp, &block, reader, self, |resp, bytes| {
+                    let (body, fork) = if SignedBeaconBlockPqView::check_size(bytes) {
+                        (SignedBeaconBlockPqView::body(bytes), BodyFork::Pq)
+                    } else {
+                        (SignedBeaconBlockView::body(bytes), ctx.spec.body_fork_at_slot(block.slot))
+                    };
+                    let Some(list) = BodyOffsets::new(body, fork)
+                        .ok()
+                        .and_then(|offsets| offsets.attestations())
+                    else {
+                        return resp.error(500, "stored block is malformed");
+                    };
+                    respond_attestations(resp, self, version, flags, list, fork);
+                })
+            }
         }
     }
 }
@@ -344,34 +357,28 @@ impl Json<'_> {
         self.end_object();
         self.end_object();
     }
-
-    fn bls_attestation(&mut self, ssz: &[u8]) {
-        self.begin_object();
-        self.key("aggregation_bits");
-        self.hex(AttestationView::aggregation_bits(ssz));
-        self.key("data");
-        self.attestation_data(&AttestationView::data(ssz).into());
-        self.key("signature");
-        self.hex(AttestationView::signature(ssz));
-        self.key("committee_bits");
-        self.hex(AttestationView::committee_bits(ssz));
-        self.end_object();
-    }
 }
 
 fn respond_attestations(
     resp: &mut Response<'_>,
+    kind: Kind,
     version: &str,
     flags: ReadFlags,
     list: &[u8],
     fork: BodyFork,
 ) {
-    resp.json_with_headers(&[("Eth-Consensus-Version", version)], |json| {
+    let headers = [("Eth-Consensus-Version", version)];
+    if kind == Kind::AttestationsSsz {
+        return resp.send(200, Some(SSZ_MEDIA_TYPE), &headers, &[list]);
+    }
+    resp.json_with_headers(&headers, |json| {
         json.versioned_flagged_envelope(version, flags, |json| {
             json.begin_array();
             for attestation in variable_items(list) {
-                if fork != BodyFork::Pq {
-                    json.bls_attestation(attestation);
+                if fork == BodyFork::Pq {
+                    json.attestation_pq(attestation);
+                } else {
+                    json.attestation(attestation);
                 }
             }
             json.end_array();
@@ -575,6 +582,17 @@ mod tests {
     }
 
     #[test]
+    fn pq_orbit_genesis_header_uses_the_xmss_signature_width() {
+        let mut ctx = genesis_ctx();
+        let [_, _, (path, _)] = routes("genesis");
+        for (epoch, size) in [(u64::MAX, 96), (0, 2264)] {
+            ctx.spec.pq_fork_epoch = epoch;
+            let response = crate::testing::json(&get_from(&ctx, &path, None).1);
+            assert_eq!(response["data"]["header"]["signature"], format!("0x{}", "00".repeat(size)));
+        }
+    }
+
+    #[test]
     fn genesis_header_waits_for_its_state_root() {
         let mut ctx = genesis_ctx();
         let genesis = ctx.genesis_block.as_mut().unwrap();
@@ -656,6 +674,11 @@ mod tests {
         assert!(text.ends_with(
             r#"{"version":"phase0","execution_optimistic":false,"finalized":true,"data":[]}"#
         ));
+        let mut pq = genesis_ctx();
+        pq.spec.pq_fork_epoch = 0;
+        let (_, out) = get_from(&pq, path, Some(SSZ_MEDIA_TYPE));
+        assert!(crate::testing::body(&out).is_empty());
+        assert!(std::str::from_utf8(&out).unwrap().contains("Eth-Consensus-Version: pq\r\n"));
 
         let mut ctx = genesis_ctx();
         ctx.genesis_block = None;

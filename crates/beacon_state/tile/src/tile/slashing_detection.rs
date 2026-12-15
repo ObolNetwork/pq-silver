@@ -3,9 +3,7 @@ use silver_beacon_state_data::{Slot, StateReadView};
 use silver_common::{
     BeaconStateEvent, BlockSource, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, SignedBlockLayout,
     SlashingKind, TCacheProducer, TProducer,
-    ssz_view::{
-        ProposerSlashingView, SINGLE_ATT_SIZE, SignedBeaconBlockView, SingleAttestationView,
-    },
+    ssz_view::{BeaconBlockHeaderView, SINGLE_ATT_SIZE, SingleAttestationView},
 };
 use silver_slashing::{Offence, SignedHeader};
 
@@ -13,35 +11,36 @@ use super::{BeaconStateTile, Producers, block::ParsedBlock, seen_validators::See
 use crate::error::PrecheckError;
 
 impl BeaconStateTile {
-    /// Closed gossip keys cannot add evidence, so they skip hashing and BLS.
-    /// They still decode the body, as the spec rejects malformed payloads at
-    /// any key. Pulled blocks still run the full validation path, as sync
-    /// may need either block.
+    /// Closed gossip keys cannot add evidence, so they skip hashing and
+    /// signature verification. They still decode the body, as the spec
+    /// rejects malformed payloads at any key. Pulled blocks still run the
+    /// full validation path, as sync may need either block.
     pub(super) fn admit_block(
         &mut self,
         data: &[u8],
         source: BlockSource,
         pre_verified: bool,
     ) -> Result<ParsedBlock, PrecheckError> {
-        if source == BlockSource::Gossip && SignedBeaconBlockView::check_size(data) {
-            let slot = SignedBeaconBlockView::slot(data);
-            let proposer_index = SignedBeaconBlockView::proposer_index(data);
+        if source == BlockSource::Gossip {
+            let layout = self.block_layout(data)?;
+            let slot = layout.slot(data);
+            let proposer_index = layout.proposer_index(data);
             if self.detection.proposals.is_closed(slot, proposer_index, |index| {
                 let head = self.state.read_view(self.canonical_state_id());
                 slashable(&head, &self.seen_proposer_slashings, index)
             }) {
-                self.decode_body(self.block_layout(data)?, data)?;
+                self.decode_body(layout, data)?;
                 return Err(PrecheckError::SecondProposal { slot, proposer_index });
             }
         }
         let parsed = self.parse_and_verify_block(data, pre_verified)?;
         let (slot, proposer_index) = (parsed.header.slot, parsed.header.proposer_index);
-        // shortcut: a PQ block's proposals go unobserved, `SignedHeader` reads
-        // the BLS layout. Lift when `silver_slashing` holds XMSS headers.
-        let observed = parsed.layout != SignedBlockLayout::Pq && {
-            let header = SignedHeader::of_block(data, &parsed.header.body_root);
-            self.detection.proposals.observe(header, source == BlockSource::LocalGossip)
+        let header = if parsed.layout == SignedBlockLayout::Pq {
+            SignedHeader::of_pq_block(data, &parsed.header.body_root)
+        } else {
+            SignedHeader::of_block(data, &parsed.header.body_root)
         };
+        let observed = self.detection.proposals.observe(header, source == BlockSource::LocalGossip);
         if observed {
             match source {
                 BlockSource::Rpc => {}
@@ -92,8 +91,9 @@ impl BeaconStateTile {
 
         let slashable_proposer = |index| slashable(&head, proposers, index);
         if let Some(proof) = self.detection.proposals.next_proof(slashable_proposer) {
-            let slot = ProposerSlashingView::h1_slot(proof);
-            let proposer_index = ProposerSlashingView::h1_proposer_index(proof);
+            let first = proof.first_chunk().expect("two signed headers");
+            let slot = BeaconBlockHeaderView::slot(first);
+            let proposer_index = BeaconBlockHeaderView::proposer_index(first);
             let (len, write) = (proof.len(), |ssz: &mut [u8]| ssz.copy_from_slice(proof));
             if publish_slashing(events, stalled, SlashingKind::Proposer, len, write, producers) {
                 silver_log::info!(slot, proposer_index, "detected a double proposal");

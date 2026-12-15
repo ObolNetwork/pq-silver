@@ -19,8 +19,8 @@ use silver_common::{
         MAX_BLOB_COMMITMENTS_PER_BLOCK, MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
         MAX_COMMITTEES_PER_SLOT, MAX_PAYLOAD_SIZE, MAX_REQUEST_BLOCKS_DENEB,
         MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD, MAX_VALIDATORS_PER_COMMITTEE,
-        MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, NUMBER_OF_COLUMNS,
-        SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX, VRF_TREE_DEPTH, XMSS_SIGNATURE_SIZE,
+        MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, NUMBER_OF_COLUMNS, VRF_TREE_DEPTH,
+        XMSS_DEPOSIT_PREFIX, XMSS_SIGNATURE_SIZE,
     },
     ticker::{
         AGGREGATE_DUE_BPS, AGGREGATE_DUE_BPS_GLOAS, ATTESTATION_DUE_BPS, ATTESTATION_DUE_BPS_GLOAS,
@@ -130,7 +130,6 @@ const PRESET: &[(&str, u64)] = &[
         MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD as u64,
     ),
     ("MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD", MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD as u64),
-    ("MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ", SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX as u64),
 ];
 
 /// Spec constants — the values no config file carries because no network may
@@ -150,6 +149,8 @@ const CONSTANTS: &[(&str, u64)] = &[
     ("TIMELY_HEAD_FLAG_INDEX", 2),
     ("TIMELY_SOURCE_WEIGHT", 14),
     ("TIMELY_TARGET_WEIGHT", 26),
+    ("TIMELY_SOURCE_WEIGHT_PQ", 15),
+    ("TIMELY_HEAD_WEIGHT_PQ", 15),
     ("TIMELY_HEAD_WEIGHT", 14),
     ("SYNC_REWARD_WEIGHT", 2),
     ("PROPOSER_WEIGHT", 8),
@@ -175,13 +176,20 @@ const BYTES4_CONSTANTS: &[(&str, [u8; 4])] = &[
     ("DOMAIN_CONTRIBUTION_AND_PROOF", [0x09, 0x00, 0x00, 0x00]),
     ("DOMAIN_BLS_TO_EXECUTION_CHANGE", [0x0a, 0x00, 0x00, 0x00]),
     ("DOMAIN_APPLICATION_BUILDER", [0x00, 0x00, 0x00, 0x01]),
+    ("DOMAIN_ORBIT", [0x12, 0, 0, 0]),
     ("DOMAIN_PTC_ATTESTER", [0x0c, 0x00, 0x00, 0x00]),
     ("MESSAGE_DOMAIN_INVALID_SNAPPY", [0x00, 0x00, 0x00, 0x00]),
     ("MESSAGE_DOMAIN_VALID_SNAPPY", [0x01, 0x00, 0x00, 0x00]),
 ];
 
-/// One-byte withdrawal-credential prefixes.
+/// Request types, legacy key domains and withdrawal-credential prefixes.
 const BYTE_CONSTANTS: &[(&str, [u8; 1])] = &[
+    ("VALIDATOR_PREREGISTRATION_REQUEST_TYPE", [0x07]),
+    ("BUILDER_PREREGISTRATION_REQUEST_TYPE", [0x08]),
+    ("VOLUNTARY_EXIT_REQUEST_TYPE", [0x09]),
+    ("LEGACY_XMSS_PUBKEY_DOMAIN", [0x00]),
+    ("LEGACY_VRF_ROOT_DOMAIN", [0x01]),
+    ("LEGACY_DEPOSIT_PUBKEY_DOMAIN", [0x02]),
     ("BLS_WITHDRAWAL_PREFIX", [0x00]),
     ("ETH1_ADDRESS_WITHDRAWAL_PREFIX", [0x01]),
     ("COMPOUNDING_WITHDRAWAL_PREFIX", [0x02]),
@@ -288,7 +296,7 @@ pub(crate) fn spec_body(spec: &SpecConfig) -> Vec<u8> {
     json.key("DEPOSIT_CONTRACT_ADDRESS");
     json.hex(&spec.deposit_contract_address);
     json.key("TERMINAL_TOTAL_DIFFICULTY");
-    json.string(&spec.terminal_total_difficulty.to_string());
+    json.string(&spec.terminal_total_difficulty);
     json.key("TERMINAL_BLOCK_HASH");
     json.hex(&spec.terminal_block_hash);
 
@@ -310,6 +318,11 @@ pub(crate) fn spec_body(spec: &SpecConfig) -> Vec<u8> {
         json.key(name);
         json.hex(bytes);
     }
+
+    json.key("XMSS_DEPOSIT_PREFIX");
+    json.hex(&XMSS_DEPOSIT_PREFIX);
+    json.key("VRF_LEAF_DOMAIN");
+    json.hex(b"VRF_LEAF");
 
     json.key("BLOB_SCHEDULE");
     json.begin_array();
@@ -571,23 +584,35 @@ mod tests {
         }
     }
 
-    /// Values transcribed from the `consensus-specs` `pq` branch at
-    /// `b5d422b25`: `presets/mainnet/pq.yaml`, the PQ keys of
-    /// `configs/mainnet.yaml`, and the constants of
-    /// `specs/_features/pq/beacon-chain.md`.
+    /// consensus-specs/pq-orbit at eda0e51e.
     #[test]
     fn pq_keys_match_the_pq_spec_branch() {
+        let minimal = silver_preset::PRESET_BASE == "minimal";
         let spec = spec_map(&SpecConfig::mainnet());
+        for retired in [
+            "MAX_COMMITTEES_PER_SLOT_PQ",
+            "MIN_ATTESTATION_INCLUSION_DELAY_PQ",
+            "MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ",
+        ] {
+            assert!(!spec.contains_key(retired), "{retired}");
+        }
         for (name, value) in [
+            ("CORE_SIZE", "7168"),
+            ("ORBIT_SIZE", "1024"),
+            ("ATTESTATION_SUBNET_COUNT_PQ", "1"),
+            ("SUBNETS_PER_NODE_PQ", "1"),
+            ("PTC_SIZE_PQ", if minimal { "8" } else { "32" }),
+            ("DOMAIN_ORBIT", "0x12000000"),
+            ("MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK", if minimal { "16" } else { "128" }),
+            ("MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK", if minimal { "64" } else { "128" }),
+            ("MAX_ATTESTATION_SIGNATURES_PER_BLOCK", if minimal { "128" } else { "1024" }),
             ("MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD", "64"),
             ("MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD", "4"),
             ("MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD", "16"),
-            (
-                "MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ",
-                SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX.to_string().as_str(),
-            ),
-            ("XMSS_SIGNATURE_SIZE", XMSS_SIGNATURE_SIZE.to_string().as_str()),
-            ("VRF_TREE_DEPTH", VRF_TREE_DEPTH.to_string().as_str()),
+            ("XMSS_DEPOSIT_PREFIX", "0x0000000000000000"),
+            ("VRF_LEAF_DOMAIN", "0x5652465f4c454146"),
+            ("XMSS_SIGNATURE_SIZE", "2264"),
+            ("VRF_TREE_DEPTH", "32"),
         ] {
             assert_eq!(spec[name], value, "{name}");
         }

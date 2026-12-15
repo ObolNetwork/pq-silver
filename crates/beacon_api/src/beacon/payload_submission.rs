@@ -14,9 +14,6 @@ use crate::{
 };
 
 pub(crate) fn post_payload_envelope(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
-    if !req.body_is_ssz() {
-        return resp.error(415, "only application/octet-stream bodies are read");
-    }
     let blob_data_included = match req.eth_blob_data_included {
         Some("true") => true,
         Some("false") => false,
@@ -25,13 +22,18 @@ pub(crate) fn post_payload_envelope(req: &Request<'_>, ctx: &ApiCtx, resp: &mut 
     let Some(validation) = requested_validation(req) else {
         return resp.error(400, "invalid broadcast_validation");
     };
+    let Some(body) = super::pq_json::publication(req, resp, |json| {
+        super::pq_json::envelope(json, blob_data_included)
+    }) else {
+        return;
+    };
     let signed = if blob_data_included {
-        let Some(contents) = SignedEnvelopeContents::parse(req.body) else {
+        let Some(contents) = SignedEnvelopeContents::parse(&body) else {
             return resp.error(400, "invalid SignedExecutionPayloadEnvelopeContents");
         };
         contents.signed_envelope
     } else {
-        req.body
+        body.as_ref()
     };
     let envelope = if req.eth_consensus_version == Some(ForkName::Pq) {
         if let Err(reason) = GossipTopic::ExecutionPayload.check_pq_signed_message(signed) {
@@ -51,14 +53,14 @@ pub(crate) fn post_payload_envelope(req: &Request<'_>, ctx: &ApiCtx, resp: &mut 
     if req.eth_consensus_version != Some(ctx.spec.fork_at_slot(slot)) {
         return resp.error(400, "Eth-Consensus-Version must name the envelope's fork");
     }
-    resp.await_payload_envelope(req.body, EnvelopePublication { blob_data_included }, validation);
+    resp.await_payload_envelope(&body, EnvelopePublication { blob_data_included }, validation);
 }
 
 #[cfg(test)]
 mod tests {
     use silver_common::{
         BroadcastValidation, TCache, TCacheId, TCacheProducer,
-        ssz_view::{BYTES_PER_BLOB, SIGNED_PQ_FIXED},
+        ssz_view::{BYTES_PER_BLOB, BYTES_PER_KZG_PROOF, NUMBER_OF_COLUMNS, SIGNED_PQ_FIXED},
         test_util::{empty_signed_envelope, empty_signed_envelope_pq},
     };
     use silver_httpcore::ParsedRequest;
@@ -66,7 +68,10 @@ mod tests {
     use super::*;
     use crate::{
         ctx::ApiCtx,
-        http::router::{Outcome, SSZ_MEDIA_TYPE},
+        http::{
+            json::{Json, ReadFlags},
+            router::{Outcome, SSZ_MEDIA_TYPE},
+        },
         submission::tests::{SLOT, ctx},
         testing::{dispatch, dispatch_into, posting, status_code},
     };
@@ -93,11 +98,95 @@ mod tests {
 
     fn contents(signed: &[u8]) -> Vec<u8> {
         let proofs = 12 + signed.len();
-        let blobs = proofs + 128 * 48;
+        let blobs = proofs + NUMBER_OF_COLUMNS * BYTES_PER_KZG_PROOF;
         let mut body = [12, proofs, blobs].map(|n| (n as u32).to_le_bytes()).concat();
         body.extend_from_slice(signed);
         body.resize(blobs + BYTES_PER_BLOB, 0);
         body
+    }
+
+    fn signed_json(signed: &[u8]) -> serde_json::Value {
+        let mut out = Vec::new();
+        let flags = ReadFlags { execution_optimistic: false, finalized: false };
+        Json::new(&mut out).signed_execution_payload_envelope_pq("pq", flags, signed);
+        serde_json::from_slice::<serde_json::Value>(&out).unwrap()["data"].take()
+    }
+
+    #[test]
+    fn pq_orbit_registration_requests_round_trip_at_the_new_widths() {
+        use silver_common::ssz_hash_pq::ExecutionRequestsPqView;
+
+        let mut signed = signed_json(&empty_signed_envelope_pq(SLOT, [3; 32]));
+        let requests = &mut signed["message"]["execution_requests"];
+        let hex = |byte: u8, len| format!("0x{}", hex::encode(vec![byte; len]));
+        requests["validator_pq_registrations"] = serde_json::json!([{
+            "source_address": hex(1, 20), "validator_pubkey": hex(2, 48), "pq_data": hex(3, 80),
+        }, {
+            "source_address": hex(4, 20), "validator_pubkey": hex(5, 48), "pq_data": hex(6, 80),
+        }]);
+        requests["builder_pq_registrations"] = serde_json::json!([{
+            "source_address": hex(7, 20), "builder_pubkey": hex(8, 48), "pq_data": hex(9, 40),
+        }]);
+        requests["voluntary_exits"] = serde_json::json!([{ "pubkey": hex(10, 40) }]);
+        let bytes = crate::beacon::pq_json::envelope(signed.to_string().as_bytes(), false).unwrap();
+        GossipTopic::ExecutionPayload.check_pq_signed_message(&bytes).unwrap();
+        let message = SignedExecutionPayloadEnvelopePqView::message(&bytes);
+        let sections = ExecutionRequestsPqView::sections(
+            ExecutionPayloadEnvelopeView::execution_requests(message),
+        );
+        assert_eq!(sections[5].len(), 2 * 148);
+        assert_eq!(sections[5][148..168], [4; 20]);
+        assert_eq!(sections[6].len(), 108);
+        assert_eq!(sections[9], [10; 40]);
+        assert_eq!(signed_json(&bytes), signed);
+        for (field, old_width) in
+            [("validator_pq_registrations", 72), ("builder_pq_registrations", 36)]
+        {
+            let mut old = signed.clone();
+            old["message"]["execution_requests"][field][0]["pq_data"] = hex(11, old_width).into();
+            assert!(crate::beacon::pq_json::envelope(old.to_string().as_bytes(), false).is_err());
+        }
+    }
+
+    #[test]
+    fn pq_orbit_envelope_json_preserves_payload_offsets_with_and_without_blobs() {
+        let ctx = pq_ctx();
+        let empty = empty_signed_envelope_pq(SLOT, [3; 32]);
+        let mut signed = signed_json(&empty);
+        let encode = |json: &serde_json::Value| {
+            crate::beacon::pq_json::envelope(json.to_string().as_bytes(), false).unwrap()
+        };
+        assert_eq!(encode(&signed), empty);
+        let payload = &mut signed["message"]["payload"];
+        payload["extra_data"] = "0xdeadbeef".into();
+        payload["base_fee_per_gas"] = "18446744073709551617".into();
+        payload["transactions"] = serde_json::json!(["0x0102", "0x030405"]);
+        payload["withdrawals"] = serde_json::json!([{
+            "index": "7", "validator_index": "42", "address": format!("0x{}", "ab".repeat(20)), "amount": "100",
+        }]);
+        payload["block_access_list"] = "0x123456".into();
+        let bytes = encode(&signed);
+        assert_eq!(signed_json(&bytes), signed);
+        let bundled = serde_json::json!({
+            "signed_execution_payload_envelope": signed,
+            "kzg_proofs": vec![format!("0x{}", "00".repeat(BYTES_PER_KZG_PROOF)); NUMBER_OF_COLUMNS],
+            "blobs": [format!("0x{}", "00".repeat(BYTES_PER_BLOB))],
+        });
+        for (included, json, expected) in
+            [(false, signed, bytes.clone()), (true, bundled, contents(&bytes))]
+        {
+            let mut producer = TCache::producer(TCacheId::BoundaryProcessing, 1 << 20);
+            let body = json.to_string();
+            let req = ParsedRequest {
+                content_type: Some("application/json"),
+                ..request(body.as_bytes(), included)
+            };
+            let Outcome::AwaitingVerdicts(submission) = dispatch_into(&ctx, &req, &mut producer).0
+            else {
+                panic!("valid envelope waits for validation")
+            };
+            assert_eq!(producer.read_buffer(submission.accepted[0].ssz).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -167,7 +256,7 @@ mod tests {
         assert_eq!(submission.validation, BroadcastValidation::ConsensusAndEquivocation);
         let req =
             ParsedRequest { content_type: Some("application/json"), ..request(&signed, false) };
-        assert_eq!(status_code(&dispatch(&ctx, &req).1), "415");
+        assert_eq!(status_code(&dispatch(&ctx, &req).1), "400");
     }
 
     #[test]

@@ -49,8 +49,8 @@ fn columns_available(dir: &Path, cols: &[Value], spec: &SpecConfig, block_root: 
         })
 }
 
-fn run_case(name: &str, dir: &Path) {
-    let spec = SpecConfig::reference();
+fn run_case(fork: &str, name: &str, dir: &Path) {
+    let spec = if fork == "pq" { ef_common::pq_config() } else { SpecConfig::reference() };
     let anchor = snappy_decode(&dir.join("anchor_state.ssz_snappy"));
     let state = BeaconState::decompose(&anchor, &spec, None)
         .unwrap_or_else(|e| panic!("{name}: decompose anchor_state: {e}"));
@@ -83,7 +83,11 @@ fn run_case(name: &str, dir: &Path) {
                 }
             }
         } else if let Some(a) = m.get("attestation").and_then(Value::as_str) {
-            tile.ef_apply_attestation(&case_file(dir, a));
+            let accepted = tile.ef_apply_attestation(&case_file(dir, a));
+            if fork == "pq" {
+                let valid = m.get("valid").and_then(Value::as_bool).unwrap_or(true);
+                assert_eq!(accepted, valid, "{name} step {si}: attestation {a}");
+            }
         } else if let Some(s) = m.get("attester_slashing").and_then(Value::as_str) {
             tile.ef_apply_attester_slashing(&case_file(dir, s));
         } else if let Some(e) = m.get("execution_payload").and_then(Value::as_str) {
@@ -96,7 +100,11 @@ fn run_case(name: &str, dir: &Path) {
             );
         } else if let Some(p) = m.get("payload_attestation_message").and_then(Value::as_str) {
             // [Gloas] record a PTC timeliness/DA vote.
-            tile.ef_apply_payload_attestation(&case_file(dir, p));
+            let accepted = tile.ef_apply_payload_attestation(&case_file(dir, p));
+            if fork == "pq" {
+                let valid = m.get("valid").and_then(Value::as_bool).unwrap_or(true);
+                assert_eq!(accepted, valid, "{name} step {si}: payload attestation {p}");
+            }
         } else if let Some(checks) = m.get("checks").and_then(Value::as_mapping) {
             run_checks(name, si, &tile, checks);
         }
@@ -171,17 +179,18 @@ fn run_checks(name: &str, si: usize, tile: &BeaconStateTile, checks: &Mapping) {
     // `get_proposer_head`, `should_override_forkchoice_update` (proposer-only).
 }
 
-fn run_handler(fork: &str, handler: &str) {
-    if !preset_tests_dir().join(fork).exists() {
+fn run_handler(fork: &str, handler: &str) -> usize {
+    if fork != "pq" && !preset_tests_dir().join(fork).exists() {
         eprintln!("{fork}/{handler}: this preset ships no {fork} vectors, skipping");
-        return;
+        return 0;
     }
     let cases = iter_test_cases(&fork_choice_dir(fork, handler));
     assert!(!cases.is_empty(), "{fork}/{handler}: no fork_choice cases found");
     for (name, path) in &cases {
-        run_case(&format!("{fork}/{handler}/{name}"), path);
+        run_case(fork, &format!("{fork}/{handler}/{name}"), path);
     }
     eprintln!("{fork}/{handler}: {} run", cases.len());
+    cases.len()
 }
 
 #[test]
@@ -291,7 +300,15 @@ fn pq_fork_choice_on_execution_payload_envelope() {
 
 #[test]
 fn pq_fork_choice_on_payload_attestation_message() {
-    run_handler("pq", "on_payload_attestation_message");
+    assert_eq!(run_handler("pq", "on_payload_attestation_message"), 6);
+}
+
+#[test]
+fn pq_fork_choice_payload_boost() {
+    assert_eq!(run_handler("pq", "payload_boost"), 9, "expected all pinned Orbit boost cases");
+    if silver_preset::PRESET_BASE == "minimal" {
+        assert_eq!(run_handler("pq", "should_apply_proposer_boost"), 4);
+    }
 }
 
 #[test]

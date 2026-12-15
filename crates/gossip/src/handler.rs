@@ -835,7 +835,13 @@ mod tests {
         for (current, other) in [(gloas, pq), (pq, gloas)] {
             domains.set(current, Some(other));
             for topic in [
-                GossipTopic::BeaconAttestation(16),
+                GossipTopic::BeaconAttestation(1),
+                GossipTopic::BeaconAttestation(63),
+                GossipTopic::BeaconAggregateAndProof,
+                GossipTopic::SyncCommitteeContributionAndProof,
+                GossipTopic::LightClientFinalityUpdate,
+                GossipTopic::LightClientOptimisticUpdate,
+                GossipTopic::BlsToExecutionChange,
                 GossipTopic::VoluntaryExit,
                 GossipTopic::SyncCommittee(0),
             ] {
@@ -844,14 +850,24 @@ mod tests {
                 assert!(matches!(domains.parse(&wire), Err(Error::TopicNotInFork)));
                 assert!(matches!(domains.parse_subscription(&wire), Err(Error::TopicNotInFork)));
             }
-            for shared in [GossipTopic::BeaconAttestation(15), GossipTopic::ExecutionPayloadBid] {
+            for shared in [
+                GossipTopic::BeaconAttestation(0),
+                GossipTopic::BeaconBlock,
+                GossipTopic::AttesterSlashing,
+                GossipTopic::ProposerSlashing,
+                GossipTopic::ExecutionPayloadBid,
+                GossipTopic::ExecutionPayload,
+                GossipTopic::PayloadAttestationMessage,
+                GossipTopic::ProposerPreferences,
+                GossipTopic::DataColumnSidecar(0),
+            ] {
                 let wire = shared.to_wire("02020202");
                 assert_eq!(domains.parse(&wire).unwrap(), (shared, pq));
                 assert_eq!(domains.parse_subscription(&wire).unwrap(), (shared, pq));
             }
         }
         domains.set(pq, None);
-        assert!(domains.parse(&GossipTopic::BeaconAttestation(15).to_wire("01010101")).is_err());
+        assert!(domains.parse(&GossipTopic::BeaconAttestation(0).to_wire("01010101")).is_err());
     }
 
     #[test]

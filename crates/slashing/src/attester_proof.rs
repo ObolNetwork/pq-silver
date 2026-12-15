@@ -55,37 +55,63 @@ impl IndexedVote {
 /// surround proof needs the surrounding vote first.
 pub struct AttesterProof {
     pub offence: Offence,
-    first: IndexedVote,
-    second: IndexedVote,
+    evidence: Evidence,
+}
+
+enum Evidence {
+    Bls(Box<[IndexedVote; 2]>),
+    Pq { validator: u32, targets: [Epoch; 2], ssz: Vec<u8> },
 }
 
 impl AttesterProof {
     pub(crate) fn new(offence: Offence, first: IndexedVote, second: IndexedVote) -> Self {
         debug_assert!([&first, &second].iter().all(|side| side.signers.is_sorted()));
-        Self { offence, first, second }
+        Self { offence, evidence: Evidence::Bls(Box::new([first, second])) }
+    }
+
+    pub(crate) fn pq(offence: Offence, validator: u32, targets: [Epoch; 2], ssz: Vec<u8>) -> Self {
+        Self { offence, evidence: Evidence::Pq { validator, targets, ssz } }
     }
 
     pub fn offenders(&self) -> impl Iterator<Item = u64> + '_ {
-        let second = &self.second.signers;
-        let common = self.first.signers.iter().filter(|index| second.binary_search(index).is_ok());
-        common.map(|&index| u64::from(index))
+        let (first, second) = match &self.evidence {
+            Evidence::Bls(sides) => (sides[0].signers.as_slice(), Some(&sides[1].signers)),
+            Evidence::Pq { validator, .. } => (std::slice::from_ref(validator), None),
+        };
+        first
+            .iter()
+            .filter(move |vi| second.is_none_or(|list| list.binary_search(vi).is_ok()))
+            .map(|&vi| u64::from(vi))
     }
 
     pub fn slashing_len(&self) -> usize {
-        8 + self.first.encoded_len() + self.second.encoded_len()
+        match &self.evidence {
+            Evidence::Bls(sides) => 8 + sides[0].encoded_len() + sides[1].encoded_len(),
+            Evidence::Pq { ssz, .. } => ssz.len(),
+        }
     }
 
     /// SSZ `AttesterSlashing`, filling `ssz` of `slashing_len()` bytes.
     pub fn write_slashing(&self, ssz: &mut [u8]) {
         debug_assert_eq!(ssz.len(), self.slashing_len());
-        let second_at = 8 + self.first.encoded_len();
-        ssz[..4].copy_from_slice(&8u32.to_le_bytes());
-        ssz[4..8].copy_from_slice(&(second_at as u32).to_le_bytes());
-        self.first.encode_into(&mut ssz[8..second_at]);
-        self.second.encode_into(&mut ssz[second_at..]);
+        match &self.evidence {
+            Evidence::Pq { ssz: bytes, .. } => ssz.copy_from_slice(bytes),
+            Evidence::Bls(sides) => {
+                let second_at = 8 + sides[0].encoded_len();
+                ssz[..4].copy_from_slice(&8u32.to_le_bytes());
+                ssz[4..8].copy_from_slice(&(second_at as u32).to_le_bytes());
+                sides[0].encode_into(&mut ssz[8..second_at]);
+                sides[1].encode_into(&mut ssz[second_at..]);
+            }
+        }
     }
 
     pub(crate) fn verifies_under(&self, verifiable: impl Fn(Epoch) -> bool) -> bool {
-        [&self.first, &self.second].iter().all(|side| verifiable(side.vote.data().target_epoch()))
+        match &self.evidence {
+            Evidence::Bls(sides) => {
+                sides.iter().all(|side| verifiable(side.vote.data().target_epoch()))
+            }
+            Evidence::Pq { targets, .. } => targets.iter().copied().all(verifiable),
+        }
     }
 }

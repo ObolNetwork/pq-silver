@@ -8,25 +8,26 @@ use crate::{
 pub(crate) struct Identity {
     peer_id: String,
     identify: Identify,
+    pq: bool,
     body: Vec<u8>,
 }
 
 impl Identity {
-    pub(crate) fn new(keypair: &Keypair, local_enr: &Enr, identify: &Identify) -> Self {
+    pub(crate) fn new(keypair: &Keypair, local_enr: &Enr, identify: &Identify, pq: bool) -> Self {
         let multiaddr = Eth2Addr::PeerId(keypair.peer_id()).to_string();
         let peer_id = multiaddr.strip_prefix("/p2p/").unwrap_or(&multiaddr).to_owned();
-        let mut identity = Self { peer_id, identify: *identify, body: Vec::new() };
+        let mut identity = Self { peer_id, identify: *identify, pq, body: Vec::new() };
         identity.set_enr(local_enr);
         identity
     }
 
     pub(crate) fn set_enr(&mut self, local_enr: &Enr) {
         self.body.clear();
-        render(&mut self.body, &self.peer_id, &self.identify, local_enr);
+        render(&mut self.body, &self.peer_id, &self.identify, local_enr, self.pq);
     }
 }
 
-fn render(out: &mut Vec<u8>, peer_id: &str, identify: &Identify, local_enr: &Enr) {
+fn render(out: &mut Vec<u8>, peer_id: &str, identify: &Identify, local_enr: &Enr, pq: bool) {
     let mut json = Json::new(out);
     json.data_envelope(|json| {
         json.begin_object();
@@ -67,8 +68,10 @@ fn render(out: &mut Vec<u8>, peer_id: &str, identify: &Identify, local_enr: &Enr
         json.quoted_u64(local_enr.seq());
         json.key("attnets");
         json.hex(&local_enr.attnets().unwrap_or([0u8; 8]));
-        json.key("syncnets");
-        json.hex(&[local_enr.syncnets().unwrap_or(0)]);
+        if !pq {
+            json.key("syncnets");
+            json.hex(&[local_enr.syncnets().unwrap_or(0)]);
+        }
         json.key("custody_group_count");
         json.quoted_u64(local_enr.cgc().unwrap_or(4));
         json.end_object();

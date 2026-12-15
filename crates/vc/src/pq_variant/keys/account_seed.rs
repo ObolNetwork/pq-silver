@@ -263,27 +263,17 @@ mod tests {
         ]);
     }
 
-    /// The leanXMSS pubkeys of pq-devnet-2's check values and ERC-8519's
-    /// vector, as silver's leanXMSS builds them.
+    /// eth2-val-tools 0.24, internal/pq/keygen/keygen_test.go, testLeaves.
     #[test]
-    fn builds_the_published_leanxmss_pubkeys() {
-        for (xmss_seed, pubkey) in [
-            (
-                "b4d657dc50d99079133fae51fcc31fad26ec6b0c015fa5935996a3cebe3f92ce",
-                "7af1834ab2c0d654f5f7a262e1c7d1422a57718cb03a1a437072a22087d08da1",
-            ),
-            (
-                "b6903608efa51df64db66792d6000d31fc2d5b95e1f7ed53a8dc203bc1838cb1",
-                "dbd6d5a5e0ac91de2d96f48d3b0a4811dc549e671386e6854f6d8ca73e912ba4",
-            ),
-            (
-                "aa81fb7ad2abaadad451a643181480e0c96b3edbfd71a09aea5fe5032072227e",
-                "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04",
-            ),
-        ] {
-            let (_, built) = lean_xmss::key_gen(&hex32(xmss_seed));
-            assert_eq!(hex::encode(built.to_bytes()), pubkey, "of {xmss_seed}");
-        }
+    fn derives_the_generators_pruned_pubkey() {
+        let seed = mnemonic_seed(ABANDON, "TREZOR");
+        let mainnet = ValidatorAccounts::new(&*seed, MAINNET).unwrap();
+        let key = mainnet.account_seed(0).into_key(None, PathBuf::new());
+        let built = lean_xmss::LeanXmssExpandedSecretKey::pruned(&key.privkey, 0..=15).unwrap();
+        assert_eq!(
+            hex::encode(built.public_key().to_bytes()),
+            "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06",
+        );
     }
 
     #[test]

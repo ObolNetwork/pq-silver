@@ -1,7 +1,7 @@
-use silver_ssz::ssz_view::{VRF_PROOF_SIZE, VRF_TREE_DEPTH, XMSS_PUBKEY_SIZE};
+use silver_ssz::ssz_view::{VRF_TREE_DEPTH, XMSS_PUBKEY_SIZE};
 
 use super::*;
-use crate::{pq_variant::test_signing::keccak256, types::Slot, xmss::SignatureCheck};
+use crate::xmss::SignatureCheck;
 
 /// A BLS key's first byte has its compression flag set.
 fn legacy_key() -> BLSPubkey {
@@ -10,7 +10,7 @@ fn legacy_key() -> BLSPubkey {
     key
 }
 
-fn b256(hex: &str) -> B256 {
+fn node(hex: &str) -> VRFNode {
     hex::decode(hex).unwrap().try_into().unwrap()
 }
 
@@ -28,58 +28,57 @@ fn requests_name_xmss_keys_by_their_key_suffix() {
     assert_eq!(KeyScheme::Bls.request_pubkey(&legacy_key()), legacy_key());
 }
 
-/// Spec `compute_legacy_xmss_pubkey` and `compute_legacy_vrf_root` as of
-/// `4c296784`: keccak256 of the BLS key and a one-byte domain. The roots
-/// come from a reference Keccak outside this crate.
+/// Independent SHAKE256 results from Python hashlib.
 #[test]
-fn legacy_deposits_derive_their_keys_from_the_bls_key() {
-    let xmss = b256("61bbbd1d135b03659ec259668deaae000b58fd9b2bc30145dfb0d0e8b504452c");
-    let vrf_root = b256("cb9d96c7f52678e22304e20a8119555677907e5e9f94cd45a72f960b7dcc74b5");
+fn legacy_deposit_keys_are_domain_separated_and_validator_deposits_bind_credentials() {
+    let pk = legacy_key();
+    let xmss =
+        node("65f9e654f6b6e3b1a1967257162bf95c019c2a82cdecda948280f60050905f6a37d81ef8d2f31191");
+    let vrf_root =
+        node("e202890c2cdbb75df495d40801814eeb32cfaea44f0116d86c6d814a5e6676705dfd1b01c9619617");
+    let deposit =
+        node("8dee46e0d94bbfd6f0d77739ff5c6844ef96747d060061edea27f0e9dfe6ce7c88e49fbd8e025fc8");
+    let credentials = [0x44; 32];
 
-    assert_eq!(KeyScheme::Xmss.deposit_pubkey(&legacy_key()), xmss_pubkey_padded(&xmss));
-    assert_eq!(deposit_vrf_root(&legacy_key(), &[0x33; 96]), vrf_root);
+    assert_eq!(KeyScheme::Xmss.deposit_pubkey(&pk), xmss_pubkey_padded(&xmss));
+    assert_eq!(deposit_vrf_root(&pk, &[0x33; 96]), vrf_root);
+    assert_eq!(
+        KeyScheme::Xmss.validator_deposit_pubkey(&pk, &credentials),
+        xmss_pubkey_padded(&deposit)
+    );
+    assert_ne!(
+        KeyScheme::Xmss.validator_deposit_pubkey(&pk, &[0; 32]),
+        xmss_pubkey_padded(&deposit)
+    );
+    assert_eq!(KeyScheme::Bls.validator_deposit_pubkey(&pk, &credentials), pk);
 
     let fresh = xmss_pubkey_padded(&[0x22; XMSS_PUBKEY_SIZE]);
     assert_eq!(KeyScheme::Xmss.deposit_pubkey(&fresh), fresh);
+    assert_eq!(KeyScheme::Xmss.validator_deposit_pubkey(&fresh, &credentials), fresh);
     assert_eq!(deposit_vrf_root(&fresh, &[0x33; 96]), [0x33; VRF_NODE_SIZE]);
 }
 
-/// leanVM's `VrfKey::new(seed, slot..slot + 1).proof(slot)`: the secret
-/// of `validator.md` `compute_vrf_secret`, then siblings that hold no slot
-/// of the key's range, which leanVM replaces by surrogates.
-fn one_slot_key_proof(seed: &B256, slot: Slot) -> VRFProof {
-    let mut proof = [0; VRF_PROOF_SIZE];
-    let (secret, siblings) = proof.split_at_mut(VRF_NODE_SIZE);
-    secret.copy_from_slice(&keccak256(&[b"VRF_SECRET", &seed[..], &slot.to_le_bytes()].concat()));
-    for (height, sibling) in siblings.chunks_exact_mut(VRF_NODE_SIZE).enumerate() {
-        let index = (slot >> height) ^ 1;
-        let surrogate =
-            [b"VRF_SURROGATE", &seed[..], &index.to_le_bytes(), &[height as u8]].concat();
-        sibling.copy_from_slice(&keccak256(&surrogate));
-    }
-    proof
-}
-
-/// Roots of the one-slot keys `0..1` and `5..6` in leanVM's
-/// `crates/lean_vrf/tests/lean_vrf.rs`, the tree a validator client
-/// builds. Negative cases follow the spec's `test_vrf_proof.py`.
+/// leanVM 0.24's known root for two slots spanning the secret-batch boundary.
 #[test]
 fn vrf_proofs_reveal_the_secret_their_slot_commits_to() {
-    let seed = keccak256(b"leanxmss vrf test");
-    let root_0 = b256("a642d9ee60c7f8f63e57df2c93caf0a7644e611311e534f800254039c0a324c2");
-    let root_5 = b256("d2b0026ddf95eebe4a37660ccd1f7d089b573dbe4e348b6addf08bde1bc886f6");
-    assert!(SignatureCheck::is_valid_vrf_proof(&one_slot_key_proof(&seed, 0), 0, &root_0));
-
-    let proof = one_slot_key_proof(&seed, 5);
-    assert!(SignatureCheck::is_valid_vrf_proof(&proof, 5, &root_5));
-    assert!(!SignatureCheck::is_valid_vrf_proof(&proof, 4, &root_5), "wrong slot");
-    assert!(
-        !SignatureCheck::is_valid_vrf_proof(&proof, 5 + (1 << VRF_TREE_DEPTH), &root_5),
-        "high slot bits"
-    );
-    assert!(!SignatureCheck::is_valid_vrf_proof(&proof, 5, &root_0), "other validator");
-
-    let mut wrong_secret = proof;
-    wrong_secret[0] ^= 1;
-    assert!(!SignatureCheck::is_valid_vrf_proof(&wrong_secret, 5, &root_5), "wrong secret");
+    let seed = keccak256::hash(b"leanxmss vrf test");
+    let key = lean_vrf::VrfKey::pruned(seed, 1023..=1024).unwrap();
+    let root =
+        node("2ee5c79df70d71f385d5d79a3736420c02d2dcb26b8f2724806d3837ddc4df028726d0db25c03f4b");
+    assert_eq!(key.root(), root);
+    for slot in [1023, 1024] {
+        let nodes = key.proof(slot).unwrap();
+        let proof: &VRFProof = nodes.as_flattened().try_into().unwrap();
+        let slot = u64::from(slot);
+        assert_eq!(vrf_secret(proof), &nodes[0]);
+        assert!(SignatureCheck::is_valid_vrf_proof(proof, slot, &root));
+        assert!(!SignatureCheck::is_valid_vrf_proof(proof, slot - 1, &root), "wrong slot");
+        assert!(
+            !SignatureCheck::is_valid_vrf_proof(proof, slot + (1 << VRF_TREE_DEPTH), &root),
+            "high slot bits"
+        );
+        let mut wrong = *proof;
+        wrong[0] ^= 1;
+        assert!(!SignatureCheck::is_valid_vrf_proof(&wrong, slot, &root), "wrong secret");
+    }
 }

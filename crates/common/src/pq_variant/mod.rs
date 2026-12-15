@@ -4,7 +4,8 @@ pub(crate) mod pq_measurement;
 mod xmss;
 
 use crate::{
-    ForkName, GossipTopic, compute_subnet_for_attestation, ssz_view::AttesterSlashingPqView,
+    GossipTopic,
+    ssz_view::{AttesterSlashingPqView, MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK},
 };
 
 impl GossipTopic {
@@ -14,7 +15,11 @@ impl GossipTopic {
 
     pub(crate) fn check_variant_message(self, bytes: &[u8]) -> bool {
         match self {
-            Self::AttesterSlashing => AttesterSlashingPqView::check_canonical(bytes),
+            Self::AttesterSlashing => {
+                AttesterSlashingPqView::check_canonical(bytes) &&
+                    AttesterSlashingPqView::signature_count(bytes) <=
+                        MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK
+            }
             _ => false,
         }
     }
@@ -25,49 +30,15 @@ pub struct SlotSubnets {
     pub slot: u64,
     pub attesting: u64,
     pub aggregating: u64,
-    pub aggregator_positions: u64,
 }
 
 impl SlotSubnets {
-    pub const SIZE: usize = 4 * size_of::<u64>();
-    pub const POSITIONS_PER_SUBNET: u64 = 4;
-
-    pub fn pq_aggregator(
-        slot: u64,
-        committees_at_slot: u64,
-        committee_index: u64,
-        position: u64,
-    ) -> Self {
-        let subnet =
-            compute_subnet_for_attestation(ForkName::Pq, committees_at_slot, slot, committee_index);
-        Self {
-            slot,
-            attesting: 1 << subnet,
-            aggregating: 1 << subnet,
-            aggregator_positions: Self::position_bit(subnet, position),
-        }
-    }
-
-    /// The `aggregator_positions` bit of `position` on `subnet`. Zero when
-    /// either is out of range.
-    pub fn position_bit(subnet: u64, position: u64) -> u64 {
-        if position >= Self::POSITIONS_PER_SUBNET {
-            return 0;
-        }
-        1u64.checked_shl((subnet * Self::POSITIONS_PER_SUBNET + position) as u32).unwrap_or(0)
-    }
-
-    pub fn last_aggregator_position(positions: u64, subnet: u64) -> Option<u64> {
-        let places = (1 << Self::POSITIONS_PER_SUBNET) - 1;
-        let held = positions.checked_shr((subnet * Self::POSITIONS_PER_SUBNET) as u32)? & places;
-        (held != 0).then(|| u64::from(held.ilog2()))
-    }
+    pub const SIZE: usize = 3 * size_of::<u64>();
 
     pub fn encode(&self, out: &mut [u8]) {
         out[..8].copy_from_slice(&self.slot.to_le_bytes());
         out[8..16].copy_from_slice(&self.attesting.to_le_bytes());
-        out[16..24].copy_from_slice(&self.aggregating.to_le_bytes());
-        out[24..Self::SIZE].copy_from_slice(&self.aggregator_positions.to_le_bytes());
+        out[16..Self::SIZE].copy_from_slice(&self.aggregating.to_le_bytes());
     }
 
     pub fn decode_all(bytes: &[u8]) -> impl Iterator<Item = Self> {
@@ -78,7 +49,25 @@ impl SlotSubnets {
             slot: word(record, 0),
             attesting: word(record, 8),
             aggregating: word(record, 16),
-            aggregator_positions: word(record, 24),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SlotSubnets;
+
+    #[test]
+    fn slot_subnets_round_trip_across_slots() {
+        let duties = [SlotSubnets { slot: 10, attesting: 1, aggregating: 0 }, SlotSubnets {
+            slot: 11,
+            attesting: 1 << 63,
+            aggregating: 4,
+        }];
+        let mut bytes = [0; 2 * SlotSubnets::SIZE];
+        for (record, duty) in bytes.chunks_exact_mut(SlotSubnets::SIZE).zip(duties) {
+            duty.encode(record);
+        }
+        assert!(SlotSubnets::decode_all(&bytes).eq(duties));
     }
 }

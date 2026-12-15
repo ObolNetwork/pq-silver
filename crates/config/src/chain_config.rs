@@ -203,6 +203,14 @@ mod tests {
     }
 
     #[test]
+    fn reference_network_requires_pq_from_genesis() {
+        let chain = chain_config(Path::new("."));
+        let err = chain.require_pq_from_genesis().unwrap_err();
+        let text = format!("{err}");
+        assert!(text.contains("PQ_FORK_EPOCH"), "error should name the key: {text}");
+    }
+
+    #[test]
     fn data_dir_of_another_preset_is_refused() {
         let dir = tempfile::TempDir::new().unwrap();
         let config = chain_config(&dir.path().join("node"));

@@ -107,10 +107,13 @@ impl NodeId {
     /// `node_id % EPOCHS_PER_SUBNET_SUBSCRIPTION` so the network's
     /// rotations are staggered.
     pub fn attestation_subnets(&self, format: ForkName, epoch: u64, count: u8) -> [u8; 8] {
-        // Both counts are powers of two. Mainnet ATTESTATION_SUBNET_EXTRA_BITS is zero.
+        // PQ has no aggregators. Every node must receive every single vote,
+        // including nodes configured to join no legacy attestation subnets.
+        if format == ForkName::Pq {
+            return 1u64.to_le_bytes();
+        }
         let subnet_count = attestation_subnet_count(format) as u64;
-        // One subnet has a prefix of no bits.
-        let prefix = self.raw[0].checked_shr(8 - subnet_count.ilog2()).unwrap_or(0) as u64;
+        let prefix = (self.raw[0] >> (8 - subnet_count.ilog2())) as u64;
         // node_id % EPOCHS_PER_SUBNET_SUBSCRIPTION (raw is big-endian).
         let node_offset = self.raw[31] as u64;
         let period = epoch / EPOCHS_PER_SUBNET_SUBSCRIPTION +
@@ -388,6 +391,22 @@ mod tests {
 
     fn set_subnets(attnets: [u8; 8]) -> Vec<u8> {
         attnet_subnets(attnets).map(|s| s as u8).collect()
+    }
+
+    #[test]
+    fn pq_subscription_is_mandatory_and_never_rotates() {
+        for byte in [0, 17, 255] {
+            let id = NodeId::new(&[byte; 32]);
+            for count in [0, 1, 2, 64] {
+                for epoch in [0, EPOCHS_PER_SUBNET_SUBSCRIPTION, u64::MAX] {
+                    assert_eq!(
+                        id.attestation_subnets(ForkName::Pq, epoch, count),
+                        1u64.to_le_bytes()
+                    );
+                }
+            }
+            assert_eq!(id.attestation_subnets(ForkName::Heze, 0, 0), [0; 8]);
+        }
     }
 
     #[test]

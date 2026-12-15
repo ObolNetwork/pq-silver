@@ -138,10 +138,18 @@ impl<'a> SlotStateWriteView<'a> {
         &mut self.fork.epoch_balances
     }
 
-    /// Cached spec `get_total_active_balance` — constant within an epoch
-    /// (reseeded at each transition), so callers name the epoch they expect.
+    /// Spec `get_total_active_balance` for churn, slashings and builder quorum.
     #[inline]
     pub fn total_active_balance(&self, current_epoch: Epoch) -> u64 {
+        debug_assert_eq!(self.fork.slot.slot / SLOTS_PER_EPOCH, current_epoch);
+        let balances = &self.fork.epoch_balances;
+        balances.pq_attesting.unwrap_or(balances.total_active)
+    }
+
+    /// Base rewards always use all active stake, including validators without
+    /// a PQ attesting duty.
+    #[inline]
+    pub fn total_active_stake(&self, current_epoch: Epoch) -> u64 {
         debug_assert_eq!(self.fork.slot.slot / SLOTS_PER_EPOCH, current_epoch);
         self.fork.epoch_balances.total_active
     }

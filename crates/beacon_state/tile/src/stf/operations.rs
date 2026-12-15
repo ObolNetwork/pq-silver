@@ -153,18 +153,19 @@ pub fn process_deposit_requests(view: &mut StateWriterView, data: &[u8]) {
         let d: &[u8; DEPOSIT_REQUEST_SIZE] =
             data[i * DEPOSIT_REQUEST_SIZE..(i + 1) * DEPOSIT_REQUEST_SIZE].try_into().unwrap();
         let pubkey = *DepositRequestView::pubkey(d);
+        // Only deposits already pending at the upgrade can name a BLS key.
+        if scheme.is_legacy(&pubkey) {
+            continue;
+        }
         let credentials = Withdrawals(*DepositRequestView::withdrawal_credentials(d));
         let amount = DepositRequestView::amount(d);
         let signature = *DepositRequestView::signature(d);
 
         if scheme == KeyScheme::Xmss &&
-            !view.preregistrations.validators().admit_deposit(
-                xmss_pubkey(&scheme.deposit_pubkey(&pubkey)),
-                |binding| {
-                    binding.withdrawal_credentials == credentials.0 &&
-                        binding.vrf_root == signature[..VRF_NODE_SIZE]
-                },
-            )
+            !view.preregistrations.validators().admit_deposit(xmss_pubkey(&pubkey), |binding| {
+                binding.withdrawal_credentials == credentials.0 &&
+                    binding.vrf_root == signature[..VRF_NODE_SIZE]
+            })
         {
             continue;
         }
@@ -208,7 +209,13 @@ pub fn process_validator_preregistration_requests(view: &mut StateWriterView, da
 fn pending_validator_keys(pending: &PendingView) -> FxHashSet<XMSSPubkey> {
     let deposits = &pending.deposits;
     (0..deposits.len())
-        .map(|i| *xmss_pubkey(&KeyScheme::Xmss.deposit_pubkey(&deposits.get(i).pubkey)))
+        .map(|i| {
+            let deposit = deposits.get(i);
+            *xmss_pubkey(
+                &KeyScheme::Xmss
+                    .validator_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials.0),
+            )
+        })
         .collect()
 }
 
@@ -556,6 +563,39 @@ mod tests {
     use crate::test_signing::{
         INVALID_PUBKEYS, pubkey_bytes, pubkey_pk, sign_bls_to_execution_change,
     };
+
+    #[test]
+    fn pq_deposits_discard_fresh_bls_requests_and_bind_legacy_pending_keys() {
+        use silver_beacon_state_data::{BeaconState, EpochStateFinalized};
+        use silver_common::ssz_view::XMSS_DEPOSIT_PREFIX_LEN;
+
+        let mut state = BeaconState::for_test(EpochStateFinalized::default(), &[], 0);
+        state.validators = ValidatorsGroup::new(
+            FinalizedValidators::try_new_xmss(&[]).unwrap(),
+            HashFormat::Progressive,
+        );
+        let id = state.roll_fresh();
+        let (mut view, _, _) = state.roll_from(id);
+        let mut request = [0u8; DEPOSIT_REQUEST_SIZE];
+        let legacy = [0xab; 48];
+        request[..48].copy_from_slice(&legacy);
+        process_deposit_requests(&mut view, &request);
+        assert_eq!(view.pending.deposits.reader().len(), 0);
+        request[..XMSS_DEPOSIT_PREFIX_LEN].fill(0);
+        process_deposit_requests(&mut view, &request);
+        assert_eq!(view.pending.deposits.reader().len(), 1);
+        for address in [1, 2] {
+            view.pending.deposits.push(PendingDeposit {
+                pubkey: legacy,
+                withdrawal_credentials: Withdrawals::eth1(&[address; 20]),
+                amount: MIN_ACTIVATION_BALANCE,
+                signature: [0; 96],
+                slot: 0,
+            });
+        }
+        let keys = pending_validator_keys(&view.pending.reader());
+        assert_eq!(keys.len(), 3);
+    }
 
     /// An empty registry skips the credential check, so the change reaches the
     /// key decode whatever its `from_bls_pubkey`.

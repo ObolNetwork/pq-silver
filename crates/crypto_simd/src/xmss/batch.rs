@@ -1,146 +1,120 @@
-//! Verification of up to `LANES` signatures in lockstep, each permutation
-//! 8-way. Every codeword leaves `CHAIN_STEPS` chain steps, so each lane walks
-//! its own chains and none idles. A short group repeats its first item on the
-//! spare lanes.
+//! Verify eight independent XMSS signatures together. Each valid WOTS+C
+//! codeword leaves the same number of chain steps, though the steps fall
+//! on different chains. Keep every lane busy by scheduling its steps in order.
 
-use crate::xmss::{
-    BOTTOM_LAYER, CHAINS, Digest, HEIGHT, LAYER_SIG_LEN, MSG, NODE, PATH_AT, SIGNATURE_LEN,
-    TOP_LAYER, VALUES_AT, address, hi,
-    lanes::{LANES, absorb, digest, pad, permutation_lanes},
-    leaf_index,
-    ots_lanes::{chain_step, leaf_hashes, p_words},
-    wots::{CHAIN_STEPS, LAST_POSITION, codeword},
+use lean_xmss::{
+    LOG_LIFETIME, LeanXmssPublicKey, LeanXmssSignature, Message, PUB_KEY_SIZE, SIG_SIZE,
+    internals::{
+        Adrs, CHAIN_LEN, Digest, N, PREFIX_LEN, TARGET_SUM, V, chain_adrs, codeword, digest_input,
+        node_adrs, pk_public_param, pk_root, sig_chain_values, sig_path, sig_randomizer,
+        wots_pk_adrs,
+    },
 };
 
+pub const LANES: usize = 8;
+const STEPS: usize = V * (CHAIN_LEN - 1) - TARGET_SUM;
+
+#[derive(Clone, Copy)]
 pub struct Item<'a> {
-    pub public_key: &'a [u8; 32],
+    pub public_key: &'a [u8; PUB_KEY_SIZE],
     pub leaf_index: u64,
-    pub message: &'a [u8; 32],
-    pub signature: &'a [u8; SIGNATURE_LEN],
+    pub message: &'a Message,
+    pub signature: &'a [u8; SIG_SIZE],
 }
 
-/// `out[i]` is whether `items[i]` verifies. One signature costs the scalar
-/// `verify` less; two or more cost less here.
+/// Write one result per input, including when another lane fails verification.
 pub fn verify_batch(items: &[Item], out: &mut [bool]) {
     assert_eq!(items.len(), out.len());
     for (items, out) in items.chunks(LANES).zip(out.chunks_mut(LANES)) {
-        let lane_items: [&Item; LANES] = std::array::from_fn(|l| &items[l.min(items.len() - 1)]);
-        let ok = Group::new(lane_items).verify();
-        out.copy_from_slice(&ok[..items.len()]);
-    }
-}
-
-struct Group<'a> {
-    items: [&'a Item<'a>; LANES],
-    p: [Digest; LANES],
-    ok: [bool; LANES],
-}
-
-impl<'a> Group<'a> {
-    fn new(items: [&'a Item<'a>; LANES]) -> Group<'a> {
-        let p = std::array::from_fn(|l| items[l].public_key[16..].try_into().unwrap());
-        let ok = std::array::from_fn(|l| {
-            u64::from(leaf_index(items[l].signature)) == items[l].leaf_index
-        });
-        Group { items, p, ok }
-    }
-
-    fn verify(mut self) -> [bool; LANES] {
-        let messages: [[u8; 32]; LANES] = std::array::from_fn(|l| *self.items[l].message);
-        let e: [u32; LANES] = std::array::from_fn(|l| leaf_index(self.items[l].signature));
-        let bottom_roots = self.layer_roots(BOTTOM_LAYER, &e, &messages, 32, 4);
-
-        let roots_as_m: [[u8; 32]; LANES] = std::array::from_fn(|l| {
-            let mut m = [0u8; 32];
-            m[..16].copy_from_slice(&bottom_roots[l]);
-            m
-        });
-        let b: [u32; LANES] = std::array::from_fn(|l| e[l] >> HEIGHT);
-        let top_roots = self.layer_roots(TOP_LAYER, &b, &roots_as_m, 16, 4 + LAYER_SIG_LEN);
-
-        for (ok, (root, item)) in self.ok.iter_mut().zip(top_roots.iter().zip(&self.items)) {
-            *ok &= *root == item.public_key[..16];
+        if let [item] = items {
+            out[0] = super::verify(item.public_key, item.leaf_index, item.message, item.signature);
+            continue;
         }
-        self.ok
+        let group = std::array::from_fn(|l| items[l.min(items.len() - 1)]);
+        out.copy_from_slice(&verify_group(&group)[..items.len()]);
+    }
+}
+
+fn hashes<const LEN: usize>(inputs: &[[u8; LEN]; LANES]) -> [keccak256::Hash; LANES] {
+    let mut out = [[0; keccak256::OUT_LEN]; LANES];
+    keccak256::hash_many(inputs.as_flattened(), LEN, out.as_flattened_mut());
+    out
+}
+
+/// The tweakable hash, over each lane's public parameter, address and payload.
+fn th<const LEN: usize>(
+    keys: &[LeanXmssPublicKey; LANES],
+    mut fill: impl FnMut(usize, &mut [u8]) -> Adrs,
+) -> [Digest; LANES] {
+    let mut inputs = [[0; LEN]; LANES];
+    for (l, input) in inputs.iter_mut().enumerate() {
+        let (prefix, value) = input.split_at_mut(PREFIX_LEN);
+        prefix[..N].copy_from_slice(pk_public_param(&keys[l]));
+        prefix[N..].copy_from_slice(&fill(l, value));
+    }
+    hashes(&inputs).map(keccak256::truncate)
+}
+
+fn verify_group(items: &[Item; LANES]) -> [bool; LANES] {
+    let keys = items.map(|it| LeanXmssPublicKey::from_bytes(it.public_key));
+    let sigs = items.map(|it| LeanXmssSignature::from_bytes(it.signature));
+    let index = sigs.each_ref().map(LeanXmssSignature::leaf_index);
+    let messages = std::array::from_fn(|l| {
+        digest_input(
+            sig_randomizer(&sigs[l]),
+            pk_public_param(&keys[l]),
+            pk_root(&keys[l]),
+            index[l],
+            items[l].message,
+        )
+    });
+    let mut ok = std::array::from_fn(|l| u64::from(index[l]) == items[l].leaf_index);
+    let mut steps = [[(0u8, 0u8); LANES]; STEPS];
+    for (l, hash) in hashes(&messages).iter().enumerate() {
+        let Some(digits) = codeword(hash) else {
+            // Invalid lanes can walk arbitrary steps. They never contribute to another
+            // lane.
+            ok[l] = false;
+            continue;
+        };
+        let mut k = 0;
+        for (chain, start) in digits.into_iter().enumerate() {
+            for position in start..(CHAIN_LEN - 1) as u8 {
+                steps[k][l] = (chain as u8, position);
+                k += 1;
+            }
+        }
+        debug_assert_eq!(k, STEPS);
+    }
+    if !ok.iter().any(|&valid| valid) {
+        return ok;
     }
 
-    /// Root each lane's layer signature (at `sig_at`) of `m[..m_len]` by key
-    /// `e` reaches. Lanes whose digest is not a codeword are marked and
-    /// walk arbitrary values.
-    fn layer_roots(
-        &mut self,
-        layer: u32,
-        e: &[u32; LANES],
-        m: &[[u8; 32]; LANES],
-        m_len: usize,
-        sig_at: usize,
-    ) -> [Digest; LANES] {
-        let sig = |l: usize| &self.items[l].signature[sig_at..sig_at + LAYER_SIG_LEN];
-
-        let mut lanes = [[0u64; LANES]; 25];
+    let mut ends = sigs.each_ref().map(|sig| *sig_chain_values(sig));
+    for step in steps {
+        let next = th::<{ PREFIX_LEN + N }>(&keys, |l, value| {
+            let (chain, position) = step[l];
+            value.copy_from_slice(&ends[l][chain as usize]);
+            chain_adrs(index[l], chain as usize, position as usize)
+        });
         for l in 0..LANES {
-            absorb(&mut lanes, l, 0, &self.p[l]);
-            absorb(&mut lanes, l, 2, &address(MSG, 0, hi(layer, 0), e[l]));
-            absorb(&mut lanes, l, 4, &m[l][..m_len]);
-            absorb(&mut lanes, l, 4 + m_len / 8, &sig(l)[..VALUES_AT]);
+            ends[l][step[l].0 as usize] = next[l];
         }
-        pad(&mut lanes, 32 + m_len + 16);
-        permutation_lanes(&mut lanes);
-        let mut x = [[0u8; CHAINS]; LANES];
-        for (l, x) in x.iter_mut().enumerate() {
-            match codeword(&digest(&lanes, l, 0)) {
-                Some(digits) => *x = digits,
-                None => self.ok[l] = false,
-            }
-        }
-
-        let mut values = [[[0u8; 16]; LANES]; CHAINS];
-        for (l, item) in self.items.iter().enumerate() {
-            let sig = &item.signature[sig_at + VALUES_AT..sig_at + PATH_AT];
-            for (chain, value) in values.iter_mut().zip(sig.as_chunks::<16>().0) {
-                chain[l] = *value;
-            }
-        }
-        // A lane that is not a codeword walks a prefix of its all-zero digits.
-        let mut chain = [[0u8; LANES]; CHAIN_STEPS];
-        let mut position = [[0u8; LANES]; CHAIN_STEPS];
-        for (l, x) in x.iter().enumerate() {
-            let steps = (0..CHAINS).flat_map(|i| (x[i]..LAST_POSITION).map(move |mu| (i, mu)));
-            for (k, (i, mu)) in steps.take(CHAIN_STEPS).enumerate() {
-                chain[k][l] = i as u8;
-                position[k][l] = mu;
-            }
-        }
-        let words = p_words(&self.p);
-        for (chain, position) in chain.iter().zip(&position) {
-            let mut value = std::array::from_fn(|l| values[chain[l] as usize][l]);
-            chain_step(&words, layer, e, chain, position, &mut value);
-            for (l, value) in value.into_iter().enumerate() {
-                values[chain[l] as usize][l] = value;
-            }
-        }
-
-        let mut current = leaf_hashes(&self.p, layer, e, &values);
-
-        for level in 0..HEIGHT {
-            let mut lanes = [[0u64; LANES]; 25];
-            for l in 0..LANES {
-                let sibling = &sig(l)[PATH_AT + 16 * level..PATH_AT + 16 * (level + 1)];
-                let (left, right) = if (e[l] >> level) & 1 == 0 {
-                    (&current[l][..], sibling)
-                } else {
-                    (sibling, &current[l][..])
-                };
-                let a = address(NODE, 0, hi(layer, level as u32 + 1), e[l] >> (level + 1));
-                absorb(&mut lanes, l, 0, &self.p[l]);
-                absorb(&mut lanes, l, 2, &a);
-                absorb(&mut lanes, l, 4, left);
-                absorb(&mut lanes, l, 6, right);
-            }
-            pad(&mut lanes, 64);
-            permutation_lanes(&mut lanes);
-            current = std::array::from_fn(|l| digest(&lanes, l, 0));
-        }
-        current
     }
+    let mut current = th::<{ PREFIX_LEN + V * N }>(&keys, |l, value| {
+        value.copy_from_slice(ends[l].as_flattened());
+        wots_pk_adrs(index[l])
+    });
+
+    for level in 0..LOG_LIFETIME {
+        current = th::<{ PREFIX_LEN + 2 * N }>(&keys, |l, value| {
+            let j = index[l] >> level;
+            let (left, right) = value.split_at_mut(N);
+            let (node, sibling) = if j & 1 == 0 { (left, right) } else { (right, left) };
+            node.copy_from_slice(&current[l]);
+            sibling.copy_from_slice(&sig_path(&sigs[l])[level]);
+            node_adrs(level + 1, j >> 1)
+        });
+    }
+    std::array::from_fn(|l| ok[l] && current[l] == *pk_root(&keys[l]))
 }

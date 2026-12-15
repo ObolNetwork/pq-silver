@@ -114,7 +114,11 @@ fn get_activation_exit_churn_limit(
 
 /// EIP-8061 (Gloas): exit churn is the uncapped base churn; pre-Gloas it
 /// shares the activation/exit cap.
-fn get_exit_churn_limit(cfg: &SpecConfig, slot: &SlotStateWriteView, current_epoch: Epoch) -> u64 {
+pub(super) fn get_exit_churn_limit(
+    cfg: &SpecConfig,
+    slot: &SlotStateWriteView,
+    current_epoch: Epoch,
+) -> u64 {
     let base = get_balance_churn_limit(cfg, slot, current_epoch);
     if cfg.gloas_active_at(current_epoch) {
         base
@@ -192,12 +196,16 @@ impl ActiveStatus {
         self.activation_epoch <= epoch && epoch < self.exit_epoch
     }
 
-    /// Eligible for rewards/inactivity accounting this epoch: active in the
-    /// previous epoch, or slashed but not yet withdrawable.
+    /// Eligibility follows the previous epoch's duties, plus slashed
+    /// validators that are not yet withdrawable.
     #[inline]
-    pub(crate) fn eligible(self, withdrawable_epoch: Epoch, current_epoch: Epoch) -> bool {
-        self.active_at(current_epoch.saturating_sub(1)) ||
-            (self.slashed && current_epoch < withdrawable_epoch)
+    pub(crate) fn eligible(
+        self,
+        was_attester: bool,
+        withdrawable_epoch: Epoch,
+        current_epoch: Epoch,
+    ) -> bool {
+        was_attester || (self.slashed && current_epoch < withdrawable_epoch)
     }
 }
 

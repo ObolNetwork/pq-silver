@@ -35,9 +35,10 @@ use silver_common::{
 use silver_common::{ProducedBlock, SidecarBidRequest, SidecarBidResponse};
 use silver_config::EngineConfig;
 use silver_slashing::{Admission, Selection};
+#[cfg(feature = "ef_tests")]
+use silver_ssz::ssz_view::bitvector_word;
 use silver_ssz::ssz_view::{
     EXECUTION_PAYLOAD_ENVELOPE_MIN, SYNC_SUBCOMMITTEE_BITS_SIZE, SyncCommitteeContributionView,
-    bitvector_word,
 };
 
 #[cfg(feature = "ef_tests")]
@@ -131,7 +132,7 @@ fn make_tile() -> BeaconStateTile {
 }
 
 /// Tile whose ticker reports `wall_slot` as the current slot.
-fn make_tile_at_wall_slot(wall_slot: u64) -> BeaconStateTile {
+pub(super) fn make_tile_at_wall_slot(wall_slot: u64) -> BeaconStateTile {
     make_tile_at_wall_slot_ws(wall_slot, true)
 }
 
@@ -185,6 +186,7 @@ fn make_tile_with_producers(
     (tile, gossip, rpc, replay)
 }
 
+#[cfg(feature = "ef_tests")]
 fn tile_for_production(
     wall_slot: u64,
     state: BeaconState,
@@ -200,7 +202,7 @@ fn make_tile_and_caches(
     state: BeaconState,
     spec: SpecConfig,
 ) -> (BeaconStateTile, TProducer, TProducer, TProducer, TProducer) {
-    let secs_per_slot = 12u64;
+    let secs_per_slot = spec.seconds_per_slot();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let genesis = now.saturating_sub(wall_slot * secs_per_slot + 1);
     let ticker = SlotTicker::new(genesis, &spec, Duration::from_secs(4));
@@ -339,6 +341,17 @@ fn arm_tile_state(
     // epoch stays lazy. Rolled before the owner wraps the state.
     let mut writer = bs.fresh_fork_writer();
     writer.view.slot.state_mut().latest_block_root = ANCHOR_ROOT;
+    if writer.epoch_view().is_pq(writer.view.imm) {
+        let mut epoch = writer.epoch.roll_fresh();
+        stf::initialize_attesting_sets(
+            &tile.spec,
+            &writer.view.validators.reader(),
+            &writer.view.randao_mixes.reader(),
+            start_slot / SLOTS_PER_EPOCH,
+            epoch.pq_tail_mut(),
+        );
+        writer.epoch_idx = Some(epoch.commit());
+    }
     let mut anchor = writer.commit();
 
     // An unrotated bundle names no seat holder, so the sync paths need the
@@ -366,13 +379,14 @@ fn arm_tile_state(
         AnchorPayload::PreGloas([0u8; 32]),
         anchor,
         seeds.len(),
-    );
+    )
+    .with_pq_fork_epoch(tile.spec.pq_fork_epoch);
 
     let view = tile.state.read_view(anchor);
     tile.shuffling_cache.for_block(&view, start_slot / SLOTS_PER_EPOCH).unwrap();
 }
 
-fn seed_tile(tile: &mut BeaconStateTile, n: usize, start_slot: Slot) {
+pub(super) fn seed_tile(tile: &mut BeaconStateTile, n: usize, start_slot: Slot) {
     let (epoch_base, seeds) = build_seed_finalized(n, false);
     arm_tile(tile, epoch_base, &seeds, start_slot);
 }
@@ -840,6 +854,7 @@ fn status_event_carries_the_head_s_execution_status() {
         payload_verified: true,
         is_gloas: false,
         timely: true,
+        ptc_timely: true,
     });
     assert_eq!(tile.fork_choice.find_head(), CHILD_ROOT);
     assert!(head_optimistic(&mut tile));
@@ -1105,6 +1120,7 @@ impl HeadRig {
             payload_verified: payload.verified,
             is_gloas: payload.is_gloas,
             timely: true,
+            ptc_timely: true,
         });
         self.tile.last_applied = state_id;
         self.tile.recompute_head(|_| {});
@@ -1810,7 +1826,7 @@ fn block_stages(sink: &mut SpineAdapter<SilverSpine>) -> Vec<(B256, BlockStage, 
     stages
 }
 
-fn anchor_child(block_root: B256, state_id: StateId) -> BlockImport {
+pub(super) fn anchor_child(block_root: B256, state_id: StateId) -> BlockImport {
     let anchor_cp = Checkpoint { epoch: 0, root: ANCHOR_ROOT };
     BlockImport {
         slot: 11,
@@ -1827,6 +1843,7 @@ fn anchor_child(block_root: B256, state_id: StateId) -> BlockImport {
         payload_verified: true,
         is_gloas: false,
         timely: true,
+        ptc_timely: true,
     }
 }
 
@@ -3898,6 +3915,7 @@ fn import_test_block(
         payload_verified: true,
         is_gloas: false,
         timely: true,
+        ptc_timely: true,
     });
 }
 
@@ -5269,9 +5287,9 @@ fn justified_moves_between_recomputes_weigh_latest_snapshot() {
 
     let cp1 = Checkpoint { epoch: 1, root: [1; 32] };
     let cp2 = Checkpoint { epoch: 2, root: [2; 32] };
-    tile.fork_choice.justified.precompute(cp1, tile.state.read_view(lowered).validators);
-    tile.fork_choice.justified.install(cp1, tile.state.read_view(lowered).validators);
-    tile.fork_choice.justified.install(cp2, tile.state.read_view(slashed).validators);
+    tile.fork_choice.justified.precompute(cp1, tile.state.read_view(lowered).validators, None);
+    tile.fork_choice.justified.install(cp1, tile.state.read_view(lowered).validators, None);
+    tile.fork_choice.justified.install(cp2, tile.state.read_view(slashed).validators, None);
     tile.fork_choice.recompute_head();
     assert_eq!(node_weight(&tile, anchor), 7 * MAX_EFFECTIVE_BALANCE);
     assert_eq!(tile.fork_choice.justified.total_weight(), 7 * MAX_EFFECTIVE_BALANCE);
@@ -6019,6 +6037,7 @@ impl ThreeForks {
             payload_verified: true,
             is_gloas: false,
             timely: true,
+            ptc_timely: true,
         });
     }
 
@@ -6527,6 +6546,7 @@ fn finalize_promotes_every_tier_into_checkpoint_encode() {
         payload_verified: true,
         is_gloas: false,
         timely: true,
+        ptc_timely: true,
     });
     tile.last_applied = f_id;
     tile.fork_choice.set_finalized_checkpoint(f_cp);

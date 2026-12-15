@@ -4,8 +4,9 @@ use silver_common::{
     ForkName, GossipTopic, compute_subnet_for_attestation,
     json_fields::{bytes, uint64},
     ssz_view::{
-        ATTESTATION_DATA_SIZE, MAX_ATTESTING_INDICES, PROPOSER_SLASHING_PQ_SIZE,
-        SINGLE_ATT_PQ_SIZE, XMSSSignature,
+        ATTESTATION_DATA_SIZE, AttesterSlashingPqView, IndexedAttestationPqView,
+        MAX_ATTESTING_INDICES, PROPOSER_SLASHING_PQ_SIZE, SINGLE_ATT_PQ_SIZE,
+        SingleAttestationPqView, XMSSSignature,
     },
 };
 
@@ -13,13 +14,34 @@ use crate::{
     ctx::ApiCtx,
     entry_signatures::{SignatureCheck, xmss_signing_key},
     http::{ids::uint64_list, response::Response, router::Request},
-    pq_variant,
-    submission::{SubmittedEntry, post_single_submission, post_submission},
+    submission::{
+        MAX_SUBMISSION_ENTRIES, SubmittedEntry, post_single_submission, post_submission, submit,
+    },
     validator::attestation_data::AttestationData,
 };
 
 pub(crate) fn post_attestations(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
     silver_log::info!("attestation: received signed attestations");
+    if ctx.wall_fork() == ForkName::Pq &&
+        req.eth_consensus_version.is_some_and(|fork| fork != ForkName::Pq)
+    {
+        return resp.error(400, "Eth-Consensus-Version must name pq");
+    }
+    if req.body_is_ssz() && req.eth_consensus_version == Some(ForkName::Pq) {
+        let (entries, rest) = req.body.as_chunks::<SINGLE_ATT_PQ_SIZE>();
+        if entries.is_empty() || !rest.is_empty() || entries.len() > MAX_SUBMISSION_ENTRIES {
+            return resp.error(400, "invalid SingleAttestation list");
+        }
+        for (index, ssz) in entries.iter().enumerate() {
+            submit(ctx, resp, index, SubmittedAttestation {
+                committee_index: SingleAttestationPqView::committee_index(ssz),
+                attester_index: SingleAttestationPqView::attester_index(ssz),
+                data: SingleAttestationPqView::data(ssz).into(),
+                signature: *SingleAttestationPqView::signature(ssz),
+            });
+        }
+        return resp.fail_forged();
+    }
     post_submission::<SubmittedAttestation>(req, ctx, resp);
 }
 
@@ -81,6 +103,14 @@ impl SubmittedEntry for SubmittedAttestation {
 }
 
 pub(crate) fn post_proposer_slashing(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
+    if req.body_is_ssz() && ctx.wall_fork() == ForkName::Pq {
+        let topic = GossipTopic::ProposerSlashing;
+        if let Err(reason) = topic.check_pq_signed_message(req.body) {
+            return resp.error(400, reason);
+        }
+        resp.await_verdicts(0, [topic], req.body.len(), |out| out.copy_from_slice(req.body));
+        return;
+    }
     post_single_submission::<SubmittedProposerSlashing>(req, ctx, resp);
 }
 
@@ -88,15 +118,34 @@ pub(crate) fn post_attester_slashing(req: &Request<'_>, ctx: &ApiCtx, resp: &mut
     if req.names_active_bls_fork(ctx, ForkName::Fulu) {
         return post_single_submission::<BlsAttesterSlashing>(req, ctx, resp);
     }
-    if req.eth_consensus_version != Some(ForkName::Pq) {
+    if req.eth_consensus_version != Some(ForkName::Pq) || ctx.wall_fork() != ForkName::Pq {
         resp.error(400, "Eth-Consensus-Version must name pq");
         return;
     }
-    pq_variant::post_attester_slashing(req, ctx, resp);
+    let Some(bytes) = super::pq_json::publication(req, resp, super::pq_json::attester_slashing)
+    else {
+        return;
+    };
+    let ssz = bytes.as_ref();
+    let topic = GossipTopic::AttesterSlashing;
+    if let Err(reason) = topic.check_pq_signed_message(ssz) {
+        return resp.error(400, reason);
+    }
+    if !valid_slashing_indices(ssz) {
+        return resp.error(400, "expected one signature per sorted, unique attesting index");
+    }
+    resp.await_verdicts(0, [topic], ssz.len(), |out| out.copy_from_slice(ssz));
+}
+
+/// Call after checking canonical SSZ, before submitting a slashing on its own
+/// or in a block.
+pub(super) fn valid_slashing_indices(ssz: &[u8]) -> bool {
+    IndexedAttestationPqView::has_valid_indices(AttesterSlashingPqView::attestation_1(ssz)) &&
+        IndexedAttestationPqView::has_valid_indices(AttesterSlashingPqView::attestation_2(ssz))
 }
 
 #[derive(Deserialize)]
-struct SubmittedProposerSlashing {
+pub(super) struct SubmittedProposerSlashing {
     signed_header_1: SubmittedSignedHeader,
     signed_header_2: SubmittedSignedHeader,
 }
@@ -215,23 +264,26 @@ pub(crate) mod tests {
     use std::sync::LazyLock;
 
     use silver_common::{
-        TCacheProducer,
+        PoolChange, TCache, TCacheId, TCacheProducer,
         ssz_hash::hash_attestation_data,
         ssz_view::{
-            BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView, ProposerSlashingPqView,
-            SingleAttestationPqView,
+            BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView,
+            MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK, ProposerSlashingPqView,
+            SingleAttestationPqView, variable_list_items,
         },
     };
     use silver_httpcore::ParsedRequest;
 
     use super::*;
     use crate::{
-        http::router::Outcome,
+        http::router::{Outcome, SSZ_MEDIA_TYPE},
         submission::{
             MAX_SUBMISSION_ENTRIES, SubmissionFailure,
             tests::{PQ_ACTIVE, SLOT, ctx, posted_committees, pq_ctx, xmss_signature},
         },
-        testing::{body, dispatch, dispatch_into, posting, status_code, submissions},
+        testing::{
+            answer, body, dispatch, dispatch_into, json, posting, request, status_code, submissions,
+        },
     };
 
     const TARGET_EPOCH: u64 = 300;
@@ -331,6 +383,18 @@ pub(crate) mod tests {
         assert_eq!(data.target_epoch(), 300);
         assert_eq!(data.target_root(), &[0x33; 32]);
         assert_eq!(SingleAttestationPqView::signature(ssz), &signature());
+
+        let binary = ParsedRequest {
+            body: ssz,
+            content_type: Some(SSZ_MEDIA_TYPE),
+            eth_consensus_version: Some("pq"),
+            ..posted
+        };
+        assert!(matches!(dispatch(&ctx, &binary).0, Outcome::AwaitingVerdicts(_)));
+        let mut forged = *ssz;
+        forged[144] ^= 1;
+        let response = dispatch(&ctx, &ParsedRequest { body: &forged, ..binary }).1;
+        assert_eq!(json_failures(&response)[0]["message"], "invalid signature");
     }
 
     /// A forged signature fails its entry alone, before it can take the
@@ -438,27 +502,35 @@ pub(crate) mod tests {
         )
     }
 
-    fn indexed_attestation(indices: &[u64], target_root: &str) -> String {
-        let indices: Vec<_> = indices.iter().map(|i| format!("\"{i}\"")).collect();
-        format!(
-            "{{\"attesting_indices\":[{}],\
-             \"data\":{{\"slot\":\"{SLOT}\",\"index\":\"0\",\"beacon_block_root\":\"0x{}\",\
-             \"source\":{{\"epoch\":\"298\",\"root\":\"0x{}\"}},\
-             \"target\":{{\"epoch\":\"300\",\"root\":\"0x{target_root}\"}}}},\
-             \"proof\":\"0x{}\"}}",
-            indices.join(","),
-            "11".repeat(32),
-            "22".repeat(32),
-            "44".repeat(indices.len()),
-        )
+    fn indexed_attestation(indices: &[u64], target_root: &str) -> serde_json::Value {
+        let mut data =
+            serde_json::from_str::<serde_json::Value>(&entry(1, 0)).unwrap()["data"].take();
+        data["target"]["root"] = format!("0x{target_root}").into();
+        let signatures: Vec<_> = indices
+            .iter()
+            .map(|i| format!("0x{}", format!("{i:02x}").repeat(size_of::<XMSSSignature>())))
+            .collect();
+        serde_json::json!({
+            "attesting_indices": indices.iter().map(u64::to_string).collect::<Vec<_>>(),
+            "data": data,
+            "signature": signatures,
+        })
     }
 
-    fn attester_slashing() -> String {
-        format!(
-            "{{\"attestation_1\":{},\"attestation_2\":{}}}",
-            indexed_attestation(&[1, 4, 9], &"33".repeat(32)),
-            indexed_attestation(&[4], &"55".repeat(32)),
-        )
+    pub(crate) fn attester_slashing() -> serde_json::Value {
+        serde_json::json!({
+            "attestation_1": indexed_attestation(&[1, 4, 9], &"33".repeat(32)),
+            "attestation_2": indexed_attestation(&[4], &"55".repeat(32)),
+        })
+    }
+
+    pub(crate) fn max_attester_slashing() -> serde_json::Value {
+        let indices: Vec<u64> =
+            (0..MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK as u64 / 2).collect();
+        serde_json::json!({
+            "attestation_1": indexed_attestation(&indices, &"33".repeat(32)),
+            "attestation_2": indexed_attestation(&indices, &"55".repeat(32)),
+        })
     }
 
     fn versioned<'a>(path: &'a str, body: &'a str, version: Option<&'a str>) -> ParsedRequest<'a> {
@@ -505,11 +577,77 @@ pub(crate) mod tests {
     #[test]
     fn attester_slashings_name_pq() {
         let ctx = ctx();
-        let body = attester_slashing();
+        let body = attester_slashing().to_string();
         for version in [None, Some("fulu"), Some("gloas")] {
             let posted = versioned(ATTESTER_SLASHINGS, &body, version);
             assert_eq!(status_code(&dispatch(&ctx, &posted).1), "400", "{version:?}");
         }
+    }
+
+    #[test]
+    fn pq_orbit_slashing_round_trips_the_pool_in_json_and_ssz() {
+        let mut ctx = pq_ctx();
+        let value = attester_slashing();
+        let posted = value.to_string();
+        let mut handoff = submissions();
+        let req = versioned(ATTESTER_SLASHINGS, &posted, Some("pq"));
+        let Outcome::AwaitingVerdicts(submission) = dispatch_into(&ctx, &req, &mut handoff).0
+        else {
+            panic!("valid slashing should await validation")
+        };
+        let [item] = submission.accepted.as_slice() else { panic!("one slashing") };
+        assert_eq!(item.topic, GossipTopic::AttesterSlashing);
+        let bytes = handoff.read_buffer(item.ssz).unwrap();
+        assert!(AttesterSlashingPqView::check_canonical(bytes));
+        assert_eq!(AttesterSlashingPqView::signature_count(bytes), 4);
+        let first = AttesterSlashingPqView::attestation_1(bytes);
+        assert!(IndexedAttestationPqView::indices(first).eq([1, 4, 9]));
+        assert_eq!(IndexedAttestationPqView::signatures(first)[1], [4; size_of::<XMSSSignature>()]);
+        ctx.pools.apply(PoolChange::AttesterSlashingAdded { id: 1, ssz: item.ssz }, |_| {
+            Some(bytes.into())
+        });
+
+        let get = request("GET", ATTESTER_SLASHINGS);
+        let response = json(&answer(&ctx, &get));
+        assert_eq!(response["version"], "pq");
+        assert_eq!(response["data"][0], value);
+        let response = answer(&ctx, &ParsedRequest { accept: Some(SSZ_MEDIA_TYPE), ..get });
+        assert!(variable_list_items(body(&response)).eq([bytes]));
+        let binary = ParsedRequest { content_type: Some(SSZ_MEDIA_TYPE), body: bytes, ..req };
+        assert!(matches!(dispatch(&ctx, &binary).0, Outcome::AwaitingVerdicts(_)));
+        let mut bad = bytes.to_vec();
+        bad[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(status_code(&dispatch(&ctx, &ParsedRequest { body: &bad, ..binary }).1), "400");
+    }
+
+    #[test]
+    fn pq_orbit_slashing_checks_both_index_lists_and_their_combined_limit() {
+        let ctx = pq_ctx();
+        let mut value = attester_slashing();
+        let mut handoff = TCache::producer(TCacheId::BoundaryProcessing, 1 << 20);
+        let mut post = |value: &serde_json::Value| {
+            let body = value.to_string();
+            dispatch_into(&ctx, &versioned(ATTESTER_SLASHINGS, &body, Some("pq")), &mut handoff)
+        };
+        for bad in [&[][..], &[4, 4], &[9, 1]] {
+            value["attestation_2"] = indexed_attestation(bad, &"55".repeat(32));
+            assert_eq!(status_code(&post(&value).1), "400");
+        }
+        let mut value = attester_slashing();
+        for bad in [
+            serde_json::json!([]),
+            serde_json::json!(["0x00"]),
+            value["attestation_1"]["signature"].clone(),
+        ] {
+            value["attestation_2"]["signature"] = bad;
+            assert_eq!(status_code(&post(&value).1), "400");
+        }
+        let mut value = attester_slashing();
+        let indices: Vec<u64> = (0..MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK as u64).collect();
+        value["attestation_1"] = indexed_attestation(&indices, &"33".repeat(32));
+        assert_eq!(status_code(&post(&value).1), "400");
+        value["attestation_1"] = indexed_attestation(&indices[1..], &"33".repeat(32));
+        assert!(matches!(post(&value).0, Outcome::AwaitingVerdicts(_)));
     }
 
     #[test]

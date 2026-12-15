@@ -456,6 +456,7 @@ pub enum RpcRequest<C: flux::type_hash::TypeHash = ControlRpc> {
     Ping([u8; PING_SIZE]),
     Goodbye([u8; GOODBYE_SIZE]),
     MetaData,
+    MetaDataV4,
     BlocksByRange([u8; BLOCKS_BY_RANGE_REQ_SIZE]),
     BlockByRoot(Read<C>),
     DataColumnsByRange { ssz: [u8; DC_BY_RANGE_REQ_MAX], len: usize },
@@ -472,6 +473,7 @@ impl<C: flux::type_hash::TypeHash + Cache> RpcRequest<C> {
             RpcRequest::Ping(_) => StreamProtocol::Ping,
             RpcRequest::Goodbye(_) => StreamProtocol::Goodbye,
             RpcRequest::MetaData => StreamProtocol::Metadata,
+            RpcRequest::MetaDataV4 => StreamProtocol::MetadataV4,
             RpcRequest::BlocksByRange(_) => StreamProtocol::BeaconBlocksByRange,
             RpcRequest::BlockByRoot { .. } => StreamProtocol::BeaconBlocksByRoot,
             RpcRequest::DataColumnsByRange { .. } => StreamProtocol::DataColumnSidecarsByRange,
@@ -564,6 +566,49 @@ pub struct RpcRequestOutbound {
     pub request: RpcRequest,
 }
 
+/// Metadata v4 keeps the eight-byte attnets and drops the one-byte syncnets.
+pub const METADATA_V4_SIZE: usize = METADATA_SIZE - 1;
+
+#[derive(Clone, Copy, Debug, TypeHash)]
+#[repr(C)]
+pub enum RpcMetadata {
+    V3([u8; METADATA_SIZE]),
+    V4([u8; METADATA_V4_SIZE]),
+}
+
+impl RpcMetadata {
+    /// The peer database retains v3's fixed layout across forks.
+    pub fn from_local(metadata: &[u8; METADATA_SIZE], protocol: StreamProtocol) -> Self {
+        if protocol == StreamProtocol::MetadataV4 {
+            let mut bytes = [0; METADATA_V4_SIZE];
+            bytes[..16].copy_from_slice(&metadata[..16]);
+            bytes[16..].copy_from_slice(&metadata[17..]);
+            Self::V4(bytes)
+        } else {
+            Self::V3(*metadata)
+        }
+    }
+
+    pub fn into_local(self) -> [u8; METADATA_SIZE] {
+        match self {
+            Self::V3(bytes) => bytes,
+            Self::V4(bytes) => {
+                let mut metadata = [0; METADATA_SIZE];
+                metadata[..16].copy_from_slice(&bytes[..16]);
+                metadata[17..].copy_from_slice(&bytes[16..]);
+                metadata
+            }
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::V3(bytes) => bytes,
+            Self::V4(bytes) => bytes,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub enum RpcResponse<
@@ -573,7 +618,7 @@ pub enum RpcResponse<
     StatusV1([u8; STATUS_V1_SIZE]),
     StatusV2([u8; STATUS_V2_SIZE]),
     Ping([u8; PING_SIZE]),
-    MetaData([u8; METADATA_SIZE]),
+    MetaData(RpcMetadata),
     BeaconBlock {
         fork_digest: [u8; 4],
         ssz: Body,
@@ -1214,7 +1259,7 @@ pub enum PeerControl {
         attnets: [u8; 8],
     },
     UpdateEnrSyncnets {
-        syncnets: u8,
+        syncnets: Option<u8>,
     },
     UpdateEnrCgc {
         custody_group_count: u64,

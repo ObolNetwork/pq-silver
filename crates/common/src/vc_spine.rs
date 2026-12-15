@@ -57,7 +57,7 @@ pub struct SignRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
 #[repr(C, u8)]
 pub enum SignPurpose {
-    Attestation { validator_index: u64, committee_index: u64 },
+    Attestation { validator_index: u64, committee_index: u64, source_epoch: u64 },
     Aggregate { validator_index: u64, served: ServedAggregate },
     PayloadAttestation { validator_index: u64 },
     ProposerPreferences { validator_index: u64, dependent_root: [u8; 32] },

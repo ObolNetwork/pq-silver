@@ -19,6 +19,7 @@ flux-network = { workspace = true, features = ["tls"] }
 flux-sse = { workspace = true, features = ["tls"] }
 hex.workspace = true
 hmac.workspace = true
+lean_vrf.workspace = true
 lean_xmss.workspace = true
 mio.workspace = true
 serde.workspace = true

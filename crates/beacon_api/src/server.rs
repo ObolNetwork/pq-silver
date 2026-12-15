@@ -16,7 +16,9 @@ use silver_common::{
     column_util::kzg_commitments_from_sidecar,
     routes,
     ssz_view::{
-        ProposerPreferencesView, SignedBeaconBlockPqView, SignedBeaconBlockView, StatusView,
+        AttesterSlashingPqView, AttesterSlashingView, PROPOSER_SLASHING_PQ_SIZE,
+        PROPOSER_SLASHING_SIZE, ProposerPreferencesView, SignedBeaconBlockPqView,
+        SignedBeaconBlockView, StatusView,
     },
     typed,
 };
@@ -512,9 +514,14 @@ impl Subscription {
         chunk: &[u8],
         now: Instant,
     ) -> bool {
-        let outcome = self.body.deliver(stream, chunk, now).and_then(|interest| match interest {
-            Some(interest) => registry.reregister(stream, token, interest).map_err(Closed::Lost),
-            None => Ok(()),
+        // One Orbit slashing can exceed 512 KiB as JSON. HTTP chunk boundaries
+        // are independent of SSE frames. Drain between chunks, retaining the
+        // same cap on unsent data for a slow subscriber.
+        let outcome = chunk.chunks(ChunkedResponse::PENDING_MAX / 2).try_for_each(|part| {
+            if let Some(interest) = self.body.deliver(stream, part, now)? {
+                registry.reregister(stream, token, interest).map_err(Closed::Lost)?;
+            }
+            Ok(())
         });
         match outcome {
             Ok(()) => true,
@@ -987,10 +994,41 @@ impl BeaconApi {
             PeerEvent::SendGossip { topic: GossipTopic::BeaconAttestation(_), ssz, .. } => {
                 self.publish_relayed_attestation(ssz)
             }
+            PeerEvent::SendGossip { topic: GossipTopic::AttesterSlashing, ssz, .. } => {
+                self.publish_relayed_slashing(ssz, Channel::AttesterSlashing)
+            }
+            PeerEvent::SendGossip { topic: GossipTopic::ProposerSlashing, ssz, .. } => {
+                self.publish_relayed_slashing(ssz, Channel::ProposerSlashing)
+            }
             PeerEvent::SendGossip { topic: GossipTopic::ProposerPreferences, ssz, .. } => {
                 self.publish_relayed_proposer_preferences(ssz)
             }
             _ => {}
+        }
+    }
+
+    fn publish_relayed_slashing(&mut self, ssz: TCacheRead, channel: Channel) {
+        if !self.has_subscriber(channel) {
+            return;
+        }
+        let slashing = self.reader.acquire_in::<routes::PersistCaches>(ssz);
+        let Ok((bytes, _)) = slashing.buffer() else {
+            silver_log::warn!("relayed slashing unavailable to beacon api");
+            return;
+        };
+        match channel {
+            Channel::AttesterSlashing if AttesterSlashingPqView::check_canonical(bytes) => {
+                self.publish(channel, "attester_slashing", |json| json.attester_slashing_pq(bytes))
+            }
+            Channel::AttesterSlashing if AttesterSlashingView::check_size(bytes) => {
+                self.publish(channel, "attester_slashing", |json| json.attester_slashing(bytes))
+            }
+            Channel::ProposerSlashing
+                if matches!(bytes.len(), PROPOSER_SLASHING_PQ_SIZE | PROPOSER_SLASHING_SIZE) =>
+            {
+                self.publish(channel, "proposer_slashing", |json| json.proposer_slashing(bytes))
+            }
+            _ => silver_log::warn!(len = bytes.len(), "relayed slashing is misframed"),
         }
     }
 
@@ -1720,8 +1758,8 @@ mod tests {
     use super::*;
     use crate::{
         beacon::{
-            block_submission::tests::{blinded_block, gloas_block, pq_block},
-            operations::tests::{entry, signature as attestation_signature},
+            block_submission::tests::{blinded_block, gloas_block, pq_block, pq_orbit_block},
+            operations::tests::{entry, max_attester_slashing, signature as attestation_signature},
             proposer_preferences::tests as preferences,
         },
         submission::{Submission, tests as submission},
@@ -2655,28 +2693,35 @@ mod tests {
             assert_eq!(headers["transfer-encoding"], "chunked");
 
             let mut events = Vec::new();
+            let mut frame = Vec::new();
             loop {
                 line.clear();
                 assert!(reader.read_line(&mut line).unwrap() > 0);
                 let size =
                     usize::from_str_radix(line.trim().split(';').next().unwrap(), 16).unwrap();
                 assert!(size > 0, "subscription ended before the marker");
-                let mut chunk = vec![0; size];
-                reader.read_exact(&mut chunk).unwrap();
+                let pos = frame.len();
+                frame.resize(pos + size, 0);
+                reader.read_exact(&mut frame[pos..]).unwrap();
                 let mut end = [0; 2];
                 reader.read_exact(&mut end).unwrap();
                 assert_eq!(end, *b"\r\n");
-                let frame = std::str::from_utf8(&chunk).unwrap().strip_suffix("\n\n").unwrap();
-                if frame.starts_with(':') {
+                if !frame.ends_with(b"\n\n") {
+                    continue;
+                }
+                let text = std::str::from_utf8(&frame).unwrap().strip_suffix("\n\n").unwrap();
+                if text.starts_with(':') {
+                    frame.clear();
                     continue;
                 }
                 let (topic, data) =
-                    frame.strip_prefix("event: ").unwrap().split_once("\ndata: ").unwrap();
+                    text.strip_prefix("event: ").unwrap().split_once("\ndata: ").unwrap();
                 let data = serde_json::from_str(data).unwrap();
                 if topic == "test_end" {
                     return events;
                 }
                 events.push(SseEvent { topic: topic.to_string(), data });
+                frame.clear();
             }
         })
     }
@@ -2927,9 +2972,10 @@ mod tests {
     }
 
     #[test]
-    fn relayed_attestations_render_as_the_posted_json() {
+    fn pq_orbit_relayed_attestations_and_slashings_render_as_the_posted_json() {
         let mut server = server_with(64, LONG_TIMEOUT);
-        let mut gossip = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
+        server.api.ctx = submission::pq_ctx();
+        let mut gossip = TCache::producer(TCacheId::ControlProcessing, 1 << 20);
         server.api.reader = typed::Reader::new(TCacheTable::from_iter([gossip.cache_ref()]));
         server
             .api
@@ -2938,7 +2984,7 @@ mod tests {
             .open(TCacheId::ControlProcessing, "api_test", TReadMode::Sliding)
             .unwrap();
         let mut client = connect(tcp_addr(&server));
-        subscribe(&mut client, "single_attestation");
+        subscribe(&mut client, "single_attestation,attester_slashing,proposer_slashing");
         let reader = read_events_until_marker(client);
         pump_until(&mut server, "subscribed", |server| subscribers(server) == 1);
 
@@ -2951,16 +2997,38 @@ mod tests {
             let ssz = reservation.read();
             server.api.handle_peer_event(relayed(GossipTopic::BeaconAttestation(5), ssz));
         }
+        let slashing = max_attester_slashing();
+        let posted = slashing.to_string();
+        let req = ParsedRequest {
+            eth_consensus_version: Some("pq"),
+            ..posting("/eth/v2/beacon/pool/attester_slashings", &posted)
+        };
+        let Outcome::AwaitingVerdicts(submission) =
+            dispatch_into(&server.api.ctx, &req, &mut gossip).0
+        else {
+            panic!("a slashing at the signature cap is accepted")
+        };
+        let item = &submission.accepted[0];
+        server.api.handle_peer_event(relayed(item.topic, item.ssz));
+        let ssz = gossip.write_with(PROPOSER_SLASHING_PQ_SIZE, |out| out.fill(0x44)).unwrap();
+        server.api.handle_peer_event(relayed(GossipTopic::ProposerSlashing, ssz));
         finish_events(&mut server);
 
         let events = serve(&mut server, reader, "attestation events and marker");
-        assert_eq!(events.len(), attesters.len());
+        assert_eq!(events.len(), attesters.len() + 2);
         for (event, (attester_index, committee_index)) in events.iter().zip(attesters) {
             assert_eq!(event.topic, "single_attestation");
             let posted: Value =
                 serde_json::from_str(&entry(attester_index, committee_index)).unwrap();
             assert_eq!(event.data, posted);
         }
+        assert_eq!(events[2].topic, "attester_slashing");
+        assert_eq!(events[2].data, slashing);
+        assert_eq!(events[3].topic, "proposer_slashing");
+        assert_eq!(
+            events[3].data["signed_header_2"]["signature"],
+            format!("0x{}", "44".repeat(XMSS_SIGNATURE_SIZE))
+        );
     }
 
     fn wanted_signals(server: &mut Server) -> Vec<bool> {
@@ -4180,26 +4248,47 @@ mod tests {
     }
 
     #[test]
-    fn block_attestations_are_read_from_the_served_body() {
+    fn pq_orbit_block_attestations_are_read_from_the_served_body() {
         let mut server = server_with(64, LONG_TIMEOUT);
-        let client = connect(tcp_addr(&server));
-        get(&client, &format!("/eth/v2/beacon/blocks/{}/attestations", root_hex(0xcd)));
-        let BeaconApiRequest::Block { request_id, with_bytes: true, .. } =
-            deferred_request(&mut server)
-        else {
-            panic!("the attestations need the bytes");
-        };
-
-        server.serve_block(request_id, 10, [0xcd; 32], &block_bytes(10, 0xef));
-        let reader = std::thread::spawn(move || read_to_eof(client));
-        let response = serve(&mut server, reader, "attestations response");
-
-        let text = std::str::from_utf8(&response).unwrap();
-        assert!(text.contains("Eth-Consensus-Version: phase0\r\n"), "{text}");
-        let json: serde_json::Value = serde_json::from_slice(body(&response)).unwrap();
-        assert_eq!(json["version"], "phase0");
-        assert_eq!(json["finalized"], true);
-        assert_eq!(json["data"].as_array().unwrap().len(), 0);
+        server.api.ctx.spec.pq_fork_epoch = 0;
+        let (block, signed) = pq_orbit_block();
+        let path = format!("/eth/v2/beacon/blocks/{}/attestations", root_hex(0xcd));
+        for accept in ["application/json", "application/octet-stream"] {
+            let mut client = connect(tcp_addr(&server));
+            write!(
+                client,
+                "GET {path} HTTP/1.1\r\nHost: x\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let BeaconApiRequest::Block { request_id, with_bytes: true, .. } =
+                deferred_request(&mut server)
+            else {
+                panic!("the attestations need the bytes");
+            };
+            server.serve_block(
+                request_id,
+                SignedBeaconBlockPqView::slot(&block),
+                [0xcd; 32],
+                &block,
+            );
+            let reader = std::thread::spawn(move || read_to_eof(client));
+            let response = serve(&mut server, reader, "attestations response");
+            if accept == "application/octet-stream" {
+                let ssz =
+                    BeaconBlockBodyPqView::attestations(SignedBeaconBlockPqView::body(&block));
+                assert_eq!(body(&response), ssz);
+            } else {
+                assert!(
+                    std::str::from_utf8(&response)
+                        .unwrap()
+                        .contains("Eth-Consensus-Version: pq\r\n")
+                );
+                let json = json(&response);
+                assert_eq!(json["version"], "pq");
+                assert_eq!(json["finalized"], true);
+                assert_eq!(json["data"], signed["message"]["body"]["attestations"]);
+            }
+        }
     }
 
     /// `head` resolves in the API from the last `Status`; a slot is resolved
@@ -4274,8 +4363,7 @@ mod tests {
         assert!(response.starts_with(b"HTTP/1.1 404 Not Found\r\n"), "{response:?}");
     }
 
-    /// A PQ `Attestation` over one committee beside its proof, as the
-    /// aggregator serves it.
+    /// A pre-PQ aggregate over one committee.
     fn get_aggregate(server: &mut Server, client: &TcpStream) -> u64 {
         server.api.ctx = submission::ctx();
         get(

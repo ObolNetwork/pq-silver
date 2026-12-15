@@ -429,7 +429,7 @@ fn prune_keeps_proofs_signed_after_the_finalized_state_upgrades() {
 
 #[test]
 fn pq_proofs_are_ranked_and_listed_like_bls_ones() {
-    let chain = Chain::new(&[32, 64, 32]);
+    let chain = pq_chain(&[32, 64, 32]);
     let head = chain.view(chain.base);
     let mut pool = SlashingPool::default();
     let mut handoff = handoff();
@@ -445,4 +445,139 @@ fn pq_proofs_are_ranked_and_listed_like_bls_ones() {
     };
     assert_eq!(first_offender(proposer_slashings), 1, "the larger balance first");
     assert_eq!(first_offender(&proposer_slashings[PROPOSER_SLASHING_PQ_SIZE..]), 0);
+}
+
+#[test]
+fn pre_upgrade_proposer_proofs_do_not_enter_a_pq_block() {
+    let mut chain = Chain::new(&[32]);
+    let before =
+        chain.with_fork(Fork { previous_version: [1; 4], current_version: [2; 4], epoch: 0 });
+    let after = chain.with_fork(Fork {
+        previous_version: [2; 4],
+        current_version: silver_beacon_state_data::pq::PQ_FORK_VERSION,
+        epoch: EPOCH,
+    });
+    let mut pool = SlashingPool::default();
+    let proof = proposer_proof_at(0, EPOCH - 1);
+    pool.insert_proposer_slashing(&proof, &chain.view(before), &mut handoff());
+    assert_eq!(selected(&pool, &chain.view(before)).proposer_slashings(), proof);
+    assert!(selected(&pool, &chain.view(after)).proposer_slashings().is_empty());
+}
+
+fn pq_proof(a: &[u32], b: &[u32]) -> Vec<u8> {
+    use silver_ssz::ssz_view::{INDEXED_ATTESTATION_PQ_FIXED, XMSS_SIGNATURE_SIZE};
+
+    let mut proof = vec![0; 8];
+    for (side, signers) in [a, b].into_iter().enumerate() {
+        let start = proof.len();
+        proof[4 * side..][..4].copy_from_slice(&(start as u32).to_le_bytes());
+        proof.resize(start + INDEXED_ATTESTATION_PQ_FIXED, 0);
+        let fixed = &mut proof[start..];
+        fixed[..4].copy_from_slice(&(INDEXED_ATTESTATION_PQ_FIXED as u32).to_le_bytes());
+        fixed[20] = side as u8;
+        fixed[92..100].copy_from_slice(&EPOCH.to_le_bytes());
+        let signature_at = INDEXED_ATTESTATION_PQ_FIXED + 8 * signers.len();
+        fixed[INDEXED_ATTESTATION_PQ_FIXED - 4..]
+            .copy_from_slice(&(signature_at as u32).to_le_bytes());
+        for &vi in signers {
+            proof.extend_from_slice(&u64::from(vi).to_le_bytes());
+        }
+        for &vi in signers {
+            proof.extend_from_slice(&[vi as u8 + (side as u8) * 128; XMSS_SIGNATURE_SIZE]);
+        }
+    }
+    assert!(AttesterSlashingPqView::check_canonical(&proof));
+    proof
+}
+
+fn pq_chain(eth: &[u64]) -> Chain {
+    let mut chain = Chain::new(eth);
+    chain.base = chain.with_fork(Fork {
+        previous_version: [1; 4],
+        current_version: silver_beacon_state_data::pq::PQ_FORK_VERSION,
+        epoch: 0,
+    });
+    chain
+}
+
+#[test]
+fn pq_selection_keeps_finalized_shared_keys_across_reorgs() {
+    let mut chain = pq_chain(&[32]);
+    let appended = chain.fork(|v| {
+        v.append_validator([0xAA; 48], Default::default(), Withdrawals::default());
+    });
+    let head = chain.view(appended);
+    let mut pool = SlashingPool::default();
+    let mut handoff = handoff();
+    assert_eq!(
+        pool.insert_attester_slashing(&pq_proof(&[1], &[1]), &[1], &head, &mut handoff),
+        Admission::UnfinalizedSigner
+    );
+    assert_eq!(
+        pool.insert_attester_slashing(&pq_proof(&[0, 1], &[0, 1]), &[0, 1], &head, &mut handoff),
+        Admission::Stored
+    );
+    let selection = selected(&pool, &chain.view(chain.base));
+    assert_eq!(selection.attester_slashing().unwrap(), pq_proof(&[0], &[0]));
+    assert_eq!(selection.offenders(), [0]);
+}
+
+#[test]
+fn pq_selection_trims_nonshared_and_already_slashed_signers() {
+    use silver_ssz::ssz_view::variable_list_items;
+
+    let mut chain = pq_chain(&[32; 7]);
+    let retired = chain.fork(|v| v.validators.set_slashed(2, true));
+    let head = chain.view(chain.base);
+    let mut pool = SlashingPool::default();
+    let mut handoff = handoff();
+    pool.insert_proposer_slashing(&pq_proposer_proof(1), &head, &mut handoff);
+    pool.insert_attester_slashing(
+        &pq_proof(&[0, 1, 2, 3, 4], &[1, 2, 3, 4, 5]),
+        &[1, 2, 3, 4],
+        &head,
+        &mut handoff,
+    );
+    pool.insert_attester_slashing(&pq_proof(&[4, 6], &[4, 6]), &[4, 6], &head, &mut handoff);
+    let mut selection = selected(&pool, &chain.view(retired));
+    assert_eq!(selection.offenders(), [1, 3, 4, 6]);
+    assert_eq!(selection.attester_signature_count(), 6);
+    assert!(AttesterSlashingPqView::check_list(selection.attester_slashings()));
+    let items: Vec<_> = variable_list_items(selection.attester_slashings()).collect();
+    assert_eq!(items, [pq_proof(&[3, 4], &[3, 4]), pq_proof(&[6], &[6])]);
+    SlashingPool::default().select(&head, &mut selection);
+    assert_eq!(selection.attester_signature_count(), 0);
+    assert!(selection.attester_slashings().is_empty());
+}
+
+#[test]
+fn pq_selection_fills_signature_budget_with_highest_balances_and_packs_remainder_later() {
+    use silver_ssz::ssz_view::{MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK, variable_list_items};
+
+    let count = MAX_SHARED as u32;
+    let eth: Vec<_> = (1..=u64::from(count) + 1).collect();
+    let mut chain = pq_chain(&eth);
+    let next = chain.only_slashable(0);
+    let head = chain.view(chain.base);
+    let mut pool = SlashingPool::default();
+    let mut handoff = handoff();
+    let both = &[0, 1];
+    pool.insert_attester_slashing(&pq_proof(both, both), both, &head, &mut handoff);
+    for vi in 2..=count {
+        pool.insert_attester_slashing(&pq_proof(&[vi], &[vi]), &[vi], &head, &mut handoff);
+    }
+    let chosen = selected(&pool, &head);
+    assert_eq!(chosen.attester_signature_count(), MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK);
+    assert!(chosen.offenders().iter().copied().eq((1..=MAX_SHARED).rev()));
+    assert!(AttesterSlashingPqView::check_list(chosen.attester_slashings()));
+    let items: Vec<_> = variable_list_items(chosen.attester_slashings()).collect();
+    assert_eq!(items.len(), MAX_ATTESTER_SLASHINGS_PQ);
+    for (item, vi) in items.iter().zip(1..=count) {
+        assert_eq!(*item, pq_proof(&[vi], &[vi]));
+    }
+    pool.prune(&chain.view(next));
+    let remaining = selected(&pool, &chain.view(next));
+    assert_eq!(remaining.attester_signature_count(), 2);
+    assert_eq!(remaining.offenders(), [0]);
+    assert_eq!(remaining.attester_slashing().unwrap(), pq_proof(&[0], &[0]));
 }

@@ -1,11 +1,11 @@
 #![cfg(feature = "ef_tests")]
 
-use std::{fs, path::Path};
+use std::path::Path;
 
 mod ef_common;
 
 use ef_common::{
-    LoadedState, compare_states, iter_test_cases, load_state, loader_for, pq_config,
+    LoadedState, compare_states, config_u64, iter_test_cases, load_state, loader_for, pq_config,
     preset_tests_dir, snappy_decode,
 };
 use silver_beacon_state::{
@@ -18,8 +18,8 @@ use silver_beacon_state_data::{
     hash_tree_root_block_header,
 };
 use silver_common::ssz_view::{
-    BEACON_BLOCK_BODY_FIXED, BeaconBlockBodyFuluView, PTC_AGGREGATION_BITS_SIZE,
-    SignedExecutionPayloadBidView,
+    AttesterSlashingPqView, BEACON_BLOCK_BODY_FIXED, BeaconBlockBodyFuluView,
+    PTC_AGGREGATION_BITS_SIZE, SignedExecutionPayloadBidView,
 };
 
 fn operations_handler(
@@ -29,15 +29,6 @@ fn operations_handler(
     run: impl Fn(&mut LoadedState, &[u8]) -> bool,
 ) {
     operations_handler_fork("fulu", handler_name, operation_file, detects_reject, run);
-}
-
-/// One integer key of the case's `config.yaml`. The whole file does not load:
-/// it writes values wider than any YAML number type.
-fn config_u64(dir: &Path, key: &str) -> Option<u64> {
-    let yaml = fs::read_to_string(dir.join("config.yaml")).ok()?;
-    yaml.lines()
-        .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
-        .and_then(|value| value.trim().parse().ok())
 }
 
 /// Mainnet with `fork` active from genesis.
@@ -155,6 +146,9 @@ fn operations_handler_cases(
         }
     }
     eprintln!("{handler_name}: {pass} passed, {fail} failed, {skip} skipped");
+    if fork == "pq" {
+        assert_eq!(skip, 0, "{handler_name}: skipped Orbit cases");
+    }
     assert_eq!(fail, 0, "{handler_name}: {fail} test(s) failed");
 }
 
@@ -210,6 +204,11 @@ fn heze_attester_slashing() {
     attester_slashing("heze");
 }
 
+#[test]
+fn pq_attester_slashing() {
+    attester_slashing("pq");
+}
+
 fn attester_slashing(fork: &str) {
     let cfg = fork_cfg(fork);
     operations_handler_fork(fork, "attester_slashing", "attester_slashing", true, |s, op| {
@@ -217,27 +216,36 @@ fn attester_slashing(fork: &str) {
         let mut list = Vec::with_capacity(4 + op.len());
         list.extend_from_slice(&4u32.to_le_bytes());
         list.extend_from_slice(op);
-        let mut active_scratch = Vec::new();
-        let mut batch = SigBatch::new();
-        let sid = s.state_id;
-        {
-            let (p, eg, _) = s.view();
-            let ev = eg.view_opt(sid.epoch_idx);
+        let rv = s.bs.read_view(s.state_id);
+        if fork == "pq" {
+            if !AttesterSlashingPqView::check_canonical(op) {
+                return false;
+            }
+            for att in [
+                AttesterSlashingPqView::attestation_1(op),
+                AttesterSlashingPqView::attestation_2(op),
+            ] {
+                if stf::verify_indexed_attestation_pq(rv.imm, &rv.epoch, &rv.validators, att)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        } else {
+            let mut batch = SigBatch::new();
             if stf::collect_sigs_attester_slashings(
-                p.imm,
-                &ev,
-                &p.validators.reader(),
+                rv.imm,
+                &rv.epoch,
+                &rv.validators,
                 &list,
-                &mut active_scratch,
+                &mut Vec::new(),
                 &mut batch,
             )
-            .is_err()
+            .is_err() ||
+                !batch.verify_all()
             {
                 return false;
             }
-        }
-        if !batch.verify_all() {
-            return false;
         }
         s.with_view_and_epoch(|view, e| {
             stf::process_attester_slashings(view, *e, &cfg, &list, &mut Vec::new()).is_ok()
@@ -252,40 +260,34 @@ fn run_attestation(s: &mut LoadedState, op: &[u8]) -> bool {
     let block_slot = s.slot();
     let curr_epoch = block_slot / SLOTS_PER_EPOCH;
 
-    let proposer_index;
+    let rv = s.bs.read_view(s.state_id);
+    let proposer_index =
+        rv.epoch.proposer_at((block_slot % SLOTS_PER_EPOCH) as usize).unwrap() as u32;
     let mut curr_active = Vec::new();
     let mut prev_active = Vec::new();
-    let sref = {
-        let sid = s.state_id;
-        let (mut v, epoch, longtail) = s.view();
-        let rv = v.read(epoch.view_opt(sid.epoch_idx), longtail.view_opt(sid.longtail_idx));
-        proposer_index =
-            rv.epoch.proposer_at((block_slot % SLOTS_PER_EPOCH) as usize).unwrap() as u32;
-        ShufflingRef::build(&rv, curr_epoch, &mut curr_active, &mut prev_active)
-    };
+    let sref = ShufflingRef::build(&rv, curr_epoch, &mut curr_active, &mut prev_active);
     let mut votes_sink = stf::VoteBatch::default();
     let mut scratch = stf::StfScratch::new(0);
-    let mut batch = SigBatch::new();
-    let sid = s.state_id;
-    {
-        let (p, eg, _) = s.view();
-        let ev = eg.view_opt(sid.epoch_idx);
+    if rv.is_pq() {
+        if stf::verify_attestation_pq(&rv, &sref, op, &mut scratch.active).is_err() {
+            return false;
+        }
+    } else {
+        let mut batch = SigBatch::new();
         if stf::collect_sigs_attestations(
-            p.imm,
-            &ev,
-            &p.validators.reader(),
+            rv.imm,
+            &rv.epoch,
+            &rv.validators,
             &list,
             block_slot,
             &sref,
             &mut batch,
         )
-        .is_err()
+        .is_err() ||
+            !batch.verify_all()
         {
             return false;
         }
-    }
-    if !batch.verify_all() {
-        return false;
     }
     s.with_view_and_epoch(|view, e| {
         let parent_slot =
@@ -294,6 +296,11 @@ fn run_attestation(s: &mut LoadedState, op: &[u8]) -> bool {
             .process_body(view, &list, proposer_index, &mut votes_sink, &mut scratch)
             .is_ok()
     })
+}
+
+#[test]
+fn pq_attestation() {
+    pq_handler("attestation", "attestation", true, run_attestation);
 }
 
 #[test]
@@ -713,7 +720,7 @@ fn withdrawals(fork: &str) {
             continue;
         }
         let mut pre = loader(&dir.join("pre.ssz_snappy"));
-        pre.with_view(|view| stf::process_withdrawals_gloas(view));
+        pre.with_view(stf::process_withdrawals_gloas);
         let mut post = loader(&post_path);
         let diffs = compare_states(name, &mut pre, &mut post);
         if !diffs.is_empty() {
@@ -737,8 +744,12 @@ fn heze_parent_execution_payload() {
 }
 
 fn parent_execution_payload(fork: &str) {
-    let cfg = fork_cfg(fork);
-    operations_handler_fork(fork, "parent_execution_payload", "block", true, |s, op| {
+    operations_handler_cases(fork, "parent_execution_payload", "block", true, |dir, s, op| {
+        let mut cfg = fork_cfg(fork);
+        if fork == "pq" {
+            // At the boundary a Heze parent commits to the shorter requests container.
+            cfg.pq_fork_epoch = config_u64(dir, "PQ_FORK_EPOCH").expect("PQ_FORK_EPOCH");
+        }
         // op is a BeaconBlock: the body offset sits at [80..84).
         if op.len() < 84 {
             return false;

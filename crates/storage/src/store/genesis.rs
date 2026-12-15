@@ -15,6 +15,16 @@ pub(super) struct GenesisBlock {
 }
 
 impl GenesisBlock {
+    pub(super) fn valid_pq_block(ssz: &[u8]) -> bool {
+        let layout = SignedBlockLayout::Pq;
+        SignedBeaconBlockPqView::check_size(ssz) &&
+            layout.slot(ssz) == 0 &&
+            layout.proposer_index(ssz) == 0 &&
+            layout.parent_root(ssz) == [0; 32] &&
+            SignedBeaconBlockPqView::signature(ssz).iter().all(|b| *b == 0) &&
+            layout.check_canonical(ssz)
+    }
+
     pub(super) fn prepare(
         dir: &Path,
         genesis: Genesis,
@@ -34,20 +44,13 @@ impl GenesisBlock {
             }
             Err(e) => return Err(e),
         };
-        let layout = SignedBlockLayout::Pq;
-        if !SignedBeaconBlockPqView::check_size(&ssz) ||
-            layout.slot(&ssz) != 0 ||
-            layout.proposer_index(&ssz) != 0 ||
-            layout.parent_root(&ssz) != [0; 32] ||
-            SignedBeaconBlockPqView::signature(&ssz).iter().any(|b| *b != 0) ||
-            !layout.check_canonical(&ssz)
-        {
+        if !Self::valid_pq_block(&ssz) {
             return Err(io::Error::other(format!(
                 "invalid signed PQ genesis block at {}",
                 path.display()
             )));
         }
-        let root = layout.block_root(&ssz);
+        let root = SignedBlockLayout::Pq.block_root(&ssz);
         if anchor.is_some_and(|expected| expected != root) {
             return Err(io::Error::other("stored genesis block differs from boot anchor"));
         }

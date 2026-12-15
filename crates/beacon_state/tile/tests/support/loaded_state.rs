@@ -9,6 +9,10 @@ use silver_beacon_state_data::{
     BeaconState, EpochGroup, LongtailGroup, SpecConfig, StateId, StateWriterView,
 };
 
+#[path = "pq_variant.rs"]
+mod pq_variant;
+pub use pq_variant::pq_config;
+
 /// Snappy-decompress a file.
 pub fn snappy_decode(path: &Path) -> Vec<u8> {
     let compressed = fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -61,7 +65,7 @@ pub fn load_state_heze(path: &Path) -> LoadedState {
 /// Force the PQ decoder, for the same reason as [`load_state_gloas`].
 pub fn load_state_pq(path: &Path) -> LoadedState {
     anchor(
-        BeaconState::decompose_pq(&snappy_decode(path), &SpecConfig::reference())
+        BeaconState::decompose_pq(&snappy_decode(path), &pq_config())
             .unwrap_or_else(|e| panic!("{}: decompose_pq failed: {e}", path.display())),
     )
 }

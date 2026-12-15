@@ -25,7 +25,7 @@ use silver_config::RetentionConfig;
 
 use crate::{
     StorageCounters,
-    store::{ReplayEntry, Store},
+    store::{BackfillContext, ReplayEntry, Store},
 };
 
 const MAX_REPLAY_BLOCKS_PER_LOOP: usize = 16;
@@ -424,33 +424,37 @@ impl Tile<SilverSpine> for StorageTile {
             }
             RpcInbound::Response(rsp) => {
                 let id = RequestId::from(rsp.application_id);
+                let context =
+                    |fork_digest| BackfillContext { state: &self.beacon_state, fork_digest };
                 match rsp.response {
-                    silver_common::RpcResponse::BeaconBlock { fork_digest: _, ssz }
+                    silver_common::RpcResponse::BeaconBlock { fork_digest, ssz }
                         if id.is(DataKind::Block, Origin::Backfill) =>
                     {
                         let t_read = self.reader.acquire(ssz);
-                        self.store.backfill_block(t_read.into_inner());
+                        self.store.backfill_block(t_read.into_inner(), context(fork_digest));
                     }
-                    silver_common::RpcResponse::DataColumnSidecar { fork_digest: _, ssz }
+                    silver_common::RpcResponse::DataColumnSidecar { fork_digest, ssz }
                         if id.is(DataKind::Columns, Origin::Backfill) =>
                     {
                         silver_log::debug!("backfill data column sidecar over rpc");
                         let t_read = self.reader.acquire(ssz);
                         self.store.backfill_data_column(
                             t_read.into_inner(),
+                            context(fork_digest),
                             rsp.stream_id.peer(),
                             Instant::now(),
                             &mut |io| io.produce(producers),
                         );
                     }
-                    silver_common::RpcResponse::ExecutionPayloadEnvelope {
-                        fork_digest: _,
-                        ssz,
-                    } if id.is(DataKind::Envelope, Origin::Backfill) => {
+                    silver_common::RpcResponse::ExecutionPayloadEnvelope { fork_digest, ssz }
+                        if id.is(DataKind::Envelope, Origin::Backfill) =>
+                    {
                         let t_read = self.reader.acquire(ssz);
-                        self.store.backfill_envelope(t_read.into_inner(), &mut |io| {
-                            io.produce(producers)
-                        });
+                        self.store.backfill_envelope(
+                            t_read.into_inner(),
+                            context(fork_digest),
+                            &mut |io| io.produce(producers),
+                        );
                     }
                     silver_common::RpcResponse::Error { error, msg, len }
                         if id.origin == Origin::Backfill =>

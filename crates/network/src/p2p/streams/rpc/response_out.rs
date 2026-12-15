@@ -138,13 +138,7 @@ fn response_buffer(response: &AcquiredRpcResponse, offset: usize) -> Result<&[u8
                 &[]
             }
         }
-        AcquiredRpcResponse::MetaData(buf) => {
-            if offset < buf.len() {
-                &buf[offset..]
-            } else {
-                &[]
-            }
-        }
+        AcquiredRpcResponse::MetaData(buf) => buf.as_bytes().get(offset..).unwrap_or_default(),
         AcquiredRpcResponse::BeaconBlock { fork_digest: _, ssz } => {
             let (buf, _) = ssz.buffer()?;
             if offset < buf.len() { &buf[offset..] } else { &[] }
@@ -186,7 +180,7 @@ fn response_length(response: &AcquiredRpcResponse) -> Result<usize, StreamError>
         AcquiredRpcResponse::StatusV1(b) => b.len(),
         AcquiredRpcResponse::StatusV2(b) => b.len(),
         AcquiredRpcResponse::Ping(b) => b.len(),
-        AcquiredRpcResponse::MetaData(b) => b.len(),
+        AcquiredRpcResponse::MetaData(b) => b.as_bytes().len(),
         AcquiredRpcResponse::BeaconBlock { fork_digest: _, ssz } => ssz.len()?,
         AcquiredRpcResponse::DataColumnSidecar { fork_digest: _, ssz } => ssz.len()?,
         AcquiredRpcResponse::ExecutionPayloadEnvelope { fork_digest: _, ssz } => ssz.len()?,

@@ -4,6 +4,7 @@ use super::{
     delta::EpochStateDelta, effective_increments::EffectiveIncrements, ptc_window::PtcWindow,
 };
 use crate::{
+    PTC_SIZE_PQ,
     decompose::{
         common::{F17, F18, F19, F20, F29, F37, StateLayout, read_checkpoint, read_fork, u64_le},
         gloas::{G_DEPOSIT_BALANCE_TO_CONSUME, G_PROPOSER_LOOKAHEAD, G_PTC_WINDOW},
@@ -13,8 +14,7 @@ use crate::{
     types::{EpochState, PTC_SIZE},
 };
 
-// size: ~680 B stack (Box headers + EpochState); the 393 KB PTC window and its
-// 3 KB of cached roots are the only heap.
+// The PTC and attesting-set windows keep their allocations across promotions.
 #[derive(Clone, Default)]
 pub struct EpochStateFinalized {
     pub(crate) state: EpochState,
@@ -55,10 +55,11 @@ impl EpochStateFinalized {
 
     pub(crate) fn from_ssz_gloas(ssz: &[u8], layout: StateLayout) -> Self {
         let ptc_window_at = layout.at(G_PTC_WINDOW);
+        let width = if layout == StateLayout::Pq { PTC_SIZE_PQ } else { PTC_SIZE };
         let mut ptc_window = zeroed_ptc_window();
         for (c, committee) in ptc_window.iter_mut().enumerate() {
-            for (j, v) in committee.iter_mut().enumerate() {
-                *v = u64_le(ssz, ptc_window_at + (c * PTC_SIZE + j) * 8);
+            for (j, v) in committee[..width].iter_mut().enumerate() {
+                *v = u64_le(ssz, ptc_window_at + (c * width + j) * 8);
             }
         }
 
@@ -69,7 +70,7 @@ impl EpochStateFinalized {
                 layout.at(G_PROPOSER_LOOKAHEAD),
                 layout.at(G_DEPOSIT_BALANCE_TO_CONSUME),
             ),
-            ptc_window: PtcWindow::new(ptc_window),
+            ptc_window: PtcWindow::new(ptc_window, width),
             pq_tail: StateTail::default(),
             increments: EffectiveIncrements::default(),
         }

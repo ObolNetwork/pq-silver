@@ -1,10 +1,18 @@
 use flux_profiler::timed;
-use silver_beacon_state_data::{B256, PTC_SIZE};
+use silver_beacon_state_data::{B256, PTC_SIZE, SLOTS_PER_EPOCH, Slot};
 use silver_log::{info, warn};
+use silver_preset::pq_variant::PTC_SIZE_PQ;
 
 use super::{ExecutionStatus, ForkChoice, NULL, PTC_MASK_WORDS, PayloadStatus};
 
 impl ForkChoice {
+    /// The last pre-PQ payload still has its original committee when the
+    /// first PQ proposer decides whether to extend it.
+    pub(super) fn ptc_size(&self, block_slot: Slot) -> usize {
+        const _: () = assert!(PTC_SIZE_PQ <= PTC_SIZE);
+        if block_slot / SLOTS_PER_EPOCH >= self.pq_fork_epoch { PTC_SIZE_PQ } else { PTC_SIZE }
+    }
+
     #[timed]
     pub fn on_payload_valid(&mut self, block_root: &B256) {
         let Some(idx) = self.find_node_idx(block_root) else {
@@ -115,6 +123,7 @@ impl ForkChoice {
     pub fn mark_payload_verified(&mut self, block_root: &B256) {
         if let Some(idx) = self.find_node_idx(block_root) {
             self.nodes[idx].payload.verified = true;
+            self.retry_block_votes(block_root);
             self.head_moved = true;
         }
     }
@@ -146,7 +155,7 @@ impl ForkChoice {
         let Some(idx) = self.find_node_idx(block_root) else {
             return;
         };
-        if ptc_idx >= PTC_SIZE {
+        if ptc_idx >= self.ptc_size(self.nodes[idx].slot) {
             return;
         }
         self.nodes[idx].ptc.record(ptc_idx, present, da);
@@ -163,23 +172,24 @@ impl ForkChoice {
         let Some(idx) = self.find_node_idx(block_root) else {
             return;
         };
-        self.nodes[idx].ptc.record_mask(positions, present, da);
+        let size = self.ptc_size(self.nodes[idx].slot);
+        self.nodes[idx].ptc.record_mask(positions, size, present, da);
         self.head_moved = true;
     }
 
     #[cfg(any(test, feature = "ef_tests"))]
-    pub fn ptc_timeliness_votes(&self, block_root: &B256) -> [Option<bool>; PTC_SIZE] {
+    pub fn ptc_timeliness_votes(&self, block_root: &B256) -> Vec<Option<bool>> {
         match self.find_node_idx(block_root) {
-            Some(idx) => self.nodes[idx].ptc.timeliness(),
-            None => [None; PTC_SIZE],
+            Some(idx) => self.nodes[idx].ptc.timeliness(self.ptc_size(self.nodes[idx].slot)),
+            None => vec![None; self.ptc_size(self.current_slot)],
         }
     }
 
     #[cfg(any(test, feature = "ef_tests"))]
-    pub fn ptc_data_availability_votes(&self, block_root: &B256) -> [Option<bool>; PTC_SIZE] {
+    pub fn ptc_data_availability_votes(&self, block_root: &B256) -> Vec<Option<bool>> {
         match self.find_node_idx(block_root) {
-            Some(idx) => self.nodes[idx].ptc.availability(),
-            None => [None; PTC_SIZE],
+            Some(idx) => self.nodes[idx].ptc.availability(self.ptc_size(self.nodes[idx].slot)),
+            None => vec![None; self.ptc_size(self.current_slot)],
         }
     }
 }

@@ -42,6 +42,10 @@ impl Seed {
         Self(sha256(&input[..len]))
     }
 
+    pub(crate) fn first_u64(&self) -> u64 {
+        u64::from_le_bytes(self.0[..8].try_into().unwrap())
+    }
+
     /// The per-slot seed the proposer and PTC selections sample against.
     pub fn for_slot(&self, slot: u64) -> Self {
         self.mixed_with(&[slot])

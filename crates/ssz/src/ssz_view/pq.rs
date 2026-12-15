@@ -202,8 +202,8 @@ impl BeaconBlockBodyPqView {
             ExecutionRequestsPqView::check_canonical(Self::parent_execution_requests(body))
     }
 
-    /// Spec `verify_block_body_operation_limits`, plus
-    /// `verify_execution_requests_limits` on the parent requests.
+    /// Spec `verify_block_body_operation_limits`, `has_valid_signature_counts`
+    /// and `verify_execution_requests_limits` on the parent requests.
     pub fn check_operation_limits(body: &[u8]) -> Result<(), BlockBodyError> {
         debug_assert!(Self::check_canonical(body));
         OperationKind::ProposerSlashings.check_count(
@@ -216,6 +216,7 @@ impl BeaconBlockBodyPqView {
         )?;
         OperationKind::Attestations
             .check_count(variable_list_len(Self::attestations(body)), MAX_ATTESTATIONS_PQ)?;
+        Self::check_signature_counts(body)?;
         ExecutionRequestsPqView::check_counts(Self::parent_execution_requests(body))?;
         Ok(())
     }
@@ -337,6 +338,12 @@ impl SignedProposerPreferencesPqView {
         fixed(buf, PROPOSER_PREFERENCES_SIZE)
     }
 }
+
+// Orbit still commits to requests 0x05 and 0x06. Their pq_data uses the
+// Orbit key widths even though the transition ignores these registrations.
+pub const ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE: usize =
+    20 + 48 + XMSS_PUBKEY_SIZE + VRF_NODE_SIZE;
+pub const ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE: usize = 20 + 48 + XMSS_PUBKEY_SIZE;
 
 pub const VALIDATOR_PREREGISTRATION_REQUEST_SIZE: usize = XMSS_PUBKEY_SIZE + 32 + VRF_NODE_SIZE;
 

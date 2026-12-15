@@ -13,7 +13,7 @@ fn proposals_remain_reportable_until_queued_and_prune_only_finalized_keys() {
     }
     let mut published = Vec::new();
     while let Some(proof) = proposals.next_proof(|_| true) {
-        published.push(ProposerSlashingView::h1_proposer_index(proof));
+        published.push(ProposerSlashingView::h1_proposer_index(proof.try_into().unwrap()));
         proposals.pop_proof();
     }
     published.sort();
@@ -22,7 +22,9 @@ fn proposals_remain_reportable_until_queued_and_prune_only_finalized_keys() {
         proposals.observe(header(index, 5, 3), false);
     }
     assert_eq!(
-        proposals.next_proof(|_| true).map(ProposerSlashingView::h1_proposer_index),
+        proposals
+            .next_proof(|_| true)
+            .map(|proof| ProposerSlashingView::h1_proposer_index(proof.try_into().unwrap())),
         Some(64)
     );
     proposals.pop_proof();
@@ -236,4 +238,49 @@ fn proposal_proofs_pair_only_headers_from_the_network() {
         }
     }
     assert!(proven > 0, "some sequence proves a double proposal");
+}
+
+#[test]
+fn pq_conflicting_duplicate_checks_have_a_separate_slot_budget() {
+    let mut detection = SlashingDetection::new(0, 0);
+    for vi in 0..16 {
+        assert!(detection.reserve_pq_duplicate_check(7, vi));
+    }
+    assert!(!detection.reserve_pq_duplicate_check(7, 16));
+    assert!(detection.reserve_pq_duplicate_check(8, 16));
+}
+
+#[test]
+fn pq_surround_evidence_retains_the_original_signatures_and_both_target_epochs() {
+    use silver_ssz::ssz_view::{
+        AttesterSlashingPqView as Slashing, IndexedAttestationPqView as Indexed, SINGLE_ATT_PQ_SIZE,
+    };
+
+    let single = |source, target, marker| {
+        let mut single = [marker; SINGLE_ATT_PQ_SIZE];
+        single[..144].copy_from_slice(&vote(4, source, target)[..144]);
+        single
+    };
+    let inner = single(2, 3, 1);
+    let outer = single(1, 5, 2);
+    let mut disabled = SlashingDetection::new(0, 0);
+    disabled.record_pq_vote(&inner);
+    assert_eq!(disabled.conflicts_with_public_pq(&outer), None);
+
+    let mut detection = SlashingDetection::new(1, 0);
+    detection.record_pq_vote(&inner);
+    assert_eq!(detection.conflicts_with_public_pq(&outer), Some(Offence::SurroundVote));
+    detection.record_pq_vote(&outer);
+    let proof = detection.next_attester_proof(50, |vi| vi == 4, |_| true).unwrap();
+    assert_eq!(proof.offence, Offence::SurroundVote);
+    let mut ssz = vec![0; proof.slashing_len()];
+    proof.write_slashing(&mut ssz);
+    assert!(Slashing::check_canonical(&ssz));
+    let sides = [Slashing::attestation_1(&ssz), Slashing::attestation_2(&ssz)];
+    for (side, original) in sides.into_iter().zip([outer, inner]) {
+        assert!(Indexed::indices(side).eq([4]));
+        assert_eq!(Indexed::data(side).as_bytes(), &original[16..144]);
+        assert_eq!(Indexed::signatures(side).as_flattened(), &original[144..]);
+    }
+    assert!(detection.next_attester_proof(50, |_| true, |epoch| epoch != 3).is_none());
 }

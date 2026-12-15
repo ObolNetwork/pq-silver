@@ -3,20 +3,15 @@
 use std::{sync::Arc, time::Duration};
 
 use flux::{spine::SpineAdapter, tile::Tile};
-use silver_beacon_state::{
-    ssz_hash::hash_tree_root_body_fulu,
-    tile::{BeaconStateTile, ValidatorCustody},
-};
-use silver_beacon_state_data::{
-    BeaconBlockHeader, BeaconStateReader, CheckpointState, SpecConfig, hash_tree_root_block_header,
-};
+use silver_beacon_state::tile::{BeaconStateTile, ValidatorCustody};
+use silver_beacon_state_data::{BeaconStateReader, CheckpointState, SpecConfig};
 use silver_common::{
     BeaconStateEvent, DataColumnsEvent, IpBytes, Keypair, NodeId, P2pSend, P2pStreamId,
     PeerConnectionId, PeerControl, PeerEvent, PeerId, RpcInbound, RpcOutbound, RpcRequest,
-    RpcRequestOutbound, RpcResponse, RpcResponseInbound, SilverSpine, StreamProtocol, TCache,
-    TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer,
+    RpcRequestOutbound, RpcResponse, RpcResponseInbound, SignedBlockLayout, SilverSpine,
+    StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer,
     ssz_view::{
-        BeaconBlocksByRangeRequestView, METADATA_SIZE, STATUS_V2_SIZE, SignedBeaconBlockView,
+        BeaconBlocksByRangeRequestView, METADATA_SIZE, STATUS_V2_SIZE, SignedBeaconBlockPqView,
         StatusView,
     },
     test_util::ShmemDir,
@@ -35,22 +30,25 @@ type SpineConn = SpineAdapter<SilverSpine>;
 
 pub const SYNTH_PEER_CONN_ID: PeerConnectionId = PeerConnectionId::new(1, 1);
 
+/// The harness uses Fulu mainnet fixtures and PQ devnet fixtures.
+fn fixture_layout(ssz: &[u8]) -> SignedBlockLayout {
+    if SignedBeaconBlockPqView::check_size(ssz) {
+        SignedBlockLayout::Pq
+    } else {
+        SignedBlockLayout::Fulu
+    }
+}
+
 pub fn block_slot(ssz: &[u8]) -> u64 {
-    SignedBeaconBlockView::slot(ssz)
+    fixture_layout(ssz).slot(ssz)
 }
 
 pub fn data_columns_available(block: &[u8]) -> Option<DataColumnsEvent> {
-    if !SignedBeaconBlockView::has_data_columns_fulu(block) {
-        return None;
-    }
-    let block_root = hash_tree_root_block_header(&BeaconBlockHeader {
-        slot: SignedBeaconBlockView::slot(block),
-        proposer_index: SignedBeaconBlockView::proposer_index(block),
-        parent_root: *SignedBeaconBlockView::parent_root(block),
-        state_root: *SignedBeaconBlockView::state_root(block),
-        body_root: hash_tree_root_body_fulu(SignedBeaconBlockView::body(block)),
-    });
-    Some(DataColumnsEvent::Available { block_root, slot: SignedBeaconBlockView::slot(block) })
+    let layout = fixture_layout(block);
+    (!layout.blob_kzg_commitments(block)?.is_empty()).then(|| DataColumnsEvent::Available {
+        block_root: layout.block_root(block),
+        slot: layout.slot(block),
+    })
 }
 
 pub fn scan_checkpoint_fixtures(min_blocks: usize) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
@@ -405,5 +403,29 @@ impl PmBsHarness {
 
     pub fn state_reader(&self) -> BeaconStateReader {
         self.bs.reader()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use silver_common::{
+        block_root_pq,
+        test_util::{SynthBid, SynthBlock},
+    };
+
+    use super::*;
+
+    #[test]
+    fn pq_sync_fixtures_read_blob_commitments_from_the_bid() {
+        let block = SynthBlock::pq(77, SynthBid::new(&[1; 48])).into_bytes();
+        assert_eq!(block_slot(&block), 77);
+        let Some(DataColumnsEvent::Available { slot, block_root }) = data_columns_available(&block)
+        else {
+            panic!("expected a column notification");
+        };
+        assert_eq!(slot, 77);
+        assert_eq!(block_root, block_root_pq(&block));
+        let empty = SynthBlock::pq(77, SynthBid::new(&[])).into_bytes();
+        assert!(data_columns_available(&empty).is_none());
     }
 }

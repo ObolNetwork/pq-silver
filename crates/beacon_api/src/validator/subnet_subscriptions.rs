@@ -31,7 +31,7 @@ pub(crate) fn post_beacon_committee_subscriptions(
     submit_committee_subscriptions(&by_slot, resp);
 }
 
-pub(super) fn submit_committee_subscriptions(by_slot: &SubnetsBySlot, resp: &mut Response<'_>) {
+fn submit_committee_subscriptions(by_slot: &SubnetsBySlot, resp: &mut Response<'_>) {
     let held = by_slot.held().count();
     if held == 0 {
         return;
@@ -82,8 +82,7 @@ impl CommitteeSubscription {
         Some(SlotSubnets {
             slot: self.slot,
             attesting: subnet,
-            aggregating: if self.is_aggregator { subnet } else { 0 },
-            aggregator_positions: 0,
+            aggregating: if self.is_aggregator && format != ForkName::Pq { subnet } else { 0 },
         })
     }
 }
@@ -120,6 +119,17 @@ mod tests {
     }
 
     #[test]
+    fn pq_orbit_subscriptions_only_attest_on_subnet_zero() {
+        let mut ctx = anchor_ctx();
+        ctx.spec.pq_fork_epoch = 0;
+        let sub: CommitteeSubscription = serde_json::from_str(&entry(1, 2, 33, true)).unwrap();
+        assert_eq!(
+            sub.slot_subnets(&ctx),
+            Some(SlotSubnets { slot: 33, attesting: 1, aggregating: 0 })
+        );
+    }
+
+    #[test]
     fn subscriptions_are_squashed_by_slot_into_the_cache() {
         let body = format!(
             "[{},{},{}]",
@@ -139,12 +149,7 @@ mod tests {
         };
         let written = submissions.read_buffer(subscriptions).unwrap();
         assert!(SlotSubnets::decode_all(written).eq([
-            SlotSubnets {
-                slot: 32,
-                attesting: 1 << 0 | 1 << 3,
-                aggregating: 1 << 0,
-                aggregator_positions: 0,
-            },
+            SlotSubnets { slot: 32, attesting: 1 << 0 | 1 << 3, aggregating: 1 << 0 },
             SlotSubnets { slot: 33, attesting: 1 << 5, ..SlotSubnets::default() },
         ]));
     }

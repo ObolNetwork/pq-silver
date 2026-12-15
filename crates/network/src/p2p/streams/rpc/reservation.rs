@@ -4,8 +4,8 @@ use std::{
 };
 
 use silver_common::{
-    P2pStreamId, RpcRequest, RpcResponse, StreamProtocol, TCacheProducer, TProducer, TReservation,
-    routes,
+    METADATA_V4_SIZE, P2pStreamId, RpcMetadata, RpcRequest, RpcResponse, StreamProtocol,
+    TCacheProducer, TProducer, TReservation, routes,
     ssz_view::{
         BLOCKS_BY_RANGE_REQ_SIZE, BLOCKS_BY_ROOT_REQ_MAX, DATA_COLUMN_SIDECAR_GLOAS_MIN,
         DATA_COLUMN_SIDECAR_MAX, DC_BY_RANGE_REQ_MAX, DC_BY_RANGE_REQ_MIN, DC_BY_ROOT_REQ_MAX,
@@ -26,7 +26,7 @@ fn payload_bounds(id: &P2pStreamId) -> RangeInclusive<usize> {
             StreamProtocol::StatusV2 => exact(STATUS_V2_SIZE),
             StreamProtocol::Ping => exact(PING_SIZE),
             StreamProtocol::Goodbye => exact(GOODBYE_SIZE),
-            StreamProtocol::Metadata => 0..=0,
+            StreamProtocol::Metadata | StreamProtocol::MetadataV4 => 0..=0,
             StreamProtocol::BeaconBlocksByRange => exact(BLOCKS_BY_RANGE_REQ_SIZE),
             StreamProtocol::ExecutionPayloadEnvelopesByRange => {
                 exact(EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE)
@@ -46,6 +46,7 @@ fn payload_bounds(id: &P2pStreamId) -> RangeInclusive<usize> {
             StreamProtocol::StatusV2 => exact(STATUS_V2_SIZE),
             StreamProtocol::Ping => exact(PING_SIZE),
             StreamProtocol::Metadata => exact(METADATA_SIZE),
+            StreamProtocol::MetadataV4 => exact(METADATA_V4_SIZE),
             StreamProtocol::BeaconBlocksByRange | StreamProtocol::BeaconBlocksByRoot => {
                 SIGNED_BEACON_BLOCK_MIN..=SIGNED_BEACON_BLOCK_MAX.min(MAX_PAYLOAD_SIZE)
             }
@@ -102,6 +103,7 @@ pub fn alloc_incoming_rpc(
                 (Rpc::Request(RpcRequest::Goodbye([0u8; GOODBYE_SIZE])), None)
             }
             StreamProtocol::Metadata => (Rpc::Request(RpcRequest::MetaData), None),
+            StreamProtocol::MetadataV4 => (Rpc::Request(RpcRequest::MetaDataV4), None),
             StreamProtocol::BeaconBlocksByRange => {
                 (Rpc::Request(RpcRequest::BlocksByRange([0u8; BLOCKS_BY_RANGE_REQ_SIZE])), None)
             }
@@ -156,7 +158,10 @@ pub fn alloc_incoming_rpc(
             }
             StreamProtocol::Ping => (Rpc::Response(RpcResponse::Ping([0u8; PING_SIZE])), None),
             StreamProtocol::Metadata => {
-                (Rpc::Response(RpcResponse::MetaData([0u8; METADATA_SIZE])), None)
+                (Rpc::Response(RpcResponse::MetaData(RpcMetadata::V3([0; METADATA_SIZE]))), None)
+            }
+            StreamProtocol::MetadataV4 => {
+                (Rpc::Response(RpcResponse::MetaData(RpcMetadata::V4([0; METADATA_V4_SIZE]))), None)
             }
             StreamProtocol::BeaconBlocksByRange => {
                 let mut reservation = rpc_in.reserve(len, true).ok_or(ErrorKind::FileTooLarge)?;
@@ -272,7 +277,7 @@ impl RpcReservation {
                 RpcRequest::StatusV2(s) => &mut s[self.offset..],
                 RpcRequest::Ping(p) => &mut p[self.offset..],
                 RpcRequest::Goodbye(g) => &mut g[self.offset..],
-                RpcRequest::MetaData => &mut [],
+                RpcRequest::MetaData | RpcRequest::MetaDataV4 => &mut [],
                 RpcRequest::BlocksByRange(b) => &mut b[self.offset..],
                 RpcRequest::BlockByRoot(_) => match &mut self.tcache {
                     Some(reservation) => reservation.remaining_buffer()?,
@@ -293,7 +298,8 @@ impl RpcReservation {
                 RpcResponse::StatusV1(s) => &mut s[self.offset..],
                 RpcResponse::StatusV2(s) => &mut s[self.offset..],
                 RpcResponse::Ping(p) => &mut p[self.offset..],
-                RpcResponse::MetaData(m) => &mut m[self.offset..],
+                RpcResponse::MetaData(RpcMetadata::V3(m)) => &mut m[self.offset..],
+                RpcResponse::MetaData(RpcMetadata::V4(m)) => &mut m[self.offset..],
                 RpcResponse::BeaconBlock { fork_digest, ssz: _ } |
                 RpcResponse::DataColumnSidecar { fork_digest, ssz: _ } |
                 RpcResponse::ExecutionPayloadEnvelope { fork_digest, ssz: _ } => {

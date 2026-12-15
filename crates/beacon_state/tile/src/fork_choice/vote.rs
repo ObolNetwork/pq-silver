@@ -1,8 +1,11 @@
 use flux_profiler::timed;
-use silver_beacon_state_data::{Epoch, Slot, validator_capacity};
+use silver_beacon_state_data::{B256, SLOTS_PER_EPOCH, Slot, ValidatorsView, validator_capacity};
 
-use super::{ForkChoice, ForkChoiceNode, PayloadStatus, vote_targets::VoteTargets};
-use crate::stf::VoteTarget;
+use super::{
+    ForkChoice, ForkChoiceNode, PayloadStatus, REORG_HEAD_WEIGHT_THRESHOLD,
+    vote_targets::VoteTargets,
+};
+use crate::stf::{BlockVote, EpochShuffling, VoteTarget};
 
 /// Each vote stores two small ids into `targets`, not the targets themselves.
 /// A vote is then 8 bytes, so a scan over all validators reads far less memory.
@@ -41,11 +44,12 @@ impl VoteTracker {
         silver_log::info!(capacity, "fork-choice vote tracker grew");
     }
 
-    pub fn record_votes(
+    fn record_votes(
         &mut self,
         target: &VoteTarget,
         validators: &[u32],
         validator_count: usize,
+        by_slot: bool,
     ) {
         self.ensure_validators(validator_count);
         if self.targets.needs_compaction() {
@@ -53,18 +57,33 @@ impl VoteTracker {
         }
         let id = self.targets.get_or_insert(target);
         for &validator in validators {
-            self.record_vote(id, target.target_epoch, validator, validator_count);
+            self.record_vote(id, target, validator, validator_count, by_slot);
         }
     }
 
-    fn record_vote(&mut self, id: u32, epoch: Epoch, validator: u32, validator_count: usize) {
+    fn record_vote(
+        &mut self,
+        id: u32,
+        target: &VoteTarget,
+        validator: u32,
+        validator_count: usize,
+        by_slot: bool,
+    ) {
         let validator_idx = validator as usize;
         if validator_idx >= validator_count || self.is_equivocating(validator_idx) {
             return;
         }
         let v = &mut self.votes[validator_idx];
-        if v.latest != 0 && epoch <= self.targets.get(v.latest).target_epoch {
-            return;
+        if v.latest != 0 {
+            let latest = self.targets.get(v.latest);
+            let newer = if by_slot {
+                target.attestation_slot > latest.attestation_slot
+            } else {
+                target.target_epoch > latest.target_epoch
+            };
+            if !newer {
+                return;
+            }
         }
         v.latest = id;
         self.dirty.push(validator);
@@ -140,6 +159,46 @@ fn add_vote_weight_changes(d: &mut WeightDelta, branch: PayloadStatus, v: i64) {
 }
 
 impl ForkChoice {
+    /// Called only for a boosted child whose previous-slot parent has an
+    /// early equivocation. Read the latest messages directly, since the
+    /// pending fold can change both the votes and their justified weights.
+    pub(crate) fn is_head_weak(
+        &self,
+        head: &ForkChoiceNode,
+        shuffling: &EpochShuffling<'_>,
+        core: &[u32],
+        validators: ValidatorsView<'_>,
+    ) -> bool {
+        let threshold = self.justified.committee_fraction(REORG_HEAD_WEIGHT_THRESHOLD);
+        let mut weight = 0;
+        for &index in core {
+            let i = index as usize;
+            let supports = if self.vote_tracker.is_equivocating(i) {
+                // The spec adds back even a slashed core equivocator, but
+                // only if assigned to one of the head slot's committees.
+                (0..shuffling.committees_per_slot)
+                    .any(|ci| shuffling.committee(head.slot, ci).contains(&index))
+            } else {
+                !validators.is_slashed(i) &&
+                    self.vote_tracker.votes.get(i).is_some_and(|v| {
+                        if v.latest == 0 {
+                            return false;
+                        }
+                        let target = self.vote_tracker.targets.get(v.latest);
+                        self.get_checkpoint_block(&target.block_root, head.slot) ==
+                            Some(head.block_root)
+                    })
+            };
+            if supports {
+                weight += validators.effective_balance(i);
+                if weight >= threshold {
+                    return false;
+                }
+            }
+        }
+        weight < threshold
+    }
+
     /// Fold vote/balance movement into `self.weight_deltas` (staged for
     /// `apply_score_changes`). Unapplied balance moves fold first, so a dirty
     /// vote visited afterwards finds its weight already carried and returns.
@@ -147,7 +206,7 @@ impl ForkChoice {
     pub(super) fn compute_weight_deltas(&mut self) {
         let Self { vote_tracker, lookup, nodes, justified, weight_deltas: deltas, .. } = self;
         let (applied_balances, balances, unapplied) = justified.pending_weight_update();
-        let validator_count = balances.len();
+        let validator_count = balances.len().max(applied_balances.len());
         vote_tracker.ensure_validators(validator_count);
         let VoteTracker { votes, dirty, targets, .. } = vote_tracker;
 
@@ -175,28 +234,105 @@ impl ForkChoice {
         // validators added since then carry no prior weight.
         for &vi in unapplied {
             let vi = vi as usize;
-            if vi < validator_count {
-                let applied_balance = applied_balances.get(vi).copied().unwrap_or(0);
-                apply(&mut votes[vi], applied_balance, balances[vi]);
-            }
+            let applied_balance = applied_balances.get(vi).copied().unwrap_or(0);
+            let balance = balances.get(vi).copied().unwrap_or(0);
+            apply(&mut votes[vi], applied_balance, balance);
         }
         for &vi in dirty.iter() {
             let vi = vi as usize;
-            if vi < validator_count {
-                apply(&mut votes[vi], balances[vi], balances[vi]);
+            if let Some(&balance) = balances.get(vi) {
+                apply(&mut votes[vi], balance, balance);
             }
         }
     }
 }
 
+enum BlockVoteStatus {
+    Ready,
+    AwaitingBlockOrPayload,
+    Invalid,
+}
+
 impl ForkChoice {
+    /// Spec `validate_on_attestation` for block votes. Preserve the earlier
+    /// forks' treatment of a vote for an unknown block.
+    fn block_vote_status(&self, vote: &BlockVote, pq: bool) -> BlockVoteStatus {
+        let target = &vote.target;
+        if pq &&
+            (target.target_epoch < self.pq_fork_epoch ||
+                target.target_epoch != target.attestation_slot / SLOTS_PER_EPOCH)
+        {
+            return BlockVoteStatus::Invalid;
+        }
+        let Some(idx) = self.find_node_idx(&target.block_root) else {
+            return if pq {
+                BlockVoteStatus::AwaitingBlockOrPayload
+            } else {
+                BlockVoteStatus::Ready
+            };
+        };
+        let node = &self.nodes[idx];
+        if node.slot > target.attestation_slot ||
+            (pq && target.payload_present && node.slot == target.attestation_slot) ||
+            self.checkpoint_block_of(idx, target.target_epoch * SLOTS_PER_EPOCH) !=
+                Some(vote.target_root)
+        {
+            return BlockVoteStatus::Invalid;
+        }
+        if pq && target.payload_present && !node.payload.verified {
+            return BlockVoteStatus::AwaitingBlockOrPayload;
+        }
+        BlockVoteStatus::Ready
+    }
+
+    pub fn is_consistent_vote(&self, vote: &BlockVote) -> bool {
+        matches!(self.block_vote_status(vote, self.pq_active()), BlockVoteStatus::Ready)
+    }
+
+    /// A valid block may include votes for a side branch its recipient has
+    /// yet to import. Leave the previous message in force until we can check
+    /// that branch's ancestry and, for a FULL vote, its payload.
+    pub(crate) fn record_pq_block_vote(
+        &mut self,
+        vote: &BlockVote,
+        validators: &[u32],
+        validator_count: usize,
+    ) {
+        let target = &vote.target;
+        match self.block_vote_status(vote, true) {
+            BlockVoteStatus::Ready => {
+                self.vote_tracker.record_votes(target, validators, validator_count, true);
+            }
+            BlockVoteStatus::AwaitingBlockOrPayload => {
+                if target.attestation_slot > self.finalized_checkpoint.epoch * SLOTS_PER_EPOCH {
+                    self.awaiting_blocks
+                        .entry(target.block_root)
+                        .or_default()
+                        .push((*vote, validator_count), validators);
+                }
+            }
+            BlockVoteStatus::Invalid => {}
+        }
+    }
+
+    pub(super) fn retry_block_votes(&mut self, root: &B256) {
+        if let Some(batch) = self.awaiting_blocks.remove(root) {
+            for ((vote, count), validators) in batch.iter() {
+                self.record_pq_block_vote(vote, validators, *count);
+            }
+        }
+    }
+
     pub fn record_votes(
         &mut self,
         target: &VoteTarget,
         validators: &[u32],
         validator_count: usize,
     ) {
-        self.vote_tracker.record_votes(target, validators, validator_count);
+        let pq = self.pq_active();
+        if !pq || target.target_epoch >= self.pq_fork_epoch {
+            self.vote_tracker.record_votes(target, validators, validator_count, pq);
+        }
     }
 
     pub fn mark_equivocating(&mut self, idx: usize) {
@@ -212,20 +348,30 @@ impl ForkChoice {
         validator_count: usize,
         current_slot: Slot,
     ) {
+        let pq = current_slot / SLOTS_PER_EPOCH >= self.pq_fork_epoch;
+        if pq && target.target_epoch < self.pq_fork_epoch {
+            return;
+        }
         if target.attestation_slot >= current_slot {
             self.pending_votes.push(target, validators);
         } else {
-            self.vote_tracker.record_votes(&target, validators, validator_count);
+            self.vote_tracker.record_votes(&target, validators, validator_count, pq);
         }
     }
 
     pub fn drain_pending_votes(&mut self, validator_count: usize, current_slot: Slot) {
+        // The tick drains before advancing store time. Check the incoming
+        // slot so votes deferred in the last Heze slot cannot slip through.
+        let pq = current_slot / SLOTS_PER_EPOCH >= self.pq_fork_epoch;
         let Self { vote_tracker, pending_votes, .. } = self;
         pending_votes.retain(|target, validators| {
+            if pq && target.target_epoch < self.pq_fork_epoch {
+                return false;
+            }
             if target.attestation_slot >= current_slot {
                 return true;
             }
-            vote_tracker.record_votes(target, validators, validator_count);
+            vote_tracker.record_votes(target, validators, validator_count, pq);
             false
         });
     }
@@ -256,6 +402,7 @@ mod tests {
                     &target(epoch, slot),
                     &[validator, validator + 32],
                     VALIDATORS as usize,
+                    false,
                 );
             }
         }
@@ -276,7 +423,7 @@ mod tests {
             payload_present: false,
         };
         tracker.mark_equivocating(200);
-        tracker.record_votes(&target, &[4, 199, 200], 201);
+        tracker.record_votes(&target, &[4, 199, 200], 201, false);
         assert!(tracker.votes.len() >= 201);
         assert!(tracker.is_equivocating(200), "equivocation past capacity was dropped");
         assert_eq!(tracker.dirty, [4, 199]);

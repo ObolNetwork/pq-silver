@@ -3,11 +3,12 @@
 use super::GossipTopic;
 use crate::{
     ForkName,
+    ssz_hash_pq::ExecutionRequestsPqView,
     ssz_view::{
-        BeaconBlockBodyPqView, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PROPOSER_SLASHING_PQ_SIZE,
-        PayloadAttestationMessagePqView, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE,
-        SignedBeaconBlockPqView, SignedExecutionPayloadBidPqView,
-        SignedExecutionPayloadEnvelopePqView,
+        BeaconBlockBodyPqView, ExecutionPayloadEnvelopeView, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
+        PROPOSER_SLASHING_PQ_SIZE, PayloadAttestationMessagePqView,
+        SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE, SignedBeaconBlockPqView,
+        SignedExecutionPayloadBidPqView, SignedExecutionPayloadEnvelopePqView,
     },
 };
 
@@ -31,12 +32,19 @@ impl GossipTopic {
                     .map_err(|_| "PQ block operation count exceeds limit");
             }
             Self::BeaconAttestation(_) => bytes.len() == SINGLE_ATT_PQ_SIZE,
-            Self::BeaconAggregateAndProof | Self::AttesterSlashing => {
-                self.check_variant_message(bytes)
-            }
+            Self::AttesterSlashing => self.check_variant_message(bytes),
             Self::ProposerSlashing => bytes.len() == PROPOSER_SLASHING_PQ_SIZE,
             Self::ExecutionPayloadBid => SignedExecutionPayloadBidPqView::check_canonical(bytes),
-            Self::ExecutionPayload => SignedExecutionPayloadEnvelopePqView::check_canonical(bytes),
+            Self::ExecutionPayload => {
+                if !SignedExecutionPayloadEnvelopePqView::check_canonical(bytes) {
+                    return Err("invalid PQ execution payload envelope");
+                }
+                let message = SignedExecutionPayloadEnvelopePqView::message(bytes);
+                return ExecutionRequestsPqView::check_counts(
+                    ExecutionPayloadEnvelopeView::execution_requests(message),
+                )
+                .map_err(|_| "PQ execution request count exceeds limit");
+            }
             Self::ProposerPreferences => bytes.len() == SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
             Self::PayloadAttestationMessage => {
                 let message: &[u8; PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE] =

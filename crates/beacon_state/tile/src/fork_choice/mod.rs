@@ -1,7 +1,8 @@
 use flux_profiler::timed;
+use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Checkpoint, Epoch, SLOTS_PER_EPOCH, Slot, StateId};
 
-use crate::stf::VoteBatch;
+use crate::stf::{BlockVote, VoteBatch};
 
 mod head;
 mod justified_balances;
@@ -33,10 +34,7 @@ pub(super) const ROOT: usize = 0;
 pub(super) const GENESIS_EPOCH: Epoch = 0;
 
 pub const PROPOSER_SCORE_BOOST_PERCENT: u64 = 40;
-
-fn proposer_boost_score(total_weight: u64) -> u64 {
-    (total_weight / SLOTS_PER_EPOCH) * PROPOSER_SCORE_BOOST_PERCENT / 100
-}
+const REORG_HEAD_WEIGHT_THRESHOLD: u64 = 20;
 
 #[derive(Default)]
 pub struct ForkChoice {
@@ -60,10 +58,14 @@ pub struct ForkChoice {
     /// Gossip votes for the current slot or later, folded once their slot has
     /// passed.
     pub(super) pending_votes: VoteBatch,
+    /// Signature-checked PQ block votes waiting for a head or its envelope.
+    /// Keep their FFG roots and the registry bound from the including block.
+    awaiting_blocks: FxHashMap<B256, VoteBatch<(BlockVote, usize)>>,
 
     pub justified: JustifiedBalances,
 
     pub(super) current_slot: Slot,
+    pq_fork_epoch: Epoch,
 
     /// `recompute_head` scratch, reused so the per-attestation path stays
     /// allocation-free once warm.
@@ -96,6 +98,7 @@ pub struct BlockImport {
     pub payload_verified: bool,
     pub is_gloas: bool,
     pub timely: bool,
+    pub ptc_timely: bool,
 }
 
 impl ForkChoice {
@@ -146,6 +149,7 @@ impl ForkChoice {
             },
             ptc: PtcVotes::default(),
             timely: true,
+            ptc_timely: true,
         });
         lookup.insert(finalized_block_root, 0);
 
@@ -162,11 +166,32 @@ impl ForkChoice {
             applied_boost_score: 0,
             vote_tracker: VoteTracker::with_capacity(capacity),
             pending_votes: VoteBatch::with_capacity(capacity / SLOTS_PER_EPOCH as usize),
+            awaiting_blocks: FxHashMap::default(),
             justified: JustifiedBalances::with_capacity(capacity),
             current_slot: finalized_slot,
+            pq_fork_epoch: Epoch::MAX,
             weight_deltas: Vec::with_capacity(FORK_CHOICE_NODES_HINT),
             head_moved: false,
         }
+    }
+
+    pub(crate) fn with_pq_fork_epoch(mut self, epoch: Epoch) -> Self {
+        self.pq_fork_epoch = epoch;
+        self
+    }
+
+    fn pq_active(&self) -> bool {
+        self.current_epoch() >= self.pq_fork_epoch
+    }
+
+    /// Spec `get_checkpoint_state`. Keep the original checkpoint in the
+    /// store, but key its balance snapshot and advanced state by the upgrade
+    /// epoch once the store has crossed PQ.
+    pub(crate) fn balance_checkpoint(&self, mut cp: Checkpoint) -> Checkpoint {
+        if self.pq_active() {
+            cp.epoch = cp.epoch.max(self.pq_fork_epoch);
+        }
+        cp
     }
 
     pub fn take_head_moved(&mut self) -> bool {
@@ -209,8 +234,10 @@ impl ForkChoice {
             },
             ptc: PtcVotes::default(),
             timely: b.timely,
+            ptc_timely: b.ptc_timely,
         });
         self.lookup.insert(b.block_root, node_idx);
+        self.retry_block_votes(&b.block_root);
         self.compute_pulled_up_tip(b.slot, b.unrealized_justified, b.unrealized_finalized);
 
         // Propagate best-child/best-descendant up to the root so find_head is
@@ -327,7 +354,7 @@ impl ForkChoice {
 
     pub fn set_proposer_boost(&mut self, root: B256) {
         self.proposer_boost_root = root;
-        self.proposer_boost_score = proposer_boost_score(self.justified.total_weight());
+        self.proposer_boost_score = self.justified.committee_fraction(PROPOSER_SCORE_BOOST_PERCENT);
         self.head_moved = true;
     }
 
@@ -357,6 +384,12 @@ impl ForkChoice {
 
     fn set_finalized(&mut self, cp: Checkpoint) {
         self.finalized_checkpoint = cp;
+        // No missing branch at or before the finalized slot can still enter
+        // the tree. Drop its votes with the rest of the finalized history.
+        self.awaiting_blocks.retain(|_, batch| {
+            batch.retain(|(vote, _), _| vote.target.attestation_slot > cp.epoch * SLOTS_PER_EPOCH);
+            batch.iter().next().is_some()
+        });
         // Parents precede children, so one forward pass sees each parent's
         // refreshed flag before its children.
         for i in 0..self.nodes.len() {

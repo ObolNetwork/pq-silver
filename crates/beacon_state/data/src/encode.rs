@@ -612,9 +612,9 @@ impl BeaconState {
         w_u32(w, offs[12])?;
         w_u32(w, offs[13])?;
         w_u32(w, offs[14])?;
-        // ptc_window (Vector[Vector[ValidatorIndex, PTC_SIZE], PTC_WINDOW_LEN])
-        for committee in epoch_base.ptc_window.committees().iter() {
-            for v in committee.iter() {
+        let window = &epoch_base.ptc_window;
+        for committee in window.committees() {
+            for v in &committee[..window.committee_size()] {
                 w_u64(w, *v)?;
             }
         }
@@ -833,6 +833,11 @@ mod tests {
         bs.immutable.pq_fork_version = cfg.pq_fork_version;
         let mut epoch = EpochStateFinalized::default();
         epoch.state.fork.current_version = version;
+        if version == cfg.pq_fork_version {
+            epoch.pq_tail.set(crate::pq_variant::AttestingSet { epoch: 1, ..Default::default() });
+            epoch.ptc_window =
+                crate::PtcWindow::new(crate::gloas::zeroed_ptc_window(), crate::PTC_SIZE_PQ);
+        }
         bs.epoch = EpochGroup::new(epoch);
         bs
     }

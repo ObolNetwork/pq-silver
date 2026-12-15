@@ -6,7 +6,7 @@ use super::common::{
 };
 use crate::{
     BeaconState, EpochStateFinalized, FinalizedBuilders, PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE,
-    PqRegistrationsGroup, Preregistrations, SlotStateFinalized, SpecConfig,
+    PTC_SIZE_PQ, PqRegistrationsGroup, Preregistrations, SlotStateFinalized, SpecConfig,
     gloas::{
         BUILDER_PENDING_PAYMENT_SSZ, BUILDER_PENDING_PAYMENTS_LEN,
         EXECUTION_PAYLOAD_AVAILABILITY_BYTES, PTC_WINDOW_LEN,
@@ -44,13 +44,15 @@ pub(crate) const G_PTC_WINDOW: usize = G_PAYLOAD_EXPECTED_WITHDRAWALS_OFF + OFFS
 pub(crate) const GLOAS_FIXED_PART: usize =
     G_PTC_WINDOW + PTC_WINDOW_LEN * PTC_SIZE * size_of::<u64>();
 
+const PQ_PTC_END: usize = G_PTC_WINDOW + PTC_WINDOW_LEN * PTC_SIZE_PQ * size_of::<u64>();
+
 /// Heze (EIP-8483) appends the offsets of its two registration lists after
 /// `ptc_window` and PQ does the same.
 pub(crate) const fn fixed_part_len(layout: StateLayout) -> usize {
     match layout {
         StateLayout::Fulu | StateLayout::Gloas => layout.at(GLOAS_FIXED_PART),
         StateLayout::Heze => layout.at(GLOAS_FIXED_PART) + 2 * OFFSET,
-        StateLayout::Pq => layout.at(GLOAS_FIXED_PART) + 2 * OFFSET + StateTail::FIXED_SIZE,
+        StateLayout::Pq => layout.at(PQ_PTC_END) + 2 * OFFSET + StateTail::FIXED_SIZE,
     }
 }
 
@@ -152,7 +154,7 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
     };
     let [validator_preregistrations, builder_preregistrations] = match layout {
         StateLayout::Pq => {
-            let at = layout.at(GLOAS_FIXED_PART);
+            let at = layout.at(PQ_PTC_END);
             [at, at + OFFSET].map(|at| u32_le(ssz, at) as usize)
         }
         StateLayout::Fulu | StateLayout::Gloas | StateLayout::Heze => [ssz.len(); 2],

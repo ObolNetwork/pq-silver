@@ -5,10 +5,13 @@ use crate::{
         mix_in_length,
     },
     progressive::active_fields,
-    ssz_hash_gloas::RequestCountOutOfBounds,
+    ssz_hash_gloas::{ExecutionRequestsView, RequestCountOutOfBounds},
     ssz_view::{
-        BUILDER_PREREGISTRATION_REQUEST_SIZE, VALIDATOR_PREREGISTRATION_REQUEST_SIZE,
-        VOLUNTARY_EXIT_REQUEST_SIZE, VoluntaryExitRequestView, XMSS_PUBKEY_SIZE,
+        BUILDER_PQ_REGISTRATION_REQUEST_SIZE, BUILDER_PREREGISTRATION_REQUEST_SIZE,
+        ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE, ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
+        VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, VALIDATOR_PREREGISTRATION_REQUEST_SIZE,
+        VOLUNTARY_EXIT_REQUEST_SIZE, VoluntaryExitRequestView, WITHDRAWAL_REQUEST_SIZE,
+        XMSS_PUBKEY_SIZE,
     },
 };
 
@@ -107,12 +110,43 @@ fn execution_requests_include_registrations() {
 }
 
 #[test]
-fn pre_fork_root_commits_to_the_seven_heze_lists() {
-    use crate::{
-        ssz_hash_gloas::ExecutionRequestsView, ssz_view::VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
-    };
+fn registration_widths_and_counts_follow_the_request_fork() {
+    fn requests<const N: usize>(i: usize, len: usize) -> Vec<u8> {
+        let mut lists: [Vec<u8>; N] = std::array::from_fn(|_| Vec::new());
+        lists[i] = vec![0; len];
+        execution_requests(lists)
+    }
+
+    for (i, heze, orbit, kind) in [
+        (
+            5,
+            VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
+            ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
+            "validator_pq_registration",
+        ),
+        (
+            6,
+            BUILDER_PQ_REGISTRATION_REQUEST_SIZE,
+            ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE,
+            "builder_pq_registration",
+        ),
+    ] {
+        assert!(ExecutionRequestsView::check_canonical(&requests::<7>(i, heze)));
+        assert!(!ExecutionRequestsPqView::check_canonical(&requests::<10>(i, heze)));
+        assert!(!ExecutionRequestsView::check_canonical(&requests::<7>(i, orbit)));
+        assert!(ExecutionRequestsPqView::check_canonical(&requests::<10>(i, orbit)));
+        assert_eq!(ExecutionRequestsPqView::check_counts(&requests::<10>(i, 1024 * orbit)), Ok(()));
+        assert_eq!(
+            ExecutionRequestsPqView::check_counts(&requests::<10>(i, 1025 * orbit)),
+            Err(RequestCountOutOfBounds { kind, count: 1025, max: 1024 })
+        );
+    }
+}
+
+#[test]
+fn pre_fork_root_matches_heze_when_registrations_are_empty() {
     let mut lists: [Vec<u8>; 10] = Default::default();
-    lists[5] = pattern(VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, 11);
+    lists[1] = pattern(WITHDRAWAL_REQUEST_SIZE, 11);
     let heze = execution_requests::<7>(std::array::from_fn(|i| lists[i].clone()));
     lists[9] = pattern(VOLUNTARY_EXIT_REQUEST_SIZE, 12);
     let pq = execution_requests(lists);

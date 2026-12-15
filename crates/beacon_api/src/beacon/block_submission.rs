@@ -9,7 +9,10 @@ use silver_common::{
     block_contents::SignedBlockContents,
     routes,
     ssz_hash::HashedBody,
-    ssz_view::{ExecutionPayloadHeaderFuluView, SignedBeaconBlockPqView, SignedBeaconBlockView},
+    ssz_view::{
+        AttestationPqView, BeaconBlockBodyPqView, ExecutionPayloadHeaderFuluView,
+        SignedBeaconBlockPqView, SignedBeaconBlockView, variable_list_items,
+    },
     typed,
 };
 
@@ -21,13 +24,13 @@ use crate::{
 };
 
 pub(crate) fn post_block_v2(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
-    if !req.body_is_ssz() {
-        return resp.error(415, "only application/octet-stream bodies are read");
-    }
     let Some(validation) = requested_validation(req) else {
         return resp.error(400, "invalid broadcast_validation");
     };
-    let body = req.body;
+    let Some(bytes) = super::pq_json::publication(req, resp, super::pq_json::block) else {
+        return;
+    };
+    let body = bytes.as_ref();
     if req.eth_consensus_version != Some(ForkName::Pq) {
         // Gloas blocks are posted bare, Fulu blocks as `SignedBlockContents`; the
         // leading offset (100 or 12) tells the two apart.
@@ -78,10 +81,19 @@ pub(crate) fn post_block_v2(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response
     if ctx.spec.fork_at_slot(slot) != ForkName::Pq {
         return resp.error(400, "PQ block slot precedes the PQ fork");
     }
-    let Ok(offsets) = BodyOffsets::validated(SignedBeaconBlockPqView::body(body), BodyFork::Pq)
-    else {
+    let block_body = SignedBeaconBlockPqView::body(body);
+    let Ok(offsets) = BodyOffsets::validated(block_body, BodyFork::Pq) else {
         return resp.error(400, "invalid block body");
     };
+    if !variable_list_items(BeaconBlockBodyPqView::attester_slashings(block_body))
+        .all(super::operations::valid_slashing_indices) ||
+        !variable_list_items(BeaconBlockBodyPqView::attestations(block_body)).all(|vote| {
+            let signatures = AttestationPqView::signatures(vote);
+            !signatures.is_empty() && signatures.len() == AttestationPqView::signature_count(vote)
+        })
+    {
+        return resp.error(400, "expected one signature per participating validator");
+    }
     let verified = match verify_xmss_proposer_signature(ctx, body, &offsets) {
         Ok(verified) => verified,
         Err(message) => return resp.error(400, message),
@@ -242,8 +254,9 @@ pub(crate) mod tests {
         BroadcastValidation, GossipTopic, TCache, TCacheId, TCacheProducer, TCacheTable, TProducer,
         TReadMode,
         ssz_view::{
-            BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_FIXED, EXECUTION_PAYLOAD_HEADER_FIXED,
-            SIGNED_PQ_FIXED,
+            BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_FIXED, COMMITTEE_BITS_SIZE,
+            EXECUTION_PAYLOAD_HEADER_FIXED, MAX_ATTESTATION_SIGNATURES_PER_BLOCK, SIGNED_PQ_FIXED,
+            VRF_NODE_SIZE, VRF_TREE_DEPTH, XMSS_PUBKEY_SIZE,
         },
         test_util::{SynthBid, SynthBlock},
     };
@@ -251,9 +264,13 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{
-        http::router::{Outcome, SSZ_MEDIA_TYPE},
+        beacon::{operations::tests::attester_slashing, pq_json},
+        http::{
+            json::{Json, ReadFlags},
+            router::{Outcome, SSZ_MEDIA_TYPE},
+        },
         submission::tests::{SLOT, ctx, pq_ctx, validator_signature, xmss_signature},
-        testing::{dispatch, dispatch_into, posting, status_code, submissions},
+        testing::{body, dispatch, dispatch_into, posting, status_code, submissions},
     };
 
     const PATH: &str = "/eth/v2/beacon/blocks";
@@ -299,6 +316,115 @@ pub(crate) mod tests {
         );
         block[4..4 + signature.len()].copy_from_slice(&signature);
         block
+    }
+
+    fn signed_json(block: &[u8]) -> serde_json::Value {
+        let mut out = Vec::new();
+        let flags = ReadFlags { execution_optimistic: false, finalized: false };
+        Json::new(&mut out).signed_beacon_block_pq("pq", flags, block);
+        serde_json::from_slice::<serde_json::Value>(&out).unwrap()["data"].take()
+    }
+
+    pub(crate) fn pq_orbit_block() -> (Vec<u8>, serde_json::Value) {
+        let mut signed = signed_json(&pq_block());
+        let body = &mut signed["message"]["body"];
+        let slashing = attester_slashing();
+        let vote = &slashing["attestation_1"];
+        body["attestations"] = serde_json::json!([{
+            "aggregation_bits": "0x07",
+            "data": vote["data"],
+            "signature": [vote["signature"][0], vote["signature"][1]],
+            "committee_bits": format!("0x01{}", "00".repeat(COMMITTEE_BITS_SIZE - 1)),
+        }]);
+        body["attester_slashings"] = serde_json::json!([slashing]);
+        body["randao_reveal"][VRF_TREE_DEPTH] = format!("0x{}", "cd".repeat(VRF_NODE_SIZE)).into();
+        body["parent_execution_requests"]["validator_pq_registrations"] = serde_json::json!([{
+            "source_address": format!("0x{}", "11".repeat(20)),
+            "validator_pubkey": format!("0x{}", "22".repeat(48)),
+            "pq_data": format!("0x{}", "33".repeat(80)),
+        }]);
+        body["parent_execution_requests"]["builder_pq_registrations"] = serde_json::json!([{
+            "source_address": format!("0x{}", "44".repeat(20)),
+            "builder_pubkey": format!("0x{}", "55".repeat(48)),
+            "pq_data": format!("0x{}", "66".repeat(40)),
+        }]);
+        body["parent_execution_requests"]["validator_preregistrations"] = serde_json::json!([{
+            "pubkey": format!("0x{}", "ab".repeat(XMSS_PUBKEY_SIZE)),
+            "withdrawal_credentials": format!("0x{}", "55".repeat(32)),
+            "vrf_root": format!("0x{}", "ef".repeat(VRF_NODE_SIZE)),
+        }]);
+        let mut ssz = pq_json::block(signed.to_string().as_bytes()).unwrap();
+        GossipTopic::BeaconBlock.check_pq_signed_message(&ssz).unwrap();
+        let signature =
+            xmss_signature(bls::DOMAIN_BEACON_PROPOSER, &silver_common::block_root_pq(&ssz), 18);
+        ssz[4..SIGNED_PQ_FIXED].copy_from_slice(&signature);
+        signed["signature"] = format!("0x{}", hex::encode(signature)).into();
+        (ssz, signed)
+    }
+
+    #[test]
+    fn pq_orbit_block_preserves_signatures_vrf_and_requests_through_publication() {
+        let ctx = pq_ctx();
+        let (ssz, mut signed) = pq_orbit_block();
+        assert_eq!(signed_json(&ssz), signed);
+        let mut submissions = submissions();
+        let mut post = |value: &serde_json::Value| {
+            let json = value.to_string();
+            let req = ParsedRequest { eth_consensus_version: Some("pq"), ..posting(PATH, &json) };
+            dispatch_into(&ctx, &req, &mut submissions)
+        };
+        let Outcome::AwaitingVerdicts(submission) = post(&signed).0 else {
+            panic!("valid PQ JSON waits for block validation")
+        };
+        let mut short = signed.clone();
+        short["message"]["body"]["randao_reveal"].as_array_mut().unwrap().pop();
+        assert_eq!(status_code(&post(&short).1), "400");
+        let mut missing = signed.clone();
+        missing["message"]["body"]["attestations"][0]["signature"].as_array_mut().unwrap().pop();
+        let response = post(&missing).1;
+        assert_eq!(status_code(&response), "400");
+        let error: serde_json::Value = serde_json::from_slice(body(&response)).unwrap();
+        assert_eq!(error["message"], "expected one signature per participating validator");
+        signed["message"]["body"]["attestations"][0]["signature"][0] = "0x11".into();
+        assert_eq!(status_code(&post(&signed).1), "400");
+        assert_eq!(submissions.read_buffer(submission.accepted[0].ssz).unwrap(), ssz);
+    }
+
+    #[test]
+    fn pq_orbit_block_signature_budget_includes_both_sides_of_a_slashing() {
+        let ctx = pq_ctx();
+        let (_, mut signed) = pq_orbit_block();
+        let mut producer = TCache::producer(TCacheId::BoundaryProcessing, 1 << 23);
+        // The fixture's two indexed attestations contain three and one signatures.
+        let remaining = MAX_ATTESTATION_SIGNATURES_PER_BLOCK - 4;
+        for count in [remaining, remaining + 1] {
+            let vote = &mut signed["message"]["body"]["attestations"][0];
+            let mut bits = vec![0xff; count / 8];
+            bits.push(((1u16 << (count % 8 + 1)) - 1) as u8);
+            vote["aggregation_bits"] = format!("0x{}", hex::encode(bits)).into();
+            vote["signature"] = vec![vote["signature"][0].clone(); count].into();
+            if count == remaining {
+                let ssz = pq_json::block(signed.to_string().as_bytes()).unwrap();
+                let signature = xmss_signature(
+                    bls::DOMAIN_BEACON_PROPOSER,
+                    &silver_common::block_root_pq(&ssz),
+                    19,
+                );
+                signed["signature"] = format!("0x{}", hex::encode(signature)).into();
+            }
+            let json = signed.to_string();
+            let req = ParsedRequest { eth_consensus_version: Some("pq"), ..posting(PATH, &json) };
+            let (outcome, response) = dispatch_into(&ctx, &req, &mut producer);
+            if count == remaining {
+                let Outcome::AwaitingVerdicts(submission) = outcome else { panic!("at the cap") };
+                let ssz = producer.read_buffer(submission.accepted[0].ssz).unwrap();
+                assert_eq!(signed_json(ssz), signed);
+            } else {
+                assert_eq!(status_code(&response), "400");
+                let error: serde_json::Value = serde_json::from_slice(body(&response)).unwrap();
+                assert_eq!(error["message"], "PQ block operation count exceeds limit");
+            }
+        }
     }
 
     #[test]

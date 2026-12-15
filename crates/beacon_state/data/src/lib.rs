@@ -40,6 +40,10 @@ pub use preregistrations::{
     ValidatorPreregistration,
 };
 pub use silver_chain_spec::{BlobParameters, ForkName, ScheduledGasLimit, SpecConfig};
+pub use silver_preset::pq_variant::{
+    MAX_ATTESTATION_SIGNATURES_PER_BLOCK, MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
+    MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK, PTC_SIZE_PQ,
+};
 pub use silver_ssz::body_offsets::{BlockBodyError, BodyFork, BodyOffsets, OperationKind, Payload};
 pub(crate) use silver_ssz::{merkle, progressive};
 pub use slot_state::{

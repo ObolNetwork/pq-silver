@@ -12,14 +12,20 @@ impl CheckpointState {
         Self::Trusted(Self::decompose(ssz, spec, pubkeys))
     }
 
+    pub fn downloaded(ssz: &[u8], spec: &SpecConfig, block_root: B256) -> Self {
+        let state = Self::decompose(ssz, spec, &[]);
+        Self::from_downloaded_state(state, block_root).expect("invalid downloaded checkpoint")
+    }
+
     /// `latest_block_header.state_root` stays zero until the next slot fills
     /// it in. Zero means this is the block's own post-state, so the anchor
     /// root covers these bytes. A filled root covers an earlier state instead.
-    pub fn downloaded(ssz: &[u8], spec: &SpecConfig, block_root: B256) -> Self {
-        let state = Self::decompose(ssz, spec, &[]);
+    pub fn from_downloaded_state(state: BeaconState, block_root: B256) -> std::io::Result<Self> {
         let header = state.slot_states.finalized_view().state().latest_block_header;
-        assert_eq!(header.state_root, [0; 32], "downloaded state is advanced past its block");
-        Self::Downloaded { state, block_root }
+        if header.state_root != [0; 32] {
+            return Err(std::io::Error::other("downloaded state is advanced past its block"));
+        }
+        Ok(Self::Downloaded { state, block_root })
     }
 
     pub fn state(&self) -> &BeaconState {

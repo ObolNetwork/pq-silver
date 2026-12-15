@@ -54,6 +54,14 @@ impl DataRound {
         self.stage = Stage::Fetching(id);
     }
 
+    /// Discard a fetch made under invalidated duties. A round already
+    /// sent for signing must never request a second vote.
+    pub fn discard_stale_fetch(&mut self, still_assigned: impl FnOnce(u64) -> bool) {
+        if matches!(self.stage, Stage::Fetching(_)) && !still_assigned(self.slot) {
+            self.stage = Stage::Due;
+        }
+    }
+
     /// When `id` is this round's fetch, keeps the served JSON and hands the
     /// data to `sign`.
     pub fn on_data<V>(

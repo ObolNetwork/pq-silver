@@ -1,25 +1,10 @@
-use std::io::{self, Write};
-
 pub use silver_crypto_simd::xmss::LANES;
-use silver_crypto_simd::xmss::{Item, keccak::keccak256, leaf_index, verify, verify_batch};
+use silver_crypto_simd::xmss::{Item, leaf_index, verify, verify_batch};
 use silver_ssz::ssz_view::{
-    VRF_NODE_SIZE, VRFNode, VRFProof, XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey,
-    padded_signing_root,
+    VRF_NODE_SIZE, VRFNode, VRFProof, XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE, padded_signing_root,
 };
 
-use crate::{
-    B256, DecomposeError, MIN_ATTESTATION_INCLUSION_DELAY,
-    pq::vrf_secret,
-    types::{BLSPubkey, Slot},
-    xmss::SignatureCheck,
-};
-
-pub(crate) fn legacy_hash(pubkey: &BLSPubkey, domain: u8) -> XMSSPubkey {
-    let mut preimage = [0; 48 + 1];
-    preimage[..48].copy_from_slice(pubkey);
-    preimage[48] = domain;
-    keccak256(&preimage)
-}
+use crate::{MIN_ATTESTATION_INCLUSION_DELAY, types::Slot, xmss::SignatureCheck};
 
 impl SignatureCheck<'_> {
     const NEVER_VALID: Self = Self {
@@ -53,80 +38,42 @@ impl SignatureCheck<'_> {
         }
         debug_assert!(checks.next().is_none());
     }
-}
-const VRF_LEAF_DOMAIN: &[u8; 8] = b"VRF_LEAF";
 
-/// Spec `compute_vrf_leaf`.
-fn vrf_leaf(secret: &VRFNode, index: Slot) -> VRFNode {
-    const SECRET_AT: usize = VRF_LEAF_DOMAIN.len();
-    const INDEX_AT: usize = SECRET_AT + VRF_NODE_SIZE;
-    let mut preimage = [0; INDEX_AT + 8];
-    preimage[..SECRET_AT].copy_from_slice(VRF_LEAF_DOMAIN);
-    preimage[SECRET_AT..INDEX_AT].copy_from_slice(secret);
-    preimage[INDEX_AT..].copy_from_slice(&index.to_le_bytes());
-    keccak256(&preimage)
-}
-
-impl SignatureCheck<'_> {
-    /// Spec `is_valid_vrf_proof`: `proof` reveals the secret that leaf `slot`
-    /// of the tree under `vrf_root` commits to. The leaf commits to the
-    /// whole slot; only its low `VRF_TREE_DEPTH` bits choose the path.
+    /// The SSZ vector stores the secret followed by 32 siblings. The leaf
+    /// commits to all 64 slot bits, even though only 32 select the path.
     pub fn is_valid_vrf_proof(proof: &VRFProof, slot: Slot, vrf_root: &VRFNode) -> bool {
-        let mut node = vrf_leaf(vrf_secret(proof), slot);
-        let mut pair = [0; 2 * VRF_NODE_SIZE];
-        for (height, sibling) in proof[VRF_NODE_SIZE..].as_chunks().0.iter().enumerate() {
-            let (left, right) =
-                if (slot >> height) & 1 == 1 { (sibling, &node) } else { (&node, sibling) };
-            pair[..VRF_NODE_SIZE].copy_from_slice(left);
-            pair[VRF_NODE_SIZE..].copy_from_slice(right);
-            node = keccak256(&pair);
-        }
-        node == *vrf_root
+        const _: () = assert!(size_of::<VRFProof>() == size_of::<lean_vrf::VrfProof>());
+        let nodes = proof.as_chunks::<VRF_NODE_SIZE>().0;
+        lean_vrf::verify_vrf_proof(vrf_root, slot, nodes.try_into().unwrap())
     }
 }
 
 pub use silver_preset::pq_variant::PQ_FORK_VERSION;
 pub const MIN_ATTESTATION_INCLUSION_DELAY_PQ: Slot = MIN_ATTESTATION_INCLUSION_DELAY;
 
-#[derive(Clone, Default)]
-pub struct StateTail {}
-
-impl StateTail {
-    pub const WIDTH: usize = 50;
-    pub const GAPS: &'static [usize] = &[8, 9, 10, 22, 23, 28, 46, 47];
-    pub const ROOT_COUNT: usize = Self::WIDTH - Self::GAPS.len() - 42;
-    pub(crate) const FIXED_SIZE: usize = 0;
-
-    pub(crate) fn variable_start(ssz: &[u8], _fixed_at: usize) -> usize {
-        ssz.len()
-    }
-
-    pub(crate) fn decode(
-        _ssz: &[u8],
-        _fixed_at: usize,
-        _variable_at: usize,
-    ) -> Result<Self, DecomposeError> {
-        Ok(Self::default())
-    }
-
-    pub(crate) fn variable_len(&self) -> usize {
-        0
-    }
-
-    pub(crate) fn write_fixed(&self, w: &mut impl Write, _offset: u32) -> io::Result<()> {
-        w.write_all(&[])
-    }
-
-    pub(crate) fn write_variable(&self, w: &mut impl Write) -> io::Result<()> {
-        w.write_all(&[])
-    }
-
-    pub fn roots(&self) -> [B256; Self::ROOT_COUNT] {
-        []
-    }
-}
+mod attesting_sets;
+pub use attesting_sets::{AttestingSet, StateTail};
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_signing {
-    pub use silver_crypto_simd::xmss::{BottomTree, SecretKey, keccak::keccak256};
+    use lean_xmss::LeanXmssExpandedSecretKey;
+    use silver_ssz::ssz_view::{XMSSPubkey, XMSSSignature, padded_signing_root};
+
+    /// Pruned keys for local test duties, including API fixtures around epoch
+    /// 300.
+    pub struct SecretKey(LeanXmssExpandedSecretKey);
+
+    impl SecretKey {
+        pub fn new(seed: &[u8; 32]) -> Self {
+            Self(LeanXmssExpandedSecretKey::pruned(seed, 0..=511).unwrap())
+        }
+
+        pub fn public_key(&self) -> XMSSPubkey {
+            self.0.public_key().to_bytes()
+        }
+
+        pub fn sign(&self, root: &[u8; 32], index: u32) -> XMSSSignature {
+            lean_xmss::sign(&self.0, &padded_signing_root(root), index).to_bytes()
+        }
+    }
 }

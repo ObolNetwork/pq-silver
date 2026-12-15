@@ -6,8 +6,8 @@ use crate::{
     ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ,
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_BODY_HEZE_FIXED, BEACON_BLOCK_FIXED,
-        EXECUTION_PAYLOAD_BID_MIN, EXECUTION_PAYLOAD_FIXED, SIGNED_BLS_FIXED, SIGNED_PQ_FIXED,
-        VRF_PROOF_SIZE,
+        BeaconBlockBodyFuluView, BeaconBlockBodyHezeView, EXECUTION_PAYLOAD_BID_MIN,
+        EXECUTION_PAYLOAD_FIXED, SIGNED_BLS_FIXED, SIGNED_PQ_FIXED, VRF_PROOF_SIZE,
     },
 };
 
@@ -50,6 +50,11 @@ impl SynthBid {
 
     pub fn builder_index(mut self, index: u64) -> Self {
         self.0[156..164].copy_from_slice(&index.to_le_bytes());
+        self
+    }
+
+    pub fn execution_requests_root(mut self, root: B256) -> Self {
+        self.0[192..224].copy_from_slice(&root);
         self
     }
 
@@ -124,13 +129,14 @@ fn fulu_body(commitments: &[u8]) -> Vec<u8> {
     let payload_end = FIXED + EXECUTION_PAYLOAD_FIXED;
     let requests_at = payload_end + commitments.len();
     let mut body = vec![0u8; requests_at];
-    for at in [200usize, 204, 208, 212, 216, 380] {
+    let offsets = BeaconBlockBodyFuluView::VARIABLE_OFFSETS;
+    for &at in &offsets[..6] {
         write_offset(&mut body, at, FIXED);
     }
-    for at in [384usize, 388] {
+    for &at in &offsets[6..8] {
         write_offset(&mut body, at, payload_end);
     }
-    write_offset(&mut body, 392, requests_at);
+    write_offset(&mut body, offsets[8], requests_at);
     for at in [436usize, 504, 508] {
         write_offset(&mut body, FIXED + at, EXECUTION_PAYLOAD_FIXED);
     }
@@ -145,10 +151,12 @@ fn gloas_body(bid: SynthBid) -> Vec<u8> {
     let signed_bid = bid.signed(SIGNED_BLS_FIXED);
     let mut body = vec![0u8; FIXED + signed_bid.len()];
     let bid_end = body.len();
-    for at in [200usize, 204, 208, 212, 216, 380, 384] {
+    // Gloas reuses Fulu's fixed part, including the preset-sized sync aggregate.
+    let offsets = BeaconBlockBodyFuluView::VARIABLE_OFFSETS;
+    for &at in &offsets[..7] {
         write_offset(&mut body, at, FIXED);
     }
-    for at in [388usize, 392] {
+    for &at in &offsets[7..] {
         write_offset(&mut body, at, bid_end);
     }
     body[FIXED..].copy_from_slice(&signed_bid);
@@ -161,10 +169,11 @@ fn heze_body(bid: SynthBid) -> Vec<u8> {
     let signed_bid = bid.signed(SIGNED_BLS_FIXED);
     let mut body = vec![0u8; FIXED + signed_bid.len()];
     let bid_end = body.len();
-    for at in [128usize, 132, 136, 140, 304, 308] {
+    let offsets = BeaconBlockBodyHezeView::VARIABLE_OFFSETS;
+    for &at in &offsets[..6] {
         write_offset(&mut body, at, FIXED);
     }
-    for at in [312usize, 316] {
+    for &at in &offsets[6..] {
         write_offset(&mut body, at, bid_end);
     }
     body[FIXED..].copy_from_slice(&signed_bid);

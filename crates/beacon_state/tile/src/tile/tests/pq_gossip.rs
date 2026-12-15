@@ -1,6 +1,6 @@
 use silver_beacon_state_data::{
     BUILDER_INDEX_SELF_BUILD, EpochState, FinalizedValidators, Fork, HashFormat, ValidatorsGroup,
-    pq::PQ_FORK_VERSION, pq_variant::test_signing::SecretKey, xmss::SignatureCheck,
+    pq_variant::test_signing::SecretKey, xmss::SignatureCheck,
 };
 use silver_common::{
     ClObjectKind, ForkName, GossipDomain, compute_subnet_for_attestation,
@@ -12,7 +12,7 @@ use silver_common::{
         SINGLE_ATT_PQ_SIZE, VRF_NODE_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey,
     },
 };
-use silver_slashing::Selection;
+use silver_slashing::{DoubleProposals, Selection, SignedHeader};
 use silver_ssz::ssz_view::SingleAttestationPqView;
 
 use super::*;
@@ -23,8 +23,9 @@ fn pq_spec() -> SpecConfig {
     SpecConfig {
         fulu_fork_epoch: 0,
         gloas_fork_epoch: 0,
+        heze_fork_epoch: 0,
         pq_fork_epoch: 0,
-        ..SpecConfig::mainnet()
+        ..SpecConfig::reference()
     }
 }
 
@@ -50,8 +51,8 @@ fn pq_tile(
     let checkpoint = Checkpoint { epoch: 0, root: ANCHOR_ROOT };
     let epoch_base = EpochStateFinalized::from_state(EpochState {
         fork: Fork {
-            previous_version: PQ_FORK_VERSION,
-            current_version: PQ_FORK_VERSION,
+            previous_version: tile.spec.pq_fork_version,
+            current_version: tile.spec.pq_fork_version,
             epoch: 0,
         },
         current_justified_checkpoint: checkpoint,
@@ -60,6 +61,8 @@ fn pq_tile(
     });
     let (_, seeds) = build_seed_finalized(VALIDATORS, false);
     let mut state = BeaconState::for_test(epoch_base, &seeds, slot);
+    state.immutable.pq_fork_version = tile.spec.pq_fork_version;
+    state.immutable.pq_fork_epoch = tile.spec.pq_fork_epoch;
     state.validators = ValidatorsGroup::new(
         FinalizedValidators::try_new_xmss(&xmss_validator(pubkey).repeat(VALIDATORS)).unwrap(),
         HashFormat::Progressive,
@@ -80,7 +83,7 @@ fn pq_gossip_msg(
 }
 
 fn domain(domain_type: u32) -> B256 {
-    bls::compute_domain(domain_type, PQ_FORK_VERSION, &[0; 32])
+    bls::compute_domain(domain_type, pq_spec().pq_fork_version, &[0; 32])
 }
 
 fn gossip_verdicts(adapter: &mut SpineAdapter<SilverSpine>) -> (usize, usize) {
@@ -106,15 +109,10 @@ fn preferences_are_accepted_only_with_valid_signatures() {
     let domain = domain(bls::DOMAIN_PROPOSER_PREFERENCES);
     let check = SignatureCheck::proposer_preferences(&signed, &pubkey, &domain);
     let signing_root = check.signing_root;
-    let bottom = key.bottom_tree(0);
     for (leaf, accepted) in [(1, false), (9, true)] {
         let mut signing_root = signing_root;
         signing_root[0] ^= u8::from(!accepted);
-        signed[PROPOSER_PREFERENCES_SIZE..].copy_from_slice(&key.sign(
-            &bottom,
-            &signing_root,
-            leaf as u32,
-        ));
+        signed[PROPOSER_PREFERENCES_SIZE..].copy_from_slice(&key.sign(&signing_root, leaf as u32));
         let msg = pq_gossip_msg(&tile, &mut gossip, &signed, GossipTopic::ProposerPreferences);
         tile.handle_gossip(msg.ssz, msg, true, &mut adapter.producers);
 
@@ -145,8 +143,7 @@ fn signed_attestation(
         &domain(bls::DOMAIN_BEACON_ATTESTER),
     );
     let leaf = leaf_epoch;
-    let bottom = key.bottom_tree((leaf >> 16) as u32);
-    buf[144..].copy_from_slice(&key.sign(&bottom, &signing_root, leaf as u32));
+    buf[144..].copy_from_slice(&key.sign(&signing_root, leaf as u32));
 
     let view = tile.state.read_view(tile.canonical_state_id());
     let mut indices = Vec::new();
@@ -164,7 +161,7 @@ fn signed_attestation(
 fn batched_votes_accept_different_leaves() {
     let key = SecretKey::new(&[7; 32]);
     let pubkey = key.public_key();
-    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&pubkey, 0, 31);
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&pubkey, 0, SLOTS_PER_EPOCH - 1);
     adapter.consume(|_: PeerEvent, _| {});
     let root = tile.head_block_root();
     assert_eq!(root, ANCHOR_ROOT);
@@ -186,7 +183,8 @@ fn batched_votes_accept_different_leaves() {
 #[test]
 fn accepted_local_vote_is_announced_with_its_slot_and_block() {
     let key = SecretKey::new(&[7; 32]);
-    let (mut tile, mut gossip, mut spine, mut adapter) = pq_tile(&key.public_key(), 0, 31);
+    let (mut tile, mut gossip, mut spine, mut adapter) =
+        pq_tile(&key.public_key(), 0, SLOTS_PER_EPOCH - 1);
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     sink.consume(|_: BeaconStateEvent, _| {});
     let root = tile.head_block_root();
@@ -218,13 +216,15 @@ fn accepted_local_vote_is_announced_with_its_slot_and_block() {
 #[test]
 fn vote_past_half_of_its_slot_is_reported_late_for_its_peer() {
     let key = SecretKey::new(&[7; 32]);
+    let slot_ms = pq_spec().slot_duration_ms();
     let late_events = |ms_into_slot: u64, local: bool| {
-        let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&key.public_key(), 0, 31);
+        let (mut tile, mut gossip, _spine, mut adapter) =
+            pq_tile(&key.public_key(), 0, SLOTS_PER_EPOCH - 1);
         adapter.consume(|_: PeerEvent, _| {});
         let root = tile.head_block_root();
         let (bytes, subnet) = signed_attestation(&tile, &key, 0, 0, root);
         let slot = SingleAttestationPqView::data(&bytes).slot();
-        tile.ticker.set_since_genesis_ms(slot * 12_000 + ms_into_slot);
+        tile.ticker.set_since_genesis_ms(slot * slot_ms + ms_into_slot);
         let mut msg =
             pq_gossip_msg(&tile, &mut gossip, &bytes, GossipTopic::BeaconAttestation(subnet));
         if local {
@@ -241,16 +241,17 @@ fn vote_past_half_of_its_slot_is_reported_late_for_its_peer() {
         });
         late
     };
-    assert!(late_events(6_000, false).is_empty(), "half a slot in is still on time");
-    assert_eq!(late_events(6_001, false), [true]);
-    assert!(late_events(6_001, true).is_empty(), "a local vote");
+    let half_slot = slot_ms / 2;
+    assert!(late_events(half_slot, false).is_empty(), "half a slot in is still on time");
+    assert_eq!(late_events(half_slot + 1, false), [true]);
+    assert!(late_events(half_slot + 1, true).is_empty(), "a local vote");
 }
 
 #[test]
 fn payload_attestation_is_accepted_only_with_a_valid_signature() {
     let key = SecretKey::new(&[7; 32]);
     let pubkey = key.public_key();
-    let slot = 31;
+    let slot = SLOTS_PER_EPOCH - 1;
     let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&pubkey, slot, slot);
     adapter.consume(|_: PeerEvent, _| {});
 
@@ -260,11 +261,10 @@ fn payload_attestation_is_accepted_only_with_a_valid_signature() {
     let domain = domain(bls::DOMAIN_PTC_ATTESTER);
     let check = SignatureCheck::payload_attestation_message(&message, &pubkey, &domain);
     let signing_root = check.signing_root;
-    let bottom = key.bottom_tree(0);
     for (leaf, accepted) in [(1, false), (9, true)] {
         let mut signing_root = signing_root;
         signing_root[0] ^= u8::from(!accepted);
-        message[50..].copy_from_slice(&key.sign(&bottom, &signing_root, leaf as u32));
+        message[50..].copy_from_slice(&key.sign(&signing_root, leaf as u32));
         let msg =
             pq_gossip_msg(&tile, &mut gossip, &message, GossipTopic::PayloadAttestationMessage);
         tile.on_gossip(msg, &mut adapter.producers);
@@ -272,6 +272,38 @@ fn payload_attestation_is_accepted_only_with_a_valid_signature() {
         assert_eq!(gossip_verdicts(&mut adapter), if accepted { (1, 0) } else { (0, 1) });
         assert_eq!(tile.seen_ptc.contains(slot, 0), accepted);
     }
+}
+
+#[test]
+fn conflicting_pq_proposals_preserve_both_xmss_headers() {
+    let key = SecretKey::new(&[7; 32]);
+    let pubkey = key.public_key();
+    let domain = domain(bls::DOMAIN_BEACON_PROPOSER);
+    let signed = |tag: u8| {
+        let mut block = vec![0; SIGNED_PQ_FIXED + 84];
+        block[..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
+        block[SIGNED_PQ_FIXED..][..8].copy_from_slice(&7u64.to_le_bytes());
+        block[SIGNED_PQ_FIXED + 8..][..8].copy_from_slice(&42u64.to_le_bytes());
+        block[SIGNED_PQ_FIXED + 80..].copy_from_slice(&84u32.to_le_bytes());
+        let root = [tag; 32];
+        let check = SignatureCheck::block(&block, &pubkey, &root, &domain).unwrap();
+        let signature = key.sign(&check.signing_root, tag.into());
+        block[4..SIGNED_PQ_FIXED].copy_from_slice(&signature);
+        SignedHeader::of_pq_block(&block, &root)
+    };
+    let mut proposals = DoubleProposals::default();
+    assert!(!proposals.observe(signed(1), false));
+    assert!(!proposals.observe(signed(1), false));
+    assert!(proposals.observe(signed(2), true));
+    assert!(!proposals.has_proofs(), "never publish a local conflict");
+    assert!(proposals.observe(signed(2), false));
+    let proof = proposals.next_proof(|index| index == 42).unwrap().try_into().unwrap();
+    assert!(
+        SignatureCheck::proposer_slashing(proof, &pubkey, &domain)
+            .into_iter()
+            .all(|check| check.verify())
+    );
+    assert!(proposals.is_closed(7, 42, |_| true));
 }
 
 #[test]
@@ -285,8 +317,7 @@ fn proposer_slashing_needs_both_signatures() {
     slashing[SIGNED_BEACON_BLOCK_HEADER_PQ_SIZE + 16] = 1;
     let checks =
         SignatureCheck::proposer_slashing(&slashing, &pubkey, &domain(bls::DOMAIN_BEACON_PROPOSER));
-    let bottom = key.bottom_tree(0);
-    let [first, second] = [0, 1].map(|i| key.sign(&bottom, &checks[i].signing_root, i as u32));
+    let [first, second] = [0, 1].map(|i| key.sign(&checks[i].signing_root, i as u32));
 
     for (second, accepted) in [(first, false), (second, true)] {
         slashing[BEACON_BLOCK_HEADER_SIZE..][..XMSS_SIGNATURE_SIZE].copy_from_slice(&first);
@@ -319,10 +350,44 @@ fn unsigned_self_built_envelope(slot: Slot, block_root: B256) -> Vec<u8> {
         payload[pos..][..4].copy_from_slice(&(EXECUTION_PAYLOAD_FIXED_GLOAS as u32).to_le_bytes());
     }
     payload[532..540].copy_from_slice(&slot.to_le_bytes());
-    for offset in message[requests_start..].chunks_exact_mut(4) {
+    for offset in message[requests_start..].as_chunks_mut::<4>().0 {
         offset.copy_from_slice(&40u32.to_le_bytes());
     }
     signed
+}
+
+#[test]
+fn live_rpc_rejects_wrong_pq_context_before_parking() {
+    let (mut tile, _gp, mut rpc, _spine, mut adapter) =
+        tile_with_producers_on(1, BeaconState::empty_test(0), pq_spec());
+    adapter.consume(|_: PeerEvent, _| {});
+    let root = [0xBC; 32];
+    let bytes = unsigned_self_built_envelope(1, root);
+    let mut digest =
+        tile.spec.fork_digest_at(0, &tile.state.state().immutable.genesis_validators_root);
+    assert!(tile.valid_pq_response(GossipTopic::ExecutionPayload, digest, &bytes));
+    digest[0] ^= 1;
+    assert!(!tile.valid_pq_response(GossipTopic::ExecutionPayload, digest, &bytes));
+    let response = RpcInbound::Response(RpcResponseInbound {
+        application_id: RequestId { kind: DataKind::Envelope, origin: Origin::Live, seq: 1 }.into(),
+        stream_id: TEST_STREAM_ID,
+        response: RpcResponse::ExecutionPayloadEnvelope {
+            fork_digest: digest,
+            ssz: typed::Read::produced(tcache_write(&mut rpc, &bytes)),
+        },
+    });
+    tile.on_rpc_inbound(response, &mut adapter.producers);
+    assert!(!tile.pending_envelopes.holds(&root));
+    let mut rejected = 0;
+    adapter.consume(|event: PeerEvent, _| {
+        if matches!(event, PeerEvent::RpcMisbehaviour {
+            offence: silver_common::RpcOffence::ChunkFraming,
+            ..
+        }) {
+            rejected += 1;
+        }
+    });
+    assert_eq!(rejected, 1);
 }
 
 #[test]
@@ -333,7 +398,7 @@ fn an_envelope_attempt_is_measured_with_its_identity() {
     ClObjectKind::start_measuring();
     let signed = unsigned_self_built_envelope(1, [0xB1; 32]);
 
-    let msg = pq_gossip_msg(&mut tile, &mut gossip, &signed, GossipTopic::ExecutionPayload);
+    let msg = pq_gossip_msg(&tile, &mut gossip, &signed, GossipTopic::ExecutionPayload);
     tile.handle_gossip(msg.ssz, msg, true, &mut adapter.producers);
 
     let mut attempts = Vec::new();
@@ -362,11 +427,10 @@ fn envelope_for_an_unseen_block_parks_only_with_its_signature() {
     let check = SignatureCheck::execution_payload_envelope(&signed, &pubkey, &domain)
         .expect("a canonical PQ envelope");
     let signing_root = check.signing_root;
-    let bottom = key.bottom_tree(0);
     for (leaf, parked) in [(12, false), (13, true)] {
         let mut signing_root = signing_root;
         signing_root[0] ^= u8::from(!parked);
-        signed[4..SIGNED_PQ_FIXED].copy_from_slice(&key.sign(&bottom, &signing_root, leaf as u32));
+        signed[4..SIGNED_PQ_FIXED].copy_from_slice(&key.sign(&signing_root, leaf as u32));
         let read =
             tile.reader.acquire_in::<routes::PayloadCaches>(tcache_write(&mut gossip, &signed));
         let feedback = tile.handle_execution_payload_envelope(
@@ -379,3 +443,5 @@ fn envelope_for_an_unseen_block_parks_only_with_its_signature() {
         assert_eq!(tile.pending_envelopes.holds(&block_root), parked);
     }
 }
+
+mod attester_slashing;

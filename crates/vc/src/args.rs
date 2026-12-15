@@ -19,8 +19,8 @@ pub struct Args {
     network: Network,
     #[arg(long)]
     beacon_node: String,
-    /// One JSON file per validator: `pubkey`, `privkey` and `vrf_seed`, each
-    /// 0x-prefixed hex of 32 bytes. Files must be readable by their owner only.
+    /// One owner-only JSON file per validator with a 40-byte `pubkey` and
+    /// 32-byte `privkey` and `vrf_seed`, all 0x-prefixed hex.
     #[arg(long, group = "keys")]
     keys_dir: Option<PathBuf>,
     /// ERC-8519 leanXMSS keystores, `*.json` or
@@ -42,16 +42,27 @@ pub struct Args {
     /// Holds each key's leaf record and expanded-key cache.
     #[arg(long)]
     data_dir: PathBuf,
-    /// Creates the leaf record of a key that has none. Only for keys that
-    /// never signed with another record: a lost record lets a leaf sign twice.
+    /// Create missing counters for new keys only. Supply --pq-registrations
+    /// for any proofs already signed. Never recreate a lost counter or use
+    /// the same key on another signer or builder.
     #[arg(long)]
     init_leaf_records: bool,
-    /// The devnet's precomputed expanded keys, one record per genesis
-    /// validator. A key whose record is missing or refused is built instead.
+    /// JSON lines from eth2-val-tools pq-registration. Include every proof
+    /// for every loaded key, even if never submitted on chain. Skip through
+    /// the highest leaf_index for each xmss_pubkey.
+    #[arg(long)]
+    pq_registrations: Option<PathBuf>,
+    /// Build missing pruned keys locally from this eth2-val-tools 0.24
+    /// parameters .json file. Full trees require precomputed caches.
+    #[arg(long, conflicts_with_all = ["xmss_cache_url", "vrf_state_url"])]
+    key_ranges: Option<PathBuf>,
+    /// eth2-val-tools 0.24 .xmss file (URL or path). The matching .json,
+    /// .bin and .vrf files share its stem. The network's genesis.ssz
+    /// authenticates both keys. Omit for a restart from local caches.
     #[arg(long)]
     xmss_cache_url: Option<String>,
-    /// The devnet's published slot-zero VRF records, an HTTP(S) URL or a local
-    /// path. RANDAO reveals, and so proposals, need it.
+    /// Override the .vrf file location. Without --xmss-cache-url its
+    /// siblings supply the other generator files.
     #[arg(long)]
     vrf_state_url: Option<String>,
     /// Signer tiles, each signing for its share of the keys on its own
@@ -70,9 +81,6 @@ pub struct Args {
 }
 
 const DEFAULT_GAS_LIMIT: u64 = 60_000_000;
-/// Four sign ~2600 times a slot, far more than a devnet's keys need. Each
-/// downloads the whole `--vrf-state-url` artifact when it first builds a VRF
-/// tree.
 const MAX_DEFAULT_SIGNER_TILES: usize = 4;
 
 impl Args {
@@ -95,6 +103,8 @@ impl Args {
                 deposit_chain_id: spec.deposit_chain_id,
                 data_dir: self.data_dir,
                 init_leaf_records: self.init_leaf_records,
+                pq_registrations: self.pq_registrations,
+                key_ranges: self.key_ranges,
                 genesis_state: match self.network.boot_source()? {
                     BootSource::Genesis(path) => Some(path),
                     _ => None,

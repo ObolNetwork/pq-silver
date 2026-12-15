@@ -3,8 +3,9 @@ use std::{mem, ops::Deref, time::Instant};
 use flux_profiler::timed;
 use silver_common::{
     DataKind, Origin, P2pSend, PeerConnectionId, PeerControl, PeerEvent, PeerStatus, RpcInbound,
-    RpcOffence, RpcOutbound, RpcRequest, RpcRequestInbound, RpcRequestOutbound, RpcResponse,
-    RpcResponseInbound, RpcResponseOutbound, RpcSeverity, Scope, StreamProtocol, SyncRequest,
+    RpcMetadata, RpcOffence, RpcOutbound, RpcRequest, RpcRequestInbound, RpcRequestOutbound,
+    RpcResponse, RpcResponseInbound, RpcResponseOutbound, RpcSeverity, Scope, StreamProtocol,
+    SyncRequest,
     rpc_rate_limit::RPC_ERR_RATE_LIMITED,
     ssz_view::{MetadataView, StatusView},
 };
@@ -245,6 +246,26 @@ impl PeerManager {
             .map(|(index, overlap, _)| (index, overlap))
     }
 
+    pub(super) fn request_metadata(
+        &mut self,
+        peer: PeerConnectionId,
+        now: Instant,
+        emit: &mut impl FnMut(PeerControl),
+    ) {
+        let request = if self.current_format() == silver_common::ForkName::Pq {
+            RpcRequest::MetaDataV4
+        } else {
+            RpcRequest::MetaData
+        };
+        if self.try_admit(peer, request.protocol(), 1, now, true) {
+            emit(PeerControl::P2pSend(P2pSend::Rpc(RpcOutbound::Request(RpcRequestOutbound {
+                application_id: 0,
+                peer,
+                request,
+            }))));
+        }
+    }
+
     /// Dispatch an inbound RPC event. For requests this gates on the
     /// per-peer rate limit, then handles Status/Ping/Goodbye/MetaData
     /// inline (response on `emit`); block/column/envelope requests are
@@ -340,22 +361,8 @@ impl PeerManager {
                             RpcResponseOutbound { stream_id, response: RpcResponse::Ping(our_seq) },
                         ))));
 
-                        if !matches!(current_peer_metadata_seq, Some(seq) if seq == metadata_seq) &&
-                            self.try_admit(
-                                stream_id.peer(),
-                                StreamProtocol::Metadata,
-                                1,
-                                now,
-                                true,
-                            )
-                        {
-                            emit(PeerControl::P2pSend(P2pSend::Rpc(RpcOutbound::Request(
-                                RpcRequestOutbound {
-                                    application_id: 0,
-                                    peer: stream_id.peer(),
-                                    request: RpcRequest::MetaData,
-                                },
-                            ))));
+                        if current_peer_metadata_seq != Some(metadata_seq) {
+                            self.request_metadata(stream_id.peer(), now, emit);
                         }
                     }
                     RpcRequest::Goodbye(goodbye) => {
@@ -369,8 +376,9 @@ impl PeerManager {
                             emit,
                         )
                     }
-                    RpcRequest::MetaData => {
-                        let metadata = *self.metadata();
+                    RpcRequest::MetaData | RpcRequest::MetaDataV4 => {
+                        let metadata =
+                            RpcMetadata::from_local(self.metadata(), stream_id.protocol());
                         emit(PeerControl::P2pSend(P2pSend::Rpc(RpcOutbound::Response(
                             RpcResponseOutbound {
                                 stream_id,
@@ -427,26 +435,15 @@ impl PeerManager {
                     RpcResponse::Ping(ping) => {
                         let current_peer_metadata_seq = self.peer_metadata_seq(stream_id.peer());
                         let metadata_seq = u64::from_le_bytes(ping);
-                        if !matches!(current_peer_metadata_seq, Some(seq) if seq == metadata_seq) &&
-                            self.try_admit(
-                                stream_id.peer(),
-                                StreamProtocol::Metadata,
-                                1,
-                                now,
-                                true,
-                            )
-                        {
-                            emit(PeerControl::P2pSend(P2pSend::Rpc(RpcOutbound::Request(
-                                RpcRequestOutbound {
-                                    application_id: 0,
-                                    peer: stream_id.peer(),
-                                    request: RpcRequest::MetaData,
-                                },
-                            ))));
+                        if current_peer_metadata_seq != Some(metadata_seq) {
+                            self.request_metadata(stream_id.peer(), now, emit);
                         }
                     }
                     RpcResponse::MetaData(metadata_ssz) => self.handle_event(
-                        PeerEvent::P2pPeerMetadata { p2p_peer: stream_id.peer(), metadata_ssz },
+                        PeerEvent::P2pPeerMetadata {
+                            p2p_peer: stream_id.peer(),
+                            metadata_ssz: metadata_ssz.into_local(),
+                        },
                         now,
                         emit,
                     ),

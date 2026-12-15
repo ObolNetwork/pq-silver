@@ -22,18 +22,17 @@ use ef_common::{
 };
 use flux::spine::SpineAdapter;
 use serde::Deserialize;
-use silver_beacon_state::{BeaconStateTile, Feedback, SlotTicker, ssz_hash};
+use silver_beacon_state::{BeaconStateTile, Feedback, SlotTicker};
 use silver_beacon_state_data::{
-    BeaconBlockHeader, BeaconState, BlobParameters, BodyFork, Checkpoint, SLOTS_PER_EPOCH,
-    SpecConfig, hash_tree_root_block_header,
+    BeaconState, BlobParameters, BodyFork, Checkpoint, SLOTS_PER_EPOCH, SpecConfig,
 };
 use silver_columns::tile::{DataColumnsTile, EfVerdict};
 use silver_common::{
     PayloadValidationStatus, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheRead,
-    TCacheTable, TProducer,
+    TCacheTable, TProducer, block_root,
     ssz_view::{
-        ExecutionPayloadEnvelopeView, ExecutionPayloadView, SignedBeaconBlockView,
-        SignedExecutionPayloadEnvelopeView,
+        ExecutionPayloadEnvelopeView, ExecutionPayloadView, SignedBeaconBlockPqView,
+        SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView,
     },
     test_util::ShmemDir,
 };
@@ -123,7 +122,9 @@ fn case_spec(dir: &Path, body_fork: BodyFork) -> SpecConfig {
     if body_fork.since_gloas() {
         spec.gloas_fork_epoch = 0;
     }
-    if body_fork == BodyFork::Heze {
+    if body_fork == BodyFork::Pq {
+        spec = ef_common::pq_config();
+    } else if body_fork == BodyFork::Heze {
         spec.heze_fork_epoch = 0;
     }
     if let Ok(yaml) = std::fs::read_to_string(dir.join("config.yaml")) {
@@ -228,15 +229,11 @@ impl ColumnsRig {
     }
 }
 
-fn block_root(ssz: &[u8], body_fork: BodyFork) -> [u8; 32] {
-    let header = BeaconBlockHeader {
-        slot: SignedBeaconBlockView::slot(ssz),
-        proposer_index: SignedBeaconBlockView::proposer_index(ssz),
-        parent_root: *SignedBeaconBlockView::parent_root(ssz),
-        state_root: *SignedBeaconBlockView::state_root(ssz),
-        body_root: ssz_hash::hash_tree_root_body(SignedBeaconBlockView::body(ssz), body_fork),
-    };
-    hash_tree_root_block_header(&header)
+fn block_slot(ssz: &[u8], body_fork: BodyFork) -> u64 {
+    match body_fork {
+        BodyFork::Pq => SignedBeaconBlockPqView::slot(ssz),
+        _ => SignedBeaconBlockView::slot(ssz),
+    }
 }
 
 fn payload_status(s: &str) -> Option<PayloadValidationStatus> {
@@ -265,17 +262,25 @@ fn import_setup(
     let mut imported = Vec::new();
     for (i, setup) in meta.blocks.iter().enumerate() {
         let ssz = case_file(dir, &setup.block);
-        let root = if i == 0 {
+        let root = if i == 0 && body_fork == BodyFork::Pq && tile.head_state_slot() != 0 {
+            let root = block_root(&ssz, body_fork);
+            tile.ef_gossip_anchor(
+                block_slot(&ssz, body_fork),
+                root,
+                *SignedBeaconBlockPqView::state_root(&ssz),
+            );
+            root
+        } else if i == 0 {
             anchor_root
         } else if setup.pending {
             continue;
         } else if setup.failed {
             let root = block_root(&ssz, body_fork);
-            tile.ef_mark_block_failed(root, SignedBeaconBlockView::slot(&ssz));
+            tile.ef_mark_block_failed(root, block_slot(&ssz, body_fork));
             root
         } else {
             let root = block_root(&ssz, body_fork);
-            tile.ef_tick(base_time_ms.max(SignedBeaconBlockView::slot(&ssz) * slot_ms));
+            tile.ef_tick(base_time_ms.max(block_slot(&ssz, body_fork) * slot_ms));
             assert!(tile.ef_apply_block(&ssz).is_some(), "setup block {} rejected", setup.block);
             tile.ef_set_block_timely(&root, !setup.late);
             root
@@ -506,4 +511,13 @@ fn gloas_gossip_validation() {
 #[test]
 fn heze_gossip_validation() {
     run_fork("heze", BodyFork::Heze);
+}
+
+#[test]
+fn pq_gossip_validation() {
+    let base = networking_dir("pq").join("gossip_beacon_attestation");
+    for (name, dir) in iter_test_cases(&base) {
+        let mismatches = run_case(&dir, BodyFork::Pq).expect("supported PQ setup");
+        assert!(mismatches.is_empty(), "{name}: {mismatches:?}");
+    }
 }

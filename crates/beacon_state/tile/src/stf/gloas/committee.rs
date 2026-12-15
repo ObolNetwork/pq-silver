@@ -1,7 +1,7 @@
 use silver_beacon_state_data::{
-    Epoch, EpochView, EpochWriteView, MIN_SEED_LOOKAHEAD, PTC_SIZE, RandaoMixesView,
+    Epoch, EpochView, EpochWriteView, MIN_SEED_LOOKAHEAD, PTC_SIZE, PTC_SIZE_PQ, RandaoMixesView,
     SLOTS_PER_EPOCH, StateWriterView, ValidatorsView, bls::DOMAIN_PTC_ATTESTER,
-    gloas::PtcCommittee,
+    gloas::PtcCommittee, pq::KeyScheme,
 };
 
 use crate::{shuffling::Seed, stf::EpochShuffling};
@@ -13,15 +13,14 @@ pub(crate) fn get_ptc<'a>(
     gloas_fork_epoch: Epoch,
     state_epoch: u64,
     slot: u64,
-) -> Option<&'a PtcCommittee> {
+) -> Option<&'a [u64]> {
     let target_epoch = slot / SLOTS_PER_EPOCH;
     if target_epoch < gloas_fork_epoch {
         return None;
     }
-    epoch
-        .ptc_window()
-        .epoch_committees(state_epoch, target_epoch)
-        .map(|committees| &committees[(slot % SLOTS_PER_EPOCH) as usize])
+    let window = epoch.ptc_window();
+    let committees = window.epoch_committees(state_epoch, target_epoch)?;
+    Some(&committees[(slot % SLOTS_PER_EPOCH) as usize][..window.committee_size()])
 }
 
 pub(crate) fn fill_epoch_ptc(
@@ -59,7 +58,13 @@ pub(crate) fn compute_ptc(
         return committee;
     }
 
-    balance_weighted_select(validators, &indices, &epoch_seed.for_slot(slot), &mut committee);
+    let width = if validators.scheme() == KeyScheme::Xmss { PTC_SIZE_PQ } else { PTC_SIZE };
+    balance_weighted_select(
+        validators,
+        &indices,
+        &epoch_seed.for_slot(slot),
+        &mut committee[..width],
+    );
     committee
 }
 

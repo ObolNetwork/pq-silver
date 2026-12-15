@@ -12,19 +12,21 @@ use silver_common::{
     AGENT_VERSION, PayloadFrame, PreparedPayloadAttributes,
     ssz_hash_pq::ExecutionRequestsPqView,
     ssz_view::{
-        AttestationView, BEACON_BLOCK_FIXED, BEACON_BLOCK_HEADER_SIZE, BYTES_PER_BLOB,
-        BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF, BeaconBlockBodyPqView,
-        BeaconBlockHeaderView, BuilderDepositRequestView, BuilderExitRequestView,
-        BuilderPqRegistrationRequestView, BuilderPreregistrationRequestView,
-        ConsolidationRequestView, DepositRequestView, EXECUTION_PAYLOAD_ENVELOPE_MIN,
-        ExecutionPayloadBidView, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
-        IndexedAttestationView, PAYLOAD_ATTESTATION_DATA_SIZE, PROPOSER_SLASHING_PQ_SIZE,
-        PayloadAttestationDataView, ProposerPreferencesView, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
-        SINGLE_ATT_PQ_SIZE, SignedBeaconBlockPqView, SignedExecutionPayloadBidPqView,
-        SignedExecutionPayloadEnvelopePqView, SignedProposerPreferencesPqView,
-        SingleAttestationPqView, VRF_NODE_SIZE, ValidatorPqRegistrationRequestView,
+        AttestationPqView, AttestationView, AttesterSlashingPqView, BEACON_BLOCK_FIXED,
+        BEACON_BLOCK_HEADER_SIZE, BYTES_PER_BLOB, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF,
+        BeaconBlockBodyPqView, BeaconBlockHeaderView, BuilderDepositRequestView,
+        BuilderExitRequestView, BuilderPreregistrationRequestView, ConsolidationRequestView,
+        DepositRequestView, EXECUTION_PAYLOAD_ENVELOPE_MIN, ExecutionPayloadBidView,
+        ExecutionPayloadEnvelopeView, ExecutionPayloadView, IndexedAttestationPqView,
+        IndexedAttestationView, ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE,
+        ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, PAYLOAD_ATTESTATION_DATA_SIZE,
+        PROPOSER_SLASHING_PQ_SIZE, PayloadAttestationDataView, ProposerPreferencesView,
+        SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE, SignedBeaconBlockPqView,
+        SignedExecutionPayloadBidPqView, SignedExecutionPayloadEnvelopePqView,
+        SignedProposerPreferencesPqView, SingleAttestationPqView, VRF_NODE_SIZE,
         ValidatorPreregistrationRequestView, VoluntaryExitRequestView, WITHDRAWAL_SIZE,
-        WithdrawalRequestView, WithdrawalView, XMSSSignature, variable_list_items,
+        WithdrawalRequestView, WithdrawalView, XMSS_SIGNATURE_SIZE, XMSSSignature,
+        variable_list_items,
     },
 };
 
@@ -238,7 +240,7 @@ pub(crate) struct SignedHeader<'a> {
     pub(crate) root: B256,
     pub(crate) canonical: bool,
     pub(crate) header: BeaconBlockHeader,
-    pub(crate) signature: &'a XMSSSignature,
+    pub(crate) signature: &'a [u8],
 }
 
 /// Containers, in the field order the beacon-API schemas declare.
@@ -465,6 +467,47 @@ impl Json<'_> {
         self.hex(AttestationView::committee_bits(ssz));
         self.end_object();
     }
+
+    pub(crate) fn attestation_pq(&mut self, ssz: &[u8]) {
+        self.begin_object();
+        self.key("aggregation_bits");
+        self.hex(AttestationPqView::aggregation_bits(ssz));
+        self.key("data");
+        self.attestation_data(&AttestationPqView::data(ssz).into());
+        self.xmss_signatures(AttestationPqView::signatures(ssz));
+        self.key("committee_bits");
+        self.hex(AttestationPqView::committee_bits(ssz));
+        self.end_object();
+    }
+
+    pub(crate) fn attester_slashing_pq(&mut self, ssz: &[u8]) {
+        self.begin_object();
+        self.key("attestation_1");
+        self.indexed_attestation_pq(AttesterSlashingPqView::attestation_1(ssz));
+        self.key("attestation_2");
+        self.indexed_attestation_pq(AttesterSlashingPqView::attestation_2(ssz));
+        self.end_object();
+    }
+
+    fn indexed_attestation_pq(&mut self, ssz: &[u8]) {
+        self.begin_object();
+        self.key("attesting_indices");
+        self.begin_array();
+        for index in IndexedAttestationPqView::indices(ssz) {
+            self.quoted_u64(index);
+        }
+        self.end_array();
+        self.key("data");
+        self.attestation_data(&IndexedAttestationPqView::data(ssz).into());
+        self.xmss_signatures(IndexedAttestationPqView::signatures(ssz));
+        self.end_object();
+    }
+
+    fn xmss_signatures(&mut self, signatures: &[XMSSSignature]) {
+        self.key("signature");
+        self.hex_items::<XMSS_SIGNATURE_SIZE>(signatures.as_flattened());
+    }
+
     pub(crate) fn attester_slashing(&mut self, ssz: &[u8]) {
         let second = u32::from_le_bytes(ssz[4..8].try_into().unwrap()) as usize;
         self.begin_object();
@@ -675,8 +718,8 @@ impl Json<'_> {
         self.end_object();
     }
 
-    pub(crate) fn proposer_slashing(&mut self, ssz: &[u8; PROPOSER_SLASHING_PQ_SIZE]) {
-        let (first, second) = ssz.split_at(PROPOSER_SLASHING_PQ_SIZE / 2);
+    pub(crate) fn proposer_slashing(&mut self, ssz: &[u8]) {
+        let (first, second) = ssz.split_at(ssz.len() / 2);
         self.begin_object();
         self.key("signed_header_1");
         self.signed_block_header(first);
@@ -861,18 +904,31 @@ impl Json<'_> {
         self.hex(BeaconBlockBodyPqView::graffiti(body));
         self.key("proposer_slashings");
         self.begin_array();
-        for slashing in BeaconBlockBodyPqView::proposer_slashings(body).as_chunks().0 {
+        for slashing in BeaconBlockBodyPqView::proposer_slashings(body)
+            .as_chunks::<PROPOSER_SLASHING_PQ_SIZE>()
+            .0
+        {
             self.proposer_slashing(slashing);
         }
         self.end_array();
-        self.pq_attestations(body);
+        self.key("attester_slashings");
+        self.begin_array();
+        for slashing in variable_list_items(BeaconBlockBodyPqView::attester_slashings(body)) {
+            self.attester_slashing_pq(slashing);
+        }
+        self.end_array();
+        self.key("attestations");
+        self.begin_array();
+        for attestation in variable_list_items(BeaconBlockBodyPqView::attestations(body)) {
+            self.attestation_pq(attestation);
+        }
+        self.end_array();
         self.key("signed_execution_payload_bid");
         self.signed_execution_payload_bid_pq(BeaconBlockBodyPqView::signed_execution_payload_bid(
             body,
         ));
         self.key("parent_execution_requests");
         self.execution_requests_pq(BeaconBlockBodyPqView::parent_execution_requests(body));
-        self.pq_body_tail(body);
         self.end_object();
     }
 
@@ -1021,29 +1077,15 @@ impl Json<'_> {
             json.field_hex("pubkey", BuilderExitRequestView::pubkey(request));
         });
         self.key("validator_pq_registrations");
-        self.objects(validator_registrations, |json, request| {
-            json.field_hex(
-                "source_address",
-                ValidatorPqRegistrationRequestView::source_address(request),
-            );
-            json.field_hex(
-                "validator_pubkey",
-                ValidatorPqRegistrationRequestView::validator_pubkey(request),
-            );
-            json.field_hex("pq_data", ValidatorPqRegistrationRequestView::pq_data(request));
-        });
+        self.orbit_registrations::<ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE>(
+            validator_registrations,
+            "validator_pubkey",
+        );
         self.key("builder_pq_registrations");
-        self.objects(builder_registrations, |json, request| {
-            json.field_hex(
-                "source_address",
-                BuilderPqRegistrationRequestView::source_address(request),
-            );
-            json.field_hex(
-                "builder_pubkey",
-                BuilderPqRegistrationRequestView::builder_pubkey(request),
-            );
-            json.field_hex("pq_data", BuilderPqRegistrationRequestView::pq_data(request));
-        });
+        self.orbit_registrations::<ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE>(
+            builder_registrations,
+            "builder_pubkey",
+        );
         self.key("validator_preregistrations");
         self.objects(validator_preregistrations, |json, request| {
             json.field_hex("pubkey", ValidatorPreregistrationRequestView::pubkey(request));
@@ -1066,6 +1108,18 @@ impl Json<'_> {
             json.field_hex("pubkey", VoluntaryExitRequestView::pubkey(request));
         });
         self.end_object();
+    }
+
+    /// Requests 0x05 and 0x06 keep their BLS key, followed by Orbit-width PQ
+    /// data.
+    fn orbit_registrations<const N: usize>(&mut self, ssz: &[u8], key: &str) {
+        self.objects::<N>(ssz, |json, request| {
+            let (address, rest) = request.split_at(20);
+            let (pubkey, pq_data) = rest.split_at(48);
+            json.field_hex("source_address", address);
+            json.field_hex(key, pubkey);
+            json.field_hex("pq_data", pq_data);
+        });
     }
 
     /// An array of one object per `N`-byte element of `ssz`.
@@ -1165,7 +1219,6 @@ impl Json<'_> {
                     json.quoted_u64(duty.validator_committee_index);
                     json.key("slot");
                     json.quoted_u64(duty.slot);
-                    duty.fields.write(json);
                 });
             }
         });
@@ -1649,7 +1702,9 @@ mod tests {
         );
         let bid = &data["block"]["body"]["signed_execution_payload_bid"]["message"];
         assert_eq!(bid["blob_kzg_commitments"][0], format!("0x{}", "33".repeat(48)));
-        assert_eq!(data["block"]["body"]["randao_reveal"].as_array().unwrap().len(), 32);
+        let reveal = data["block"]["body"]["randao_reveal"].as_array().unwrap();
+        assert_eq!(reveal.len(), 33);
+        assert!(reveal.iter().all(|node| node.as_str().unwrap().len() == 2 + 2 * 40));
 
         let envelope = &data["execution_payload_envelope"];
         let payload = &envelope["payload"];

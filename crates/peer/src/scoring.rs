@@ -7,7 +7,7 @@
 
 use std::time::Instant;
 
-use silver_common::GossipTopic;
+use silver_common::{ForkName, GossipTopic};
 use silver_config::ScoreParams;
 
 use crate::state::PeerState;
@@ -48,6 +48,21 @@ pub(crate) fn topic_params(topic: &GossipTopic) -> TopicClassParams {
     TopicClassParams { p2_cap, p2_weight, p3_threshold }
 }
 
+/// PQ's single attestation topic replaces the global aggregate mesh. Give
+/// it the same bounded first-delivery budget, including during peer selection.
+/// Retired meshes stop earning credit, but their penalties still decay.
+fn delivery_params(topic: &GossipTopic, format: ForkName) -> TopicClassParams {
+    if format == ForkName::Pq {
+        if *topic == GossipTopic::BeaconAttestation(0) {
+            return topic_params(&GossipTopic::BeaconAggregateAndProof);
+        }
+        if !topic.supports_format(format) {
+            return TopicClassParams { p2_cap: 0.0, p2_weight: 0.0, p3_threshold: 0.0 };
+        }
+    }
+    topic_params(topic)
+}
+
 pub(crate) fn p3_scored(topic: &GossipTopic) -> bool {
     topic_params(topic).p3_threshold > 0.0
 }
@@ -80,7 +95,7 @@ pub(crate) fn compute_score(
     ip_colocation_peers: usize,
     now: Instant,
 ) -> f64 {
-    score_breakdown(state, params, ip_colocation_peers, now).total
+    score_breakdown(state, params, ip_colocation_peers, now, ForkName::Fulu).total
 }
 
 /// Score for per-topic mesh decisions (opportunistic grafting, capped-prune
@@ -94,8 +109,9 @@ pub(crate) fn selection_score(
     topic: &GossipTopic,
     params: &ScoreParams,
     now: Instant,
+    format: ForkName,
 ) -> f64 {
-    let tp = topic_params(topic);
+    let tp = delivery_params(topic, format);
     let (p1_topic, p2_topic) = state
         .topic_stats
         .get(topic)
@@ -133,8 +149,12 @@ pub(crate) fn candidate_score(state: &PeerState) -> f64 {
 /// Ceiling of `selection_score`'s topic-local terms: a saturated member's
 /// P1 + P2 for this topic's class. Class P2 weights span 400x, so mesh
 /// health is judged as a fraction of this rather than against an absolute.
-pub(crate) fn topic_local_saturation(topic: &GossipTopic, params: &ScoreParams) -> f64 {
-    let tp = topic_params(topic);
+pub(crate) fn topic_local_saturation(
+    topic: &GossipTopic,
+    params: &ScoreParams,
+    format: ForkName,
+) -> f64 {
+    let tp = delivery_params(topic, format);
     params.time_in_mesh_cap_s * params.time_in_mesh_weight + tp.p2_cap * tp.p2_weight
 }
 
@@ -149,12 +169,13 @@ pub(crate) fn score_breakdown(
     params: &ScoreParams,
     ip_colocation_peers: usize,
     now: Instant,
+    format: ForkName,
 ) -> ScoreBreakdown {
     let mut b = ScoreBreakdown::default();
     let activation = params.mesh_message_deliveries_activation_s;
 
     for (topic, t) in state.topic_stats.iter_mut() {
-        let tp = topic_params(topic);
+        let tp = delivery_params(topic, format);
         // P1 — time in mesh (linear, capped).
         if let Some(since) = t.meshed_since {
             let age = now.saturating_duration_since(since).as_secs_f64();
@@ -385,6 +406,27 @@ mod tests {
     }
 
     #[test]
+    fn pq_single_vote_mesh_inherits_the_aggregate_delivery_budget() {
+        let params = ScoreParams::default();
+        let now = Instant::now();
+        let mut state = mk_state(now);
+        let single = GossipTopic::BeaconAttestation(0);
+        let aggregate = GossipTopic::BeaconAggregateAndProof;
+        for topic in [single, GossipTopic::BeaconAttestation(1), aggregate] {
+            state.topic_stats.entry(topic).or_default().first_deliveries = 1e6;
+        }
+        let legacy = score_breakdown(&mut state, &params, 1, now, ForkName::Heze);
+        assert_eq!(legacy.p2_first_deliveries, 22.0);
+        let pq = score_breakdown(&mut state, &params, 1, now, ForkName::Pq);
+        assert_eq!(pq.p2_first_deliveries, 20.0);
+        assert_eq!(selection_score(&state, &single, &params, now, ForkName::Pq), 20.0);
+        assert_eq!(
+            topic_local_saturation(&single, &params, ForkName::Pq),
+            topic_local_saturation(&aggregate, &params, ForkName::Heze)
+        );
+    }
+
+    #[test]
     fn mesh_deficit_zero_when_inactive() {
         let params = ScoreParams::default();
         let now = Instant::now();
@@ -415,7 +457,7 @@ mod tests {
         t.mesh_deliveries = 1.0;
         state.topic_stats.insert(GossipTopic::BeaconBlock, t);
 
-        let b = score_breakdown(&mut state, &params, 5, now);
+        let b = score_breakdown(&mut state, &params, 5, now, ForkName::Fulu);
         let s = compute_score(&mut state, &params, 5, now);
         assert!((b.total - s).abs() < 1e-9, "breakdown {} vs compute {}", b.total, s);
     }

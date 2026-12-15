@@ -25,6 +25,8 @@ pub struct SignerConfig {
     pub deposit_chain_id: u64,
     pub data_dir: PathBuf,
     pub init_leaf_records: bool,
+    pub pq_registrations: Option<PathBuf>,
+    pub key_ranges: Option<PathBuf>,
     /// A devnet's `genesis.ssz`, whose registry authenticates remote keys.
     pub genesis_state: Option<PathBuf>,
     pub xmss_cache_url: Option<String>,

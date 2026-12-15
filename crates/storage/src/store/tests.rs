@@ -20,6 +20,19 @@ use super::{column_path, envelope_path, slot_dir};
 
 const COLUMN_SLOTS_RETAINED: u64 = 4096 * 32;
 
+fn backfill_block(store: &mut super::Store, block: silver_common::TRead) {
+    use std::sync::LazyLock;
+
+    use silver_beacon_state_data::{BeaconStateOwner, BeaconStateReader};
+
+    static STATE: LazyLock<BeaconStateReader> =
+        LazyLock::new(|| BeaconStateOwner::published_empty_test(0).reader());
+    let (bytes, _) = block.buffer().unwrap();
+    let layout = silver_common::SignedBlockLayout::of(&store.spec, bytes).unwrap();
+    let fork_digest = store.spec.fork_digest_at(layout.slot(bytes) / SLOTS_PER_EPOCH, &[0; 32]);
+    store.backfill_block(block, super::BackfillContext { state: &STATE, fork_digest });
+}
+
 fn index_records(dir: &std::path::Path) -> Vec<super::block_index::Record> {
     let mut records = Vec::new();
     super::block_index::load_dir(dir, &mut |r| records.push(r)).unwrap();
@@ -810,7 +823,7 @@ fn backfill_block_persists_its_index_record() {
     // Nothing held yet, so the finalized root is what the block must be.
     store.head.finalized_slot = slot;
     store.head.finalized_root = block_root;
-    store.backfill_block(staged.consumer.acquire(staged.reads[0]));
+    backfill_block(&mut store, staged.consumer.acquire(staged.reads[0]));
     drain(&mut store).unwrap();
 
     assert_eq!(store.finalized.slot_of(&block_root), Some(slot));
@@ -1028,7 +1041,7 @@ fn failed_finalized_promote_leaves_its_slot_unknown() {
         assert!(store.finalized.holds(held), "slot {held} landed");
     }
 
-    store.backfill_block(staged_top.consumer.acquire(staged_top.reads[1]));
+    backfill_block(&mut store, staged_top.consumer.acquire(staged_top.reads[1]));
     let prefill = prefills(&mut store).pop().expect("the history below");
     assert!(store.finalized.holds(400), "served again and written");
     assert_eq!(prefill.start + 31, 199, "one chain, 200 to 400, wanting below it");
@@ -1055,7 +1068,7 @@ fn wanted_parent_below_the_window_is_written() {
     assert_eq!(prefill.start + 31, 399, "the range right below the chain");
     assert_eq!(prefill.wanted_parent, root_parent, "and the root it wants, far below");
 
-    store.backfill_block(staged_parent.consumer.acquire(staged_parent.reads[0]));
+    backfill_block(&mut store, staged_parent.consumer.acquire(staged_parent.reads[0]));
     let prefill = first_prefill(&mut store);
     assert!(store.finalized.holds(300), "taken by root though outside the range");
     assert_eq!(prefill.start + 31, 299, "the chain now reaches 300");
@@ -1271,7 +1284,7 @@ fn coverage_is_persisted_once_the_writes_settle() {
     let root = block_root_fulu(&block);
     let mut staged = stage("persist_settled", &block, 1);
     following(&mut store, 40, root);
-    store.backfill_block(staged.consumer.acquire(staged.reads[0]));
+    backfill_block(&mut store, staged.consumer.acquire(staged.reads[0]));
     // Enough behind it that one turn cannot drain the queue.
     for _ in 0..super::io::MAX_WRITES_PER_LOOP {
         store.write_queue.push_back(super::PendingWrite::TruncateHistory {
@@ -1308,7 +1321,7 @@ fn failed_coverage_write_keeps_the_live_file() {
     // Opens, then fails every write with `ENOSPC`.
     std::os::unix::fs::symlink("/dev/full", &staged_path).unwrap();
     following(&mut store, 40, root);
-    store.backfill_block(staged.consumer.acquire(staged.reads[0]));
+    backfill_block(&mut store, staged.consumer.acquire(staged.reads[0]));
 
     let mut producer = silver_common::TCache::producer(TCacheId::NetworkIngress, 1 << 16);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1822,7 +1835,7 @@ fn rebuild_reads_pq_blocks_and_envelopes_across_a_hole() {
     let _ = std::fs::remove_dir_all(&store_path);
     let spec = std::sync::Arc::new(SpecConfig {
         gloas_fork_epoch: 0,
-        pq_fork_epoch: 1,
+        pq_fork_epoch: 32 / SLOTS_PER_EPOCH,
         ..SpecConfig::mainnet()
     });
 
@@ -1872,7 +1885,7 @@ fn backfilled_blob_block_under_the_column_floor_owes_no_columns() {
     // Finality far enough above that the block is past column retention.
     store.head.finalized_slot = slot + COLUMN_SLOTS_RETAINED + 32;
     store.head.finalized_root = root;
-    store.backfill_block(staged.consumer.acquire(staged.reads[0]));
+    backfill_block(&mut store, staged.consumer.acquire(staged.reads[0]));
     drain(&mut store).unwrap();
 
     assert_eq!(store.finalized.slot_of(&root), Some(slot), "the block landed");
@@ -1891,7 +1904,7 @@ fn column_floor_follows_the_configured_retention() {
 
         store.head.finalized_slot = slot + 2 * SLOTS_PER_EPOCH;
         store.head.finalized_root = block_root_fulu(&block);
-        store.backfill_block(staged.consumer.acquire(staged.reads[0]));
+        backfill_block(&mut store, staged.consumer.acquire(staged.reads[0]));
         drain(&mut store).unwrap();
         store.finalized.coverage().columns_missing(slot)
     };
@@ -2131,6 +2144,86 @@ fn genesis_survives_restart_and_serves_by_range_root_and_api() {
         assert!(block.canonical && block.finalized);
         assert_eq!((block.root, block.slot), (root, 0));
         assert_eq!(out.read_buffer(block.ssz.unwrap()).unwrap(), genesis);
+    }
+}
+
+#[test]
+fn pq_backfill_envelope_survives_restart_and_serves_by_range_and_root() {
+    use silver_beacon_state_data::SpecConfig;
+    use silver_common::{
+        P2pSend, RpcOutbound, RpcRequest, RpcResponse, StreamProtocol, TCache, TCacheProducer,
+        block_root_pq, ssz_view::XMSSPubkey,
+    };
+
+    use super::backfill::fixtures::{payload_pair, pq_reader};
+
+    let slot = 32;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let spec = std::sync::Arc::new(SpecConfig {
+        gloas_fork_epoch: 0,
+        pq_fork_epoch: slot / SLOTS_PER_EPOCH,
+        ..SpecConfig::mainnet()
+    });
+    let digest = |slot| spec.fork_digest_at(slot / SLOTS_PER_EPOCH, &[0; 32]);
+    let state = pq_reader(&[7; size_of::<XMSSPubkey>()], slot);
+    let (block, envelope) = payload_pair(slot, 2, silver_common::SignedBlockLayout::Pq);
+    let root = block_root_pq(&block);
+    place_block(path, slot, &block, root);
+    let load = || {
+        let mut store =
+            super::Store::load(path.into(), spec.clone(), CustodyChange::from_genesis(0)).unwrap();
+        following(&mut store, slot, root);
+        store
+    };
+    let mut staged = stage("pq_backfill_envelope", &envelope, 2);
+    let mut store = load();
+    first_prefill(&mut store);
+    assert!(store.finalized.coverage().envelope_missing(slot));
+    for (i, epoch_slot) in [slot - 1, slot].into_iter().enumerate() {
+        let context = super::BackfillContext { state: &state, fork_digest: digest(epoch_slot) };
+        store.backfill_envelope(staged.consumer.acquire(staged.reads[i]), context, &mut |_| {});
+        drain(&mut store).unwrap();
+        assert_eq!(store.finalized.coverage().envelope_missing(slot), i == 0);
+    }
+    drop(store);
+    let mut store = load();
+    assert!(!store.finalized.coverage().envelope_missing(slot));
+    let mut requests = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
+    let by_root = requests.write_with(32, |b| b.copy_from_slice(&root)).unwrap();
+    let mut req = silver_common::test_util::reader::<routes::Backfill>(
+        requests.cache_ref(),
+        "pq_env_req",
+        TReadMode::Sliding,
+    )
+    .unwrap();
+    let mut out = TCache::producer(TCacheId::StorageDelivery, 1 << 18);
+    let mut range = [0; 16];
+    range[..8].copy_from_slice(&slot.to_le_bytes());
+    range[8..].copy_from_slice(&1u64.to_le_bytes());
+    for (protocol, rpc) in [
+        (
+            StreamProtocol::ExecutionPayloadEnvelopesByRange,
+            RpcRequest::ExecutionPayloadEnvelopesByRange(range),
+        ),
+        (
+            StreamProtocol::ExecutionPayloadEnvelopesByRoot,
+            RpcRequest::ExecutionPayloadEnvelopesByRoot(typed::Read::produced(by_root)),
+        ),
+    ] {
+        request(&mut store, &mut req, PeerConnectionId::new(1, 0), protocol, rpc);
+        let sent = serve_peers(&mut store, digest, &mut out);
+        let [P2pSend::Rpc(RpcOutbound::Response(first)), P2pSend::Rpc(RpcOutbound::Response(last))] =
+            sent.as_slice()
+        else {
+            panic!("expected envelope and complete")
+        };
+        let RpcResponse::ExecutionPayloadEnvelope { ssz, fork_digest } = first.response else {
+            panic!("expected envelope")
+        };
+        assert_eq!(fork_digest, digest(slot));
+        assert_eq!(out.read_buffer(ssz.into_untyped()).unwrap(), envelope);
+        assert!(matches!(last.response, RpcResponse::Complete));
     }
 }
 

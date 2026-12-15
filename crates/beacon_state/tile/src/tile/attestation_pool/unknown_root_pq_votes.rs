@@ -1,17 +1,19 @@
 use std::mem;
 
 use silver_beacon_state_data::{B256, ShufflingId, Slot};
-use silver_common::ssz_view::{AttestationDataView, MAX_ATTESTING_INDICES_PQ};
+use silver_common::ssz_view::AttestationDataView;
+use silver_preset::pq_variant::ATTESTING_SET_LIMIT;
 
 use super::{
+    AttestationPool, VerifiedPqVote,
     unknown_root_votes::BUFFERED_SLOTS,
     vote_candidates::{MAX_SLOT_CANDIDATES, VoteCandidates},
 };
-use crate::{counters::BeaconStateCounters, tile::gossip::PreparedPqAttestation};
+use crate::counters::BeaconStateCounters;
 
 const MAX_BUFFERED_CANDIDATES: usize = BUFFERED_SLOTS * MAX_SLOT_CANDIDATES;
-/// Every vote of the slots kept.
-const MAX_BUFFERED_VOTES: usize = BUFFERED_SLOTS * MAX_ATTESTING_INDICES_PQ;
+/// Even at an epoch boundary the buffered slots span at most two sets.
+const MAX_BUFFERED_VOTES: usize = 2 * ATTESTING_SET_LIMIT;
 
 /// Signature-verified PQ votes waiting for their block or its payload. The
 /// checks that need the block run when it arrives.
@@ -26,8 +28,7 @@ pub(crate) struct CandidateVotes {
     /// The head shuffling the committee positions were read from.
     shuffling: ShufflingId,
     pub(crate) attesters: Vec<u32>,
-    /// The votes a local aggregator or a local block proof proves.
-    pub(crate) aggregated: Vec<PreparedPqAttestation>,
+    signed: Vec<VerifiedPqVote>,
 }
 
 impl CandidateVotes {
@@ -35,7 +36,7 @@ impl CandidateVotes {
     fn clear(&mut self) -> usize {
         let count = self.attesters.len();
         self.attesters.clear();
-        self.aggregated.clear();
+        self.signed.clear();
         count
     }
 }
@@ -55,8 +56,7 @@ impl UnknownRootPqVotes {
         data: AttestationDataView,
         data_root: B256,
         shuffling: ShufflingId,
-        attester: u32,
-        aggregated: Option<PreparedPqAttestation>,
+        vote: VerifiedPqVote,
     ) -> bool {
         let existing = self.candidates.find(data.slot(), data_root);
         let id = match existing {
@@ -71,11 +71,11 @@ impl UnknownRootPqVotes {
         };
         let votes = &mut self.votes[id];
         if existing.is_none() {
-            debug_assert!(votes.attesters.is_empty() && votes.aggregated.is_empty());
+            debug_assert!(votes.attesters.is_empty() && votes.signed.is_empty());
             votes.shuffling = shuffling;
         }
-        votes.attesters.push(attester);
-        votes.aggregated.extend(aggregated);
+        votes.attesters.push(vote.attester);
+        votes.signed.push(vote);
         self.vote_count += 1;
         existing.is_none()
     }
@@ -99,6 +99,14 @@ impl UnknownRootPqVotes {
 
     pub(crate) fn shuffling(&self, id: usize) -> ShufflingId {
         self.votes[id].shuffling
+    }
+
+    /// Move the verified signatures only after the block-dependent checks pass.
+    pub(crate) fn promote_into(&mut self, id: usize, pool: &mut AttestationPool) {
+        let candidate = &self.candidates[id];
+        for vote in self.votes[id].signed.drain(..) {
+            pool.pq.insert(candidate.data(), *candidate.data_root(), vote);
+        }
     }
 
     /// Candidate `id`'s votes, leaving it empty until its slot is pruned.
@@ -130,7 +138,7 @@ impl UnknownRootPqVotes {
 
 #[cfg(test)]
 mod tests {
-    use silver_common::ssz_view::ATTESTATION_DATA_SIZE;
+    use silver_common::ssz_view::{ATTESTATION_DATA_SIZE, SINGLE_ATT_PQ_SIZE, XMSS_PUBKEY_SIZE};
 
     use super::*;
 
@@ -140,7 +148,11 @@ mod tests {
         data[..8].copy_from_slice(&slot.to_le_bytes());
         data[16..48].copy_from_slice(&root);
         let shuffling = ShufflingId { dependent_root: [shuffling; 32], ..Default::default() };
-        votes.insert(AttestationDataView::new(&data), root, shuffling, attester, None)
+        let mut single = [0; SINGLE_ATT_PQ_SIZE];
+        single[8..16].copy_from_slice(&u64::from(attester).to_le_bytes());
+        single[16..16 + ATTESTATION_DATA_SIZE].copy_from_slice(&data);
+        let vote = VerifiedPqVote::new(&single, [0; XMSS_PUBKEY_SIZE], [0; 32]);
+        votes.insert(AttestationDataView::new(&data), root, shuffling, vote)
     }
 
     fn attesters(votes: &UnknownRootPqVotes, slot: Slot) -> Vec<u32> {

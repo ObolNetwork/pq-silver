@@ -1,11 +1,13 @@
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, Epoch, MIN_SEED_LOOKAHEAD, PTC_SIZE, SLOTS_PER_EPOCH, ShufflingId, Slot,
+    B256, Epoch, MIN_SEED_LOOKAHEAD, SLOTS_PER_EPOCH, ShufflingId, Slot,
 };
 use silver_common::PayloadResolution;
 
-use super::{ExecutionStatus, ForkChoice, GENESIS_EPOCH, NULL, PayloadStatus, ROOT};
-use crate::stf::BlockVote;
+use super::{
+    ExecutionStatus, ForkChoice, GENESIS_EPOCH, NULL, PROPOSER_SCORE_BOOST_PERCENT, PayloadStatus,
+    ROOT,
+};
 
 impl ForkChoice {
     /// Fold `self.weight_deltas` (staged by the caller) into the node weights.
@@ -133,18 +135,6 @@ impl ForkChoice {
         self.checkpoint_block_of(self.find_node_idx(root)?, epoch_start_slot)
     }
 
-    /// Spec `validate_on_attestation`, except that a vote for an unknown
-    /// block passes.
-    pub fn is_consistent_vote(&self, vote: &BlockVote) -> bool {
-        let target = &vote.target;
-        let Some(idx) = self.find_node_idx(&target.block_root) else {
-            return true;
-        };
-        self.nodes[idx].slot <= target.attestation_slot &&
-            self.checkpoint_block_of(idx, target.target_epoch * SLOTS_PER_EPOCH) ==
-                Some(vote.target_root)
-    }
-
     pub fn shuffling_dependent_root(&self, root: &B256, epoch: Epoch) -> Option<B256> {
         self.get_checkpoint_block(root, compute_shuffling_dependent_slot(epoch))
     }
@@ -158,8 +148,8 @@ impl ForkChoice {
         if head.slot + 1 != slot {
             return full;
         }
-        full && head.ptc.untimely_count() <= PTC_SIZE / 2 &&
-            head.ptc.unavailable_count() <= PTC_SIZE / 2
+        let threshold = self.ptc_size(head.slot) / 2;
+        full && head.ptc.untimely_count() <= threshold && head.ptc.unavailable_count() <= threshold
     }
 
     /// Spec `is_valid_dependent_root`: on some branch the block is, or can
@@ -281,9 +271,6 @@ impl ForkChoice {
         if !n.payload.verified {
             return false;
         }
-        if n.ptc.present_count() > PTC_SIZE / 2 && n.ptc.da_count() > PTC_SIZE / 2 {
-            return true;
-        }
         let boost = self.proposer_boost_root;
         if boost == [0u8; 32] {
             return true;
@@ -293,8 +280,22 @@ impl ForkChoice {
         };
 
         let b = &self.nodes[bidx];
-        // Boost does not extend this node, or extends its FULL payload → extend.
-        b.parent_ix != idx || b.payload.parent_status == PayloadStatus::Full
+        if b.parent_ix != idx || b.payload.parent_status == PayloadStatus::Full {
+            return true;
+        }
+
+        let size = self.ptc_size(n.slot);
+        let timely = n.ptc.present_count();
+        let available = n.ptc.da_count();
+        if timely <= size / 2 || available <= size / 2 {
+            return false;
+        }
+        // PQ additionally requires yes - no > boost on each question.
+        // Positions with no vote contribute to neither side.
+        let margin = size * PROPOSER_SCORE_BOOST_PERCENT as usize / 100;
+        !self.pq_active() ||
+            (timely > n.ptc.untimely_count() + margin &&
+                available > n.ptc.unavailable_count() + margin)
     }
 
     /// Update `parent_idx`'s best child / best-descendant on the payload branch

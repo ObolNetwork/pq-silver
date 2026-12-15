@@ -105,7 +105,7 @@ impl ShufflingEntry {
             &view.validators,
             &view.randao_mixes,
             request.id.epoch,
-            (request.id.epoch >= view.imm.pq_fork_epoch).then(|| view.epoch.pq_tail()),
+            request.id.is_pq.then(|| view.epoch.pq_tail()),
             &mut self.shuffled_indices,
         );
         self.required_validator_count = self.shuffled_indices.last().map_or(0, |&i| i as usize + 1);
@@ -345,13 +345,13 @@ mod tests {
         let mut owner = BeaconStateOwner::new(BeaconState::for_test(
             EpochStateFinalized::default(),
             &seeds,
-            70,
+            2 * SLOTS_PER_EPOCH + 6,
         ));
         let base = owner.roll_fresh();
         let mut fork = owner.apply_block_view(base);
         fork.view.slot.state_mut().latest_block_root = [branch; 32];
-        for slot in [0, 31, 63] {
-            fork.view.block_roots.set(slot, [branch; 32]);
+        for slot in [0, SLOTS_PER_EPOCH - 1, 2 * SLOTS_PER_EPOCH - 1] {
+            fork.view.block_roots.set(slot as u32, [branch; 32]);
         }
         let id = fork.commit();
         (owner, id)
@@ -425,8 +425,8 @@ mod tests {
         let mut cache = ShufflingCache::with_capacity(8);
         cache.protect_head(&owner.read_view(id));
         let mut fork = owner.apply_block_view(id);
-        fork.view.slot.state_mut().slot = 96;
-        fork.view.block_roots.set(95, [1; 32]);
+        fork.view.slot.state_mut().slot = 3 * SLOTS_PER_EPOCH;
+        fork.view.block_roots.set((3 * SLOTS_PER_EPOCH - 1) as u32, [1; 32]);
         let advanced = fork.commit();
         let view = owner.read_view(advanced);
         cache.protect_head(&view);

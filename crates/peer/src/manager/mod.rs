@@ -211,6 +211,8 @@ pub struct PeerManager {
     /// Advertised from boot although their topics subscribe only once
     /// Following.
     long_lived_syncnets: u8,
+    /// An empty bitfield and an absent ENR field are distinct at PQ.
+    advertised_syncnets: Option<u8>,
     earliest_available_slot: u64,
 
     /// Our data-column custody set (bitmask of column indices), derived from
@@ -306,6 +308,7 @@ impl PeerManager {
             database,
             status: None,
             long_lived_syncnets: MetadataView::syncnets(&metadata),
+            advertised_syncnets: Some(MetadataView::syncnets(&metadata)),
             metadata,
             earliest_available_slot: u64::MAX,
             custody_columns,

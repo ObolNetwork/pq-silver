@@ -41,6 +41,12 @@ impl SigningDomains {
         Self { spec: spec.clone(), genesis_validators_root }
     }
 
+    /// PQ redraws proposers at a live upgrade. At genesis the proposer
+    /// schedule is already known, so preferences are allowed in epoch zero.
+    pub fn preferences_allowed(&self, slot: u64) -> bool {
+        self.spec.pq_fork_epoch == 0 || slot / SLOTS_PER_EPOCH != self.spec.pq_fork_epoch
+    }
+
     pub fn signing_root(&self, domain_type: u32, slot: u64, object_root: &[u8; 32]) -> [u8; 32] {
         let version = self.spec.fork_version_at(slot / SLOTS_PER_EPOCH);
         let domain = compute_domain(domain_type, version, &self.genesis_validators_root);

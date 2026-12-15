@@ -334,20 +334,21 @@ fn local_double_vote_against_an_evicted_public_vote_is_accepted() {
         [(false, Err(LocalGossipFailure::ConflictingAttestation)), (true, Ok(()))]
     {
         let mut rig = Votes::started(0);
-        let (public, subnet) = rig.vote_in(1, 0);
-        let (local, _) = rig.vote_in(1, 1);
-        rig.submit(&public, subnet, false);
+        // Validator 0 can be assigned to the last slot on minimal. Start
+        // early enough to reuse the same history lane two slots later.
+        let first = rig.duty_where(1, |_, committee| !committee.is_empty());
+        let public = rig.signed_vote(&first, first.committee[0], 0);
+        let local = rig.signed_vote(&first, first.committee[0], 1);
+        rig.submit(&public, first.subnet, false);
         assert_eq!(rig.step().relayed_votes(), 1);
         if evicted {
-            let public_slot = SingleAttestationView::slot(&public);
-            let later =
-                rig.duty_where(1, |slot, _| slot > public_slot && (slot - public_slot) % 2 == 0);
+            let later = rig.duty_where(1, |slot, _| slot == first.slot + 2);
             let newer = rig.signed_vote(&later, later.committee[0], 0);
             rig.submit(&newer, later.subnet, false);
             assert_eq!(rig.step().relayed_votes(), 1, "the newer vote is public");
         }
 
-        rig.submit(&local, subnet, true);
+        rig.submit(&local, first.subnet, true);
         let drained = rig.step();
 
         assert_eq!(drained.verdicts(), [verdict], "evicted: {evicted}");

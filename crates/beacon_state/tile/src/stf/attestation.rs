@@ -1,12 +1,18 @@
 use blst::min_pk::PublicKey;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, Checkpoint, Epoch, EpochView, Immutable, PARTICIPATION_WEIGHTS, ParticipationWriteView,
-    SLOTS_PER_EPOCH, Slot, SlotStateWriteView, StateWriterView, TIMELY_HEAD_FLAG,
-    TIMELY_SOURCE_FLAG, TIMELY_TARGET_FLAG, TreeSpec, ValidatorsView,
+    B256, Checkpoint, Epoch, EpochView, Immutable, MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
+    PARTICIPATION_WEIGHTS, PARTICIPATION_WEIGHTS_PQ, ParticipationWriteView, SLOTS_PER_EPOCH, Slot,
+    SlotStateWriteView, StateView, StateWriterView, TIMELY_HEAD_FLAG, TIMELY_SOURCE_FLAG,
+    TIMELY_TARGET_FLAG, TreeSpec, ValidatorsView,
     bls::{self, SigBatch},
+    pq::xmss_pubkey,
+    pq_variant::{AttestingSet, LANES},
+    xmss::SignatureCheck,
 };
-use silver_common::ssz_view::{AttestationDataView, AttestationView, bitvector_word};
+use silver_common::ssz_view::{
+    AttestationDataView, AttestationPqView, AttestationView, XMSSSignature, bitvector_word,
+};
 
 use crate::{
     error::{AttestationError, Result},
@@ -62,7 +68,20 @@ pub struct AttestedCommittees<'a> {
 
 impl<'a> AttestedCommittees<'a> {
     pub fn new(att: &'a [u8], shuffling: &'a EpochShuffling<'a>) -> Result<Self, AttestationError> {
-        let committee_bits = bitvector_word(AttestationView::committee_bits(att));
+        Self::from_fields(
+            shuffling,
+            AttestationView::data(att).slot(),
+            bitvector_word(AttestationView::committee_bits(att)),
+            AttestationView::aggregation_bits(att),
+        )
+    }
+
+    fn from_fields(
+        shuffling: &'a EpochShuffling<'a>,
+        slot: Slot,
+        committee_bits: u64,
+        agg_bits: &'a [u8],
+    ) -> Result<Self, AttestationError> {
         if committee_bits == 0 {
             return Err(AttestationError::EmptyCommitteeBits);
         }
@@ -74,12 +93,7 @@ impl<'a> AttestedCommittees<'a> {
                 bits: committee_bits,
             });
         }
-        Ok(Self {
-            shuffling,
-            slot: AttestationView::data(att).slot(),
-            committee_bits,
-            agg_bits: AttestationView::aggregation_bits(att),
-        })
+        Ok(Self { shuffling, slot, committee_bits, agg_bits })
     }
 
     pub fn resolve(
@@ -95,6 +109,62 @@ impl<'a> AttestedCommittees<'a> {
         let committees = Self::new(att, epoch_shuffling)?;
         committees.check_indices_addressable(validators_count)?;
         Ok(committees)
+    }
+
+    fn collect_pq(
+        att: &'a [u8],
+        shuffling: &'a EpochShuffling<'a>,
+        validators_count: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<(), AttestationError> {
+        if shuffling.is_empty() {
+            return Err(AttestationError::EmptyShuffling);
+        }
+        let committees = Self::from_fields(
+            shuffling,
+            AttestationPqView::data(att).slot(),
+            bitvector_word(AttestationPqView::committee_bits(att)),
+            AttestationPqView::aggregation_bits(att),
+        )?;
+        committees.check_indices_addressable(validators_count)?;
+        committees.collect_participants(out)?;
+        // The list is ordered by validator index, independently of committee order.
+        if out.len() != AttestationPqView::signatures(att).len() ||
+            out.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            return Err(AttestationError::Malformed { len: att.len() });
+        }
+        Ok(())
+    }
+
+    /// Append the attesting validator indices to `out`, in ascending order:
+    /// committee order is shuffled, and a monotonic sweep makes the
+    /// per-attester column reads that follow sequential.
+    fn collect_participants(&self, out: &mut Vec<u32>) -> Result<(), AttestationError> {
+        out.clear();
+        let mut agg_offset = 0usize;
+        for (committee, base) in self.committees() {
+            let before = out.len();
+            for (j, &validator_idx) in committee.iter().enumerate() {
+                if self.attested(base + j) {
+                    out.push(validator_idx);
+                }
+            }
+            if out.len() == before {
+                return Err(AttestationError::EmptyCommittee);
+            }
+            agg_offset += committee.len();
+        }
+
+        let bitlist_len = merkle::bitlist_len(self.agg_bits);
+        if bitlist_len != agg_offset {
+            return Err(AttestationError::BitlistLenMismatch {
+                expected: agg_offset,
+                got: bitlist_len,
+            });
+        }
+        out.sort_unstable();
+        Ok(())
     }
 
     fn indices(&self) -> impl Iterator<Item = usize> + use<'_> {
@@ -241,6 +311,71 @@ pub fn collect_sigs_single_attestation(
     Ok(())
 }
 
+/// Pass 1 for PQ. A shuffling orders the bits, but validator indices order
+/// the individual signatures. Resolve and sort before pairing the two.
+pub fn verify_attestation_pq(
+    rv: &StateView,
+    shuffling: &ShufflingRef<'_>,
+    att: &[u8],
+    indices: &mut Vec<u32>,
+) -> Result<(), AttestationError> {
+    if !AttestationPqView::check_canonical(att) {
+        return Err(AttestationError::Malformed { len: att.len() });
+    }
+    let data = AttestationPqView::data(att);
+    let shuffling = shuffling.for_target(data.target_epoch() == rv.slot.current_epoch());
+    AttestedCommittees::collect_pq(att, shuffling, rv.validators.count(), indices)?;
+    if !verify_attesters_pq(
+        rv.imm,
+        &rv.epoch,
+        &rv.validators,
+        data,
+        indices.iter().copied().map(u64::from),
+        AttestationPqView::signatures(att),
+    ) {
+        return Err(AttestationError::BadSignature);
+    }
+    Ok(())
+}
+
+/// Shared by ordinary votes and both sides of a slashing. Callers have
+/// checked that the indices are strictly ascending and in range.
+pub(super) fn verify_attesters_pq(
+    imm: &Immutable,
+    epoch: &EpochView,
+    validators: &ValidatorsView,
+    data: AttestationDataView,
+    indices: impl ExactSizeIterator<Item = u64>,
+    signatures: &[XMSSSignature],
+) -> bool {
+    if signatures.is_empty() || indices.len() != signatures.len() {
+        return false;
+    }
+    let domain = bls::compute_domain(
+        bls::DOMAIN_BEACON_ATTESTER,
+        epoch.fork_version_at(data.target_epoch()),
+        &imm.genesis_validators_root,
+    );
+    let signing_root =
+        bls::compute_signing_root(&ssz_hash::hash_attestation_data(data.as_bytes()), &domain);
+    let mut checks = indices.zip(signatures).map(|(vi, signature)| SignatureCheck {
+        public_key: xmss_pubkey(validators.pubkey(vi as usize)),
+        signing_root,
+        signature,
+    });
+    // Check one SIMD batch at a time. Block budgets belong to the body,
+    // independently of validating a single indexed attestation.
+    let mut valid = [false; LANES];
+    while checks.len() != 0 {
+        let batch = &mut valid[..checks.len().min(LANES)];
+        SignatureCheck::verify_batch(checks.by_ref().take(batch.len()), batch);
+        if batch.contains(&false) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Pass 2 — full data + state-dep validation, apply participation flags +
 /// proposer rewards.
 pub struct BlockAttestations<'a> {
@@ -270,7 +405,7 @@ impl<'a> BlockAttestations<'a> {
             previous_epoch: current_epoch.saturating_sub(1),
             payload_index: parent_slot.map(|parent| slot.state().payload_available(parent) as u64),
             base_reward_per_increment: EFFECTIVE_BALANCE_INCREMENT * BASE_REWARD_FACTOR /
-                integer_sqrt(slot.total_active_balance(current_epoch)),
+                integer_sqrt(slot.total_active_stake(current_epoch)),
             shuffling,
         }
     }
@@ -290,6 +425,7 @@ impl<'a> BlockAttestations<'a> {
         let proposer_reward_denominator =
             (WEIGHT_DENOMINATOR - PROPOSER_WEIGHT) * WEIGHT_DENOMINATOR / PROPOSER_WEIGHT;
         let mut proposer_reward = 0u64;
+        let mut orbit_signatures = 0;
         for_each_ssz_list_item(
             attestation_data,
             |start, end| AttestationError::BadOffsets {
@@ -298,29 +434,37 @@ impl<'a> BlockAttestations<'a> {
                 parent_len: attestation_data.len(),
             },
             |att| {
-                let reward_numerator = self.process(view, att, votes_sink, scratch)?;
-                proposer_reward += reward_numerator / proposer_reward_denominator;
+                let applied = self.process(view, att, votes_sink, scratch)?;
+                proposer_reward += applied.proposer_reward_numerator / proposer_reward_denominator;
+                orbit_signatures += applied.orbit_signatures;
                 Ok(())
             },
         )?;
+        if orbit_signatures > MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK {
+            return Err(AttestationError::TooManyOrbitSignatures {
+                count: orbit_signatures,
+                max: MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
+            });
+        }
 
         let balance = view.balances.get(proposer_index as usize);
         view.balances.set(proposer_index, balance.saturating_add(proposer_reward));
         Ok(proposer_reward)
     }
 
-    /// Returns the proposer reward numerator.
     fn process(
         &self,
         view: &mut StateWriterView,
         att: &[u8],
         votes_sink: &mut VoteBatch<BlockVote>,
         scratch: &mut StfScratch,
-    ) -> Result<u64, AttestationError> {
+    ) -> Result<AppliedFlags, AttestationError> {
         let current_slot = view.slot.state().slot;
         let is_gloas = self.epoch.since_gloas(view.imm);
+        let is_pq = self.epoch.is_pq(view.imm);
+        let data = if is_pq { AttestationPqView::data(att) } else { AttestationView::data(att) };
         validate::validate_attestation_data_view(
-            AttestationView::data(att),
+            data,
             current_slot,
             self.current_epoch,
             self.previous_epoch,
@@ -328,7 +472,7 @@ impl<'a> BlockAttestations<'a> {
             self.epoch.min_attestation_inclusion_delay(view.imm),
         )?;
 
-        let parsed = ParsedAttestationData::parse(AttestationView::data(att));
+        let parsed = ParsedAttestationData::parse(data);
         let is_current = self.target_is_current(parsed.target_epoch)?;
         parsed.check_source(self.justified(is_current))?;
 
@@ -346,20 +490,47 @@ impl<'a> BlockAttestations<'a> {
             attestation_slot: parsed.att_slot,
             payload_present: parsed.payload_present(),
         };
-        self.collect_participants(view.validators.count(), att, is_current, &mut scratch.active)?;
+        let count = view.validators.count();
+        let attesting_set = if is_pq {
+            let shuffling = self.shuffling.for_target(is_current);
+            AttestedCommittees::collect_pq(att, shuffling, count, &mut scratch.active)?;
+            let epoch = parsed.target_epoch;
+            Some(
+                self.epoch
+                    .pq_tail()
+                    .get(epoch)
+                    .ok_or(AttestationError::MissingAttestingSet { epoch })?,
+            )
+        } else {
+            AttestedCommittees::resolve(att, self.shuffling, is_current, count)?
+                .collect_participants(&mut scratch.active)?;
+            None
+        };
         votes_sink.push(BlockVote { target, target_root: *parsed.target_root }, &scratch.active);
         let attesters = &scratch.active;
 
-        if flags == 0 {
-            return Ok(0);
+        if flags == 0 && !is_pq {
+            return Ok(AppliedFlags::default());
         }
         // Distinct `Previous`/`Current` types can't share one binding, so branch
         // and let each arm monomorphise the generic helper for its column.
         let validators = view.validators.reader();
         let applied = if is_current {
-            self.apply_flags(&mut view.current_participation, &validators, attesters, flags)
+            self.apply_flags(
+                &mut view.current_participation,
+                &validators,
+                attesters,
+                flags,
+                attesting_set,
+            )
         } else {
-            self.apply_flags(&mut view.previous_participation, &validators, attesters, flags)
+            self.apply_flags(
+                &mut view.previous_participation,
+                &validators,
+                attesters,
+                flags,
+                attesting_set,
+            )
         };
 
         view.slot.epoch_balances_mut().add_target_attesters(is_current, applied.new_target_eb);
@@ -376,7 +547,7 @@ impl<'a> BlockAttestations<'a> {
             );
         }
 
-        Ok(applied.proposer_reward_numerator)
+        Ok(applied)
     }
 
     fn target_is_current(&self, target: Epoch) -> Result<bool, AttestationError> {
@@ -395,55 +566,23 @@ impl<'a> BlockAttestations<'a> {
         if is_current { es.current_justified_checkpoint } else { es.previous_justified_checkpoint }
     }
 
-    /// Append the attesting validator indices to `out`, in ascending order:
-    /// committee order is shuffled, and a monotonic sweep makes the
-    /// per-attester column reads that follow sequential.
-    fn collect_participants(
-        &self,
-        validator_count: usize,
-        att: &[u8],
-        is_current: bool,
-        out: &mut Vec<u32>,
-    ) -> Result<(), AttestationError> {
-        let committees =
-            AttestedCommittees::resolve(att, self.shuffling, is_current, validator_count)?;
-
-        out.clear();
-        let mut agg_offset = 0usize;
-        for (committee, base) in committees.committees() {
-            let before = out.len();
-            for (j, &validator_idx) in committee.iter().enumerate() {
-                if committees.attested(base + j) {
-                    out.push(validator_idx);
-                }
-            }
-            if out.len() == before {
-                return Err(AttestationError::EmptyCommittee);
-            }
-            agg_offset += committee.len();
-        }
-
-        let bitlist_len = merkle::bitlist_len(AttestationView::aggregation_bits(att));
-        if bitlist_len != agg_offset {
-            return Err(AttestationError::BitlistLenMismatch {
-                expected: agg_offset,
-                got: bitlist_len,
-            });
-        }
-        out.sort_unstable();
-        Ok(())
-    }
-
     fn apply_flags<M: TreeSpec<Val = u8>>(
         &self,
         participation: &mut ParticipationWriteView<M>,
         validators: &ValidatorsView,
         attesters: &[u32],
         flags: u8,
+        attesting_set: Option<&AttestingSet>,
     ) -> AppliedFlags {
         let mut applied = AppliedFlags::default();
         let epoch_increments = self.epoch.increments();
+        let weights =
+            if attesting_set.is_some() { PARTICIPATION_WEIGHTS_PQ } else { PARTICIPATION_WEIGHTS };
         for &vi in attesters {
+            // Count every included orbit signature, even if an earlier vote
+            // already earned all its flags or this vote is no longer timely.
+            let orbit = attesting_set.filter(|set| set.contains_orbit(vi));
+            applied.orbit_signatures += usize::from(orbit.is_some());
             let prev = participation.get(vi as usize);
             let gained = flags & !prev;
             if gained == 0 {
@@ -456,10 +595,14 @@ impl<'a> BlockAttestations<'a> {
                 validators.effective_balance(vi as usize),
                 "stale effective-balance increment for validator {vi}",
             );
-            let weight: u64 =
-                (0..3).map(|fi| u64::from(gained >> fi & 1) * PARTICIPATION_WEIGHTS[fi]).sum();
-            applied.proposer_reward_numerator +=
-                increments * self.base_reward_per_increment * weight;
+            let weight: u64 = (0..3).map(|fi| u64::from(gained >> fi & 1) * weights[fi]).sum();
+            let mut base = increments * self.base_reward_per_increment;
+            if let Some(set) = orbit {
+                // Spec get_attester_base_reward rounds before applying flag weights.
+                base = (u128::from(base) * u128::from(set.orbit_candidate_count) /
+                    set.orbit.len() as u128) as u64;
+            }
+            applied.proposer_reward_numerator += base * weight;
             if gained & TIMELY_TARGET_FLAG != 0 && !validators.is_slashed(vi as usize) {
                 applied.new_target_eb += effective_balance;
             }
@@ -577,6 +720,7 @@ impl<'a> ParsedAttestationData<'a> {
 #[derive(Default)]
 struct AppliedFlags {
     proposer_reward_numerator: u64,
+    orbit_signatures: usize,
     /// Gloas builder-payment weight: effective balance of the attesters this
     /// attestation brought from no participation to some.
     first_participation_eb: u64,
@@ -586,14 +730,14 @@ struct AppliedFlags {
 
 #[cfg(test)]
 mod tests {
-    use super::{AttestedCommittees, EpochShuffling};
+    use super::{AttestedCommittees, EpochShuffling, SLOTS_PER_EPOCH};
 
     /// `attested_count` short-circuits the committee walk, so it has to agree
     /// with the `members` walk on every bitlist shape — including ones too
     /// short to cover the members.
     #[test]
     fn attested_count_matches_walk() {
-        let shuffled: Vec<u32> = (0..640).collect();
+        let shuffled: Vec<u32> = (0..20 * SLOTS_PER_EPOCH as u32).collect();
         let shuffling = EpochShuffling::with_committees_per_slot(&shuffled, 2);
 
         for agg_bits in [

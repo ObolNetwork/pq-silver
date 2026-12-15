@@ -45,6 +45,9 @@ pub struct ForkChoiceNode {
     pub payload: PayloadAxis,
     pub(super) ptc: PtcVotes,
     pub timely: bool,
+    /// Block arrival before the PTC deadline, which is later than the
+    /// attestation deadline used for `timely`.
+    pub(crate) ptc_timely: bool,
 }
 
 impl ForkChoiceNode {
@@ -130,11 +133,13 @@ impl PtcVotes {
     pub(super) fn record_mask(
         &mut self,
         positions: &[u64; PTC_MASK_WORDS],
+        size: usize,
         present: bool,
         da: bool,
     ) {
-        for (w, &positions) in positions.iter().enumerate() {
-            self.record_word(w, positions, present, da);
+        for (w, &positions) in positions.iter().take(size.div_ceil(64)).enumerate() {
+            let valid = u64::MAX >> (64 - (size - w * 64).min(64));
+            self.record_word(w, positions & valid, present, da);
         }
     }
 
@@ -170,19 +175,19 @@ impl PtcVotes {
     }
 
     #[cfg(any(test, feature = "ef_tests"))]
-    pub(super) fn timeliness(&self) -> [Option<bool>; PTC_SIZE] {
-        self.optional(&self.present)
+    pub(super) fn timeliness(&self, size: usize) -> Vec<Option<bool>> {
+        self.optional(&self.present, size)
     }
 
     /// Data-availability votes (see `timeliness`).
     #[cfg(any(test, feature = "ef_tests"))]
-    pub(super) fn availability(&self) -> [Option<bool>; PTC_SIZE] {
-        self.optional(&self.da)
+    pub(super) fn availability(&self, size: usize) -> Vec<Option<bool>> {
+        self.optional(&self.da, size)
     }
 
     #[cfg(any(test, feature = "ef_tests"))]
-    fn optional(&self, value: &[u64; PTC_MASK_WORDS]) -> [Option<bool>; PTC_SIZE] {
-        let mut out = [None; PTC_SIZE];
+    fn optional(&self, value: &[u64; PTC_MASK_WORDS], size: usize) -> Vec<Option<bool>> {
+        let mut out = vec![None; size];
         for (i, slot) in out.iter_mut().enumerate() {
             let (w, b) = (i / 64, i % 64);
             if self.voted[w] & (1u64 << b) != 0 {

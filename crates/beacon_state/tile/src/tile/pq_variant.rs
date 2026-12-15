@@ -1,74 +1,47 @@
-use silver_beacon_state_data::{
-    B256, BeaconState, BodyOffsets, Epoch, EpochView, EpochWriteView, Slot, SpecConfig,
-    StateReadView, StateWriterView, ValidatorsView, pq_variant::StateTail,
-};
+use silver_beacon_state_data::{EpochView, Slot, SpecConfig, StateReadView, StateWriterView};
 use silver_common::{
-    ForkName, NewGossipMsg, compute_subnet_for_attestation,
-    ssz_view::{AttestationDataView, AttestationPqView, AttesterSlashingPqView},
+    ForkName, NewGossipMsg, compute_subnet_for_attestation, ssz_view::AttestationDataView,
 };
 
 use super::{BeaconStateTile, Feedback, Producers, attestation_pool::AttestationPool};
 use crate::{
-    Error, Result,
-    stf::{BlockInput, BlockVote, BlockVotes, EpochShuffling, StfScratch, VoteTarget},
+    Result,
+    stf::{
+        BlockAttestations, BlockInput, BlockVote, BlockVotes, EpochShuffling, StfScratch,
+        VoteTarget, process_attester_slashings,
+    },
 };
 
-pub(crate) fn validate_body(body: &BodyOffsets) -> Result<()> {
-    if !body.attestations().is_some_and(AttestationPqView::check_list) ||
-        !body.attester_slashings().is_some_and(AttesterSlashingPqView::check_list)
-    {
-        return Err(Error::UnsupportedPqAttestations);
-    }
-    Ok(())
+pub(crate) fn validate_body(input: &BlockInput) -> Result<()> {
+    // The same canonical SSZ and signature budgets as block gossip, including
+    // when a locally built block skips the signature pass.
+    input.body.validate().map_err(|e| input.invalid(e.into()))
 }
 
 pub(crate) fn process_attestations(
-    _cfg: &SpecConfig,
-    _view: &mut StateWriterView,
-    _epoch: &EpochView,
+    cfg: &SpecConfig,
+    view: &mut StateWriterView,
+    epoch: &EpochView,
     input: &BlockInput,
-    _parent_slot: Slot,
-    _scratch: &mut StfScratch,
-    _out: &mut BlockVotes,
+    parent_slot: Slot,
+    scratch: &mut StfScratch,
+    out: &mut BlockVotes,
 ) -> Result<u64> {
-    debug_assert!(validate_body(&input.body).is_ok());
-    Ok(0)
+    let slashings = input.body.attester_slashings().expect("validated PQ body");
+    let attestations = input.body.attestations().expect("validated PQ body");
+    let slashing_reward =
+        process_attester_slashings(view, *epoch, cfg, slashings, &mut out.slashed)?;
+    let votes = BlockAttestations::new(
+        &view.slot,
+        *epoch,
+        input.header.slot,
+        Some(parent_slot),
+        input.shuffling,
+    );
+    let attestation_reward =
+        votes.process_body(view, attestations, input.proposer_index(), &mut out.votes, scratch)?;
+    Ok(slashing_reward + attestation_reward)
 }
-
-pub(crate) fn attesting_indices(
-    validators: &ValidatorsView,
-    _tail: &StateTail,
-    epoch: Epoch,
-    out: &mut Vec<u32>,
-) {
-    validators.active_indices_into(epoch, out);
-}
-
-pub(crate) fn proposer_candidates(
-    validators: &ValidatorsView,
-    _tail: &StateTail,
-    epoch: Epoch,
-    out: &mut Vec<u32>,
-) {
-    validators.active_indices_into(epoch, out);
-}
-
-pub(crate) fn before_ptc_window(
-    _view: &mut StateWriterView,
-    _epoch: &mut EpochWriteView,
-    _current: Epoch,
-) {
-}
-
-pub(crate) fn after_ptc_window(
-    _view: &mut StateWriterView,
-    _epoch: &mut EpochWriteView,
-    _current: Epoch,
-    _lookahead: &EpochShuffling,
-) {
-}
-
-pub(crate) fn initialize_tail(_view: &mut StateWriterView, _epoch: &mut EpochWriteView) {}
 
 pub(crate) fn genesis_body_tail() -> &'static [u8] {
     &[]
@@ -76,20 +49,17 @@ pub(crate) fn genesis_body_tail() -> &'static [u8] {
 
 impl AttestationPool {
     pub(super) fn pack_pq(
-        &mut self,
-        _view: &StateReadView,
-        _slot: Slot,
-        _parent: B256,
-        _full: bool,
+        &self,
+        proposal: super::attestation_pool::PqProposal,
+        slashing_signatures: usize,
         attestations: &mut Vec<u8>,
-        tail: &mut Vec<u8>,
     ) {
-        attestations.clear();
-        tail.clear();
+        use silver_beacon_state_data::MAX_ATTESTATION_SIGNATURES_PER_BLOCK;
+
+        let budget = MAX_ATTESTATION_SIGNATURES_PER_BLOCK.saturating_sub(slashing_signatures);
+        self.pq.pack(proposal, budget, attestations);
     }
 }
-
-pub(crate) fn initialize_genesis(_state: &mut BeaconState, _spec: &SpecConfig) {}
 
 pub(super) fn check_vote(
     _head: &StateReadView,
@@ -130,25 +100,18 @@ impl BeaconStateTile {
     }
 
     pub(super) fn record_pq_block_vote(&mut self, vote: &BlockVote, indices: &[u32], count: usize) {
-        if self.fork_choice.is_consistent_vote(vote) {
-            self.fork_choice.record_votes(&vote.target, indices, count);
-        }
-    }
-
-    pub(super) fn defer_pq_aggregate(
-        &mut self,
-        aggregate: NewGossipMsg,
-        producers: &mut Producers,
-    ) {
-        self.handle_gossip(aggregate.ssz, aggregate, false, producers);
+        self.fork_choice.record_pq_block_vote(vote, indices, count);
     }
 
     pub(super) fn handle_pq_operation(
         &mut self,
-        _message: &NewGossipMsg,
-        _data: &[u8],
+        message: &NewGossipMsg,
+        data: &[u8],
         _producers: &mut Producers,
     ) -> Feedback {
-        Feedback::reject("unsupported PQ operation")
+        match message.topic {
+            silver_common::GossipTopic::AttesterSlashing => self.handle_pq_attester_slashing(data),
+            _ => Feedback::reject("unsupported PQ operation"),
+        }
     }
 }

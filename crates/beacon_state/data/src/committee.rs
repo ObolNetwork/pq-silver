@@ -7,14 +7,16 @@ use crate::{
     types::{B256, Epoch, SLOTS_PER_EPOCH, Slot, TARGET_COMMITTEE_SIZE},
 };
 
-/// Identifies an attester shuffling by its epoch and attester-duty decision
-/// root. Blocks after that decision can share the same shuffling across
-/// branches.
+/// Blocks after the attester-duty decision can share a shuffling across
+/// branches when they agree on the fork and the selected attesting set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, TypeHash)]
 pub struct ShufflingId {
     pub epoch: Epoch,
     pub dependent_root: B256,
     pub is_pq: bool,
+    /// The selected set can change at a fork even when the decision block
+    /// predates it. Zero before PQ.
+    pub attesting_set_root: B256,
     pub committee_count: CommitteeCount,
 }
 
@@ -29,11 +31,15 @@ impl ShufflingId {
             slot.latest_block_root,
             slot.slot,
         )?;
+        let is_pq = view.is_pq();
+        let attesting_set_root =
+            if is_pq { view.epoch.pq_tail().set_root(epoch)? } else { [0; 32] };
         Some(Self {
             epoch,
             dependent_root,
-            is_pq: epoch >= view.imm.pq_fork_epoch,
-            committee_count: view.imm.committee_count(epoch),
+            is_pq,
+            attesting_set_root,
+            committee_count: view.imm.committee_count(),
         })
     }
 
@@ -119,7 +125,6 @@ pub fn committee_at_position(
 mod tests {
     use super::*;
 
-    /// The table under the spec's `X_MAX_COMMITTEE_COUNT_PER_SLOT`.
     #[test]
     fn a_lower_cap_gives_fewer_larger_committees() {
         for (active, cap, per_slot, committee_len) in [

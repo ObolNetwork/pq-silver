@@ -42,6 +42,7 @@ mod io;
 mod remover;
 mod unfinalized;
 
+pub(super) use backfill::BackfillContext;
 use backfill::{BlockFacts, PayloadFacts, VerifiedColumns};
 use block_index::Record;
 use checkpoint::CheckpointWriter;
@@ -743,9 +744,10 @@ impl Store {
         });
     }
 
-    pub(super) fn backfill_block(&mut self, ssz: TRead) {
+    pub(super) fn backfill_block(&mut self, ssz: TRead, context: BackfillContext<'_>) {
         self.history.backfill_block(
             ssz,
+            context,
             self.head,
             &self.finalized,
             &self.unfinalized,
@@ -753,18 +755,31 @@ impl Store {
         );
     }
 
-    pub(super) fn backfill_envelope(&mut self, signed: TRead, emit: &mut impl FnMut(IoEvent)) {
-        self.history.backfill_envelope(signed, &self.finalized, &mut self.write_queue, emit);
+    pub(super) fn backfill_envelope(
+        &mut self,
+        signed: TRead,
+        context: BackfillContext<'_>,
+        emit: &mut impl FnMut(IoEvent),
+    ) {
+        self.history.backfill_envelope(
+            signed,
+            context,
+            &self.finalized,
+            &mut self.write_queue,
+            emit,
+        );
     }
 
     pub(super) fn backfill_data_column(
         &mut self,
         sidecar: TRead,
+        context: BackfillContext<'_>,
         peer: PeerConnectionId,
         now: Instant,
         emit: &mut impl FnMut(IoEvent),
     ) {
-        let verified = self.history.backfill_data_column(sidecar, peer, now, &self.finalized, emit);
+        let verified =
+            self.history.backfill_data_column(sidecar, context, peer, now, &self.finalized, emit);
         if let Some(VerifiedColumns { slot, sidecars }) = verified {
             let last = sidecars.len().saturating_sub(1);
             for (i, parked) in sidecars.into_iter().enumerate() {

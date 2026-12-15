@@ -4,24 +4,21 @@ use silver_beacon_state_data::{
     LongtailId, SLOTS_PER_EPOCH, SpecConfig, StateWriterView,
 };
 
-use crate::{
-    pq_variant,
-    stf::{
-        EpochShuffling,
-        block::{maybe_upgrade_fork, process_slot, process_slots},
-        common::StfScratch,
-        epoch::{
-            FlagIncrements, HISTORICAL_SUMMARY_PERIOD, RegistryUpdates,
-            apply_rewards_and_penalties, process_effective_balance_updates,
-            process_eth1_data_reset, process_historical_summaries_update,
-            process_justification_and_finalization, process_participation_flag_updates,
-            process_pending_consolidations, process_pending_deposits,
-            process_preregistration_expiry, process_proposer_lookahead, process_randao_mixes_reset,
-            process_slashings, process_slashings_reset, process_sync_committee_updates,
-            reseed_epoch_balances, sweep_validators,
-        },
-        process_builder_pending_payments, process_ptc_window,
+use crate::stf::{
+    EpochShuffling,
+    block::{maybe_upgrade_fork, process_slot, process_slots},
+    common::StfScratch,
+    epoch::{
+        FlagIncrements, HISTORICAL_SUMMARY_PERIOD, RegistryUpdates, apply_rewards_and_penalties,
+        process_effective_balance_updates, process_eth1_data_reset,
+        process_historical_summaries_update, process_justification_and_finalization,
+        process_participation_flag_updates, process_pending_consolidations,
+        process_pending_deposits, process_preregistration_expiry, process_proposer_lookahead,
+        process_randao_mixes_reset, process_slashings, process_slashings_reset,
+        process_sync_committee_updates, refresh_attesting_balance, reseed_epoch_balances,
+        sweep_validators,
     },
+    process_attesting_set_update, process_builder_pending_payments, process_ptc_window,
 };
 
 #[derive(Clone, Copy)]
@@ -96,7 +93,7 @@ impl EpochTransition {
                 rotate(view, epoch, longtail, longtail_idx, current_epoch, scratch);
                 if epoch.reader().since_gloas(view.imm) {
                     if epoch.reader().is_pq(view.imm) {
-                        pq_variant::before_ptc_window(view, epoch, current_epoch);
+                        process_attesting_set_update(cfg, view, epoch, current_epoch);
                     }
                     let lookahead = EpochShuffling::lookahead(
                         view,
@@ -106,13 +103,12 @@ impl EpochTransition {
                     );
                     process_ptc_window(view, epoch, current_epoch, &lookahead);
                     if epoch.reader().is_pq(view.imm) {
-                        pq_variant::after_ptc_window(view, epoch, current_epoch, &lookahead);
                         process_preregistration_expiry(view);
                     }
                 }
                 // Last: until this runs, `total_active_balance` still answers
                 // for `current_epoch`, which is what every pass above asks for.
-                reseed_epoch_balances(view, current_epoch + 1);
+                reseed_epoch_balances(view, &epoch.reader(), current_epoch + 1);
                 return false;
             }
         }
@@ -193,6 +189,9 @@ impl EpochTransition {
         }
         process_effective_balance_updates(view, &mut scratch.replace_u64);
         epoch.set_increments(view.validators.iter_effective_balances());
+        if epoch.reader().is_pq(view.imm) {
+            refresh_attesting_balance(view, &epoch.reader(), current_epoch);
+        }
         process_slashings_reset(view);
         process_randao_mixes_reset(view, current_epoch);
     }

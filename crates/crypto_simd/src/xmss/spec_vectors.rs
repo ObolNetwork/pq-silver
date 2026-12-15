@@ -1,109 +1,78 @@
-//! EthLib's leanXMSS vectors, fetched by `make -C crates/crypto_simd`. An
-//! output of `null` marks an input EthLib rejects; here those have the wrong
-//! length, so they never fit the fixed-size arrays and are checked to expect
-//! `null`.
+//! ethereum/lean-xmss reference vectors distributed with the pinned leanVM.
+//! The reference stores the leaf index separately. Consensus prepends it in LE.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, fs, path::Path};
 
-use crate::{
-    spec_vectors::{field, hex_items, integers, suite},
-    xmss::{
-        BottomTree, HEIGHT, Item, SIGNATURE_LEN, SecretKey, get_public_key, leaf_index, verify,
-        verify_batch,
-    },
-};
+use lean_xmss::{LeanXmssExpandedSecretKey, sign};
 
-fn input<const N: usize>(data: &str, key: &str) -> Option<[u8; N]> {
-    hex_items(field(data, key)).remove(0).try_into().ok()
-}
+use super::{tests::Signed, verify, verify_batch};
 
-fn output(data: &str) -> &str {
-    field(data, "output").trim()
+fn vectors() -> Vec<(String, bool, Signed)> {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("cryptography-specs-tests/xmss/reference.hex");
+    let data = fs::read_to_string(path).expect("run make -C crates/crypto_simd");
+    let mut bases: HashMap<&str, Signed> = HashMap::new();
+    let mut cases = Vec::new();
+    for line in data.lines().filter(|line| !line.starts_with('#')) {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let index = fields[2].parse::<u32>().unwrap();
+        let mut signed: Signed = if let Some(base) = fields[3].strip_prefix('@') {
+            // Compressed rows patch an earlier case by offset in each field.
+            let mut value = bases[base].clone();
+            let parts = [&mut value.key[..], &mut value.message[..], &mut value.sig[4..]];
+            for (part, patch) in parts.into_iter().zip(&fields[4..]) {
+                for run in patch.split(',').filter(|s| *s != "-") {
+                    let (offset, bytes) = run.split_once(':').unwrap();
+                    let start = usize::from_str_radix(offset, 16).unwrap();
+                    hex::decode_to_slice(bytes, &mut part[start..][..bytes.len() / 2]).unwrap();
+                }
+            }
+            value
+        } else {
+            let mut sig = [0; super::SIGNATURE_LEN];
+            hex::decode_to_slice(fields[5], &mut sig[4..]).unwrap();
+            Signed {
+                key: hex::decode(fields[3]).unwrap().try_into().unwrap(),
+                message: hex::decode(fields[4]).unwrap().try_into().unwrap(),
+                sig,
+            }
+        };
+        signed.sig[..4].copy_from_slice(&index.to_le_bytes());
+        bases.insert(fields[0], signed.clone());
+        cases.push((fields[0].to_owned(), fields[1] == "accept", signed));
+    }
+    assert_eq!(cases.len(), 32);
+    cases
 }
 
 #[test]
-fn key_gen_vectors() {
-    for (name, data) in suite("xmss", "key_gen") {
-        let expected = output(&data);
-        match input::<32>(&data, "seed") {
-            Some(seed) => assert_eq!(hex_items(expected), [get_public_key(&seed)], "{name}"),
-            None => assert_eq!(expected, "null", "{name}"),
-        }
+fn verify_vectors() {
+    let cases = vectors();
+    let good = cases[0].2.item();
+    for (name, expected, signed) in &cases {
+        let item = signed.item();
+        assert_eq!(
+            verify(item.public_key, item.leaf_index, item.message, item.signature),
+            *expected,
+            "{name}"
+        );
+        let mut valid = [false; 2];
+        verify_batch(&[item, good], &mut valid);
+        assert_eq!(valid, [*expected, true], "{name}");
     }
 }
 
 #[test]
 fn sign_vectors() {
-    let mut keys: HashMap<[u8; 32], (SecretKey, HashMap<u32, BottomTree>)> = HashMap::new();
-    for (name, data) in suite("xmss", "sign") {
-        let expected = output(&data);
-        let idx = integers(field(&data, "leaf_index"))[0];
-        let (Some(seed), Some(message), Ok(idx)) =
-            (input::<32>(&data, "seed"), input::<32>(&data, "message"), u32::try_from(idx))
-        else {
-            assert_eq!(expected, "null", "{name}");
-            continue;
-        };
-        let (key, bottoms) =
-            keys.entry(seed).or_insert_with(|| (SecretKey::new(&seed), HashMap::new()));
-        let bottom = bottoms.entry(idx >> HEIGHT).or_insert_with(|| key.bottom_tree(idx >> HEIGHT));
-        let sig = key.sign(bottom, &message, idx);
-        assert_eq!(hex_items(expected)[0], sig, "{name}");
-    }
-}
-
-#[test]
-fn verify_vectors() {
-    let mut batch = Vec::new();
-    for (name, data) in suite("xmss", "verify") {
-        let expected = output(&data).to_owned();
-        match (
-            input::<32>(&data, "public_key"),
-            input::<32>(&data, "message"),
-            input::<SIGNATURE_LEN>(&data, "signature"),
-        ) {
-            (Some(pk), Some(message), Some(sig)) => {
-                let idx = u64::from(leaf_index(&sig));
-                assert_eq!(verify(&pk, idx, &message, &sig).to_string(), expected, "{name}");
-                if expected == "true" {
-                    assert!(!verify(&pk, idx + 1, &message, &sig), "{name} at the next leaf");
-                    assert!(!verify(&pk, idx | 1 << 32, &message, &sig), "{name} past u32");
-                }
-                batch.push((name, pk, message, sig, expected));
-            }
-            _ => assert_eq!(expected, "null", "{name}"),
-        }
-    }
-
-    // The same cases as one batch, and as every group size below `LANES`.
-    let items: Vec<_> = batch
-        .iter()
-        .map(|(_, pk, message, sig, _)| Item {
-            public_key: pk,
-            leaf_index: u64::from(leaf_index(sig)),
-            message,
-            signature: sig,
-        })
-        .collect();
-    for n in 1..=items.len() {
-        let mut ok = vec![false; n];
-        verify_batch(&items[..n], &mut ok);
-        for (ok, (name, .., expected)) in ok.iter().zip(&batch) {
-            assert_eq!(ok.to_string(), *expected, "{name} in a batch of {n}");
-        }
-    }
-}
-
-#[test]
-fn signature_index_vectors() {
-    for (name, data) in suite("xmss", "signature_index") {
-        let expected = output(&data);
-        match input::<SIGNATURE_LEN>(&data, "signature") {
-            Some(sig) => {
-                let idx = u32::from_le_bytes(sig[..4].try_into().unwrap());
-                assert_eq!(idx.to_string(), expected, "{name}");
-            }
-            None => assert_eq!(expected, "null", "{name}"),
+    let cases = vectors();
+    for (seed, range, indices) in
+        [([9; 32], 0..=1023, 0..2), ([7; 32], u32::MAX - 1023..=u32::MAX, 2..4)]
+    {
+        let sk = LeanXmssExpandedSecretKey::pruned(&seed, range).unwrap();
+        for (name, _, signed) in &cases[indices] {
+            let index = super::leaf_index(&signed.sig);
+            assert_eq!(sk.public_key().to_bytes(), signed.key, "{name}");
+            assert_eq!(sign(&sk, &signed.message, index).to_bytes(), signed.sig, "{name}");
         }
     }
 }

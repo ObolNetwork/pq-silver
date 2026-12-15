@@ -15,6 +15,7 @@ use crate::counters::BeaconStateCounters;
 mod committee_attestations;
 mod committee_bits;
 mod committee_store;
+mod pq;
 mod selection;
 mod unknown_root_pq_votes;
 mod unknown_root_votes;
@@ -23,6 +24,7 @@ mod vote_candidates;
 pub(super) use committee_bits::Participants;
 use committee_bits::{CommitteeBits, MAX_COMMITTEE_MEMBERS};
 use committee_store::{CommitteeId, CommitteeStore};
+pub(super) use pq::{PqProposal, VerifiedPqVote};
 use selection::{CommitteeAttestation, Selection};
 pub(super) use unknown_root_pq_votes::UnknownRootPqVotes;
 pub(super) use unknown_root_votes::UnknownRootVotes;
@@ -53,6 +55,7 @@ pub(super) enum InsertOutcome {
 }
 
 pub(super) struct AttestationPool {
+    pub(super) pq: pq::PqVotes,
     candidates: VoteCandidates<RETAINED_SLOTS>,
     store: CommitteeStore,
     selection: Selection,
@@ -63,6 +66,7 @@ pub(super) struct AttestationPool {
 impl AttestationPool {
     pub(super) fn new() -> Self {
         Self {
+            pq: pq::PqVotes::default(),
             candidates: VoteCandidates::new(),
             store: CommitteeStore::new(
                 MAX_COMMITTEE_CANDIDATES,
@@ -272,6 +276,7 @@ impl AttestationPool {
 
     #[timed]
     pub(super) fn prune_before(&mut self, floor: Slot) {
+        self.pq.prune_before(floor);
         self.candidates.prune_before(floor, |committee| self.store.close(committee));
     }
 

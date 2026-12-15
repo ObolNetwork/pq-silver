@@ -20,6 +20,7 @@ use silver_ssz::ssz_view::PAYLOAD_ATTESTATION_MESSAGE_SIZE;
 
 use super::{
     BeaconStateTile, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, fork_data_roots::ForkDataRoots,
+    shuffling_cache::ShufflingRequest,
 };
 use crate::{
     fork_choice::PTC_MASK_WORDS,
@@ -31,21 +32,89 @@ use crate::{
 };
 
 impl BeaconStateTile {
+    /// The checkpoint root may predate its epoch if the boundary slot was
+    /// empty. Reuse the epoch-start cache, leaving the block state intact.
+    fn checkpoint_state_id(&mut self, cp: Checkpoint) -> StateId {
+        // Justified is lifted only to resident roots. During bootstrap the
+        // anchor may not yet be wired into fork choice.
+        let Some(idx) = self.fork_choice.find_node_idx(&cp.root) else {
+            return self.last_applied;
+        };
+        let sid = self.fork_choice.node(idx).state_id;
+        if self.spec.is_pq_at(cp.epoch) {
+            self.epoch_start_state(sid, cp.epoch * SLOTS_PER_EPOCH)
+        } else {
+            sid
+        }
+    }
+
+    fn checkpoint_core<'a>(&self, cp: Checkpoint, view: &StateReadView<'a>) -> Option<&'a [u32]> {
+        self.spec.is_pq_at(cp.epoch).then(|| {
+            view.epoch
+                .pq_tail()
+                .get(cp.epoch)
+                .expect("checkpoint state's attesting set")
+                .core
+                .as_slice()
+        })
+    }
+
+    /// The fork-choice vectors supply an Attestation, while PQ gossip only
+    /// carries SingleAttestation. Verify the signers at the target checkpoint.
+    #[cfg(feature = "ef_tests")]
+    pub(super) fn ef_apply_pq_attestation(&mut self, att: &[u8]) -> bool {
+        use silver_common::ssz_view::AttestationPqView;
+
+        if !AttestationPqView::check_canonical(att) {
+            return false;
+        }
+        let data = AttestationPqView::data(att);
+        let current = self.fork_choice.current_epoch();
+        let cp = Checkpoint { epoch: data.target_epoch(), root: *data.target_root() };
+        let vote = stf::BlockVote {
+            target: stf::VoteTarget {
+                block_root: *data.beacon_block_root(),
+                target_epoch: cp.epoch,
+                attestation_slot: data.slot(),
+                payload_present: data.index() == 1,
+            },
+            target_root: cp.root,
+        };
+        if data.index() > 1 ||
+            !(current.saturating_sub(1)..=current).contains(&cp.epoch) ||
+            !self.fork_choice.is_consistent_vote(&vote)
+        {
+            return false;
+        }
+        let sid = self.checkpoint_state_id(cp);
+        let view = self.state.read_view(sid);
+        let Some(shuffling) = self.shuffling_cache.for_block(&view, cp.epoch) else {
+            return false;
+        };
+        let indices = &mut self.stf_scratch.active;
+        if stf::verify_attestation_pq(&view, &shuffling, att, indices).is_err() {
+            return false;
+        }
+        self.fork_choice.record_or_defer_votes(
+            vote.target,
+            indices,
+            view.validators.count(),
+            self.ticker.current_slot(),
+        );
+        true
+    }
+
     #[timed]
     pub(super) fn refresh_justified_balances(&mut self) {
-        let jc = self.fork_choice.justified_checkpoint;
+        let jc = self.fork_choice.balance_checkpoint(self.fork_choice.justified_checkpoint);
         if !self.fork_choice.justified.stale(jc) {
             return;
         }
 
-        // Justified is lifted only to resident roots; fall back to the head if
-        // somehow absent (boot before the anchor node is wired).
-        let sid = match self.fork_choice.find_node_idx(&jc.root) {
-            Some(idx) => self.fork_choice.node(idx).state_id,
-            None => self.last_applied,
-        };
-        let validators = self.state.read_view(sid).validators;
-        self.fork_choice.justified.install(jc, validators);
+        let sid = self.checkpoint_state_id(jc);
+        let view = self.state.read_view(sid);
+        let core = self.checkpoint_core(jc, &view);
+        self.fork_choice.justified.install(jc, view.validators, core);
     }
 
     /// `false` when none is pending.
@@ -68,16 +137,64 @@ impl BeaconStateTile {
         let Some(root) = self.fork_choice.checkpoint_block_of(idx, epoch * SLOTS_PER_EPOCH) else {
             return;
         };
-        let cp = Checkpoint { epoch, root };
+        let cp = self.fork_choice.balance_checkpoint(Checkpoint { epoch, root });
         if !self.fork_choice.justified.wants_candidate(cp) {
             return;
         }
-        let Some(cp_idx) = self.fork_choice.find_node_idx(&root) else {
+        self.precompute_checkpoint_balances(cp);
+    }
+
+    pub(super) fn precompute_checkpoint_balances(&mut self, cp: Checkpoint) {
+        let sid = self.checkpoint_state_id(cp);
+        let view = self.state.read_view(sid);
+        let core = self.checkpoint_core(cp, &view);
+        self.fork_choice.justified.precompute(cp, view.validators, core);
+    }
+
+    /// Spec `should_apply_proposer_boost`. Only a previous-slot parent
+    /// with another PTC-timely proposal can require the weak-head test.
+    fn refresh_pq_boost(&mut self) {
+        let fc = &self.fork_choice;
+        let root = fc.proposer_boost_root;
+        if root == [0; 32] || !self.spec.is_pq_at(fc.current_epoch()) {
+            return;
+        }
+        let Some(child) = fc.find_node_idx(&root) else {
             return;
         };
-        let sid = self.fork_choice.node(cp_idx).state_id;
-        let validators = self.state.read_view(sid).validators;
-        self.fork_choice.justified.precompute(cp, validators);
+        // The same import may have lifted justification, changing the score.
+        self.fork_choice.set_proposer_boost(root);
+        let fc = &self.fork_choice;
+        let Some(parent) = fc.parent(child) else {
+            return;
+        };
+        if parent.slot + 1 != fc.node(child).slot {
+            return;
+        }
+        let proposer = |id| self.slot_state_at(id).latest_block_header.proposer_index;
+        if !fc.nodes.iter().any(|n| {
+            n.slot == parent.slot &&
+                n.ptc_timely &&
+                n.block_root != parent.block_root &&
+                proposer(n.state_id) == proposer(parent.state_id)
+        }) {
+            return;
+        }
+
+        let cp = fc.balance_checkpoint(fc.justified_checkpoint);
+        let sid = self.checkpoint_state_id(cp);
+        let view = self.state.read_view(sid);
+        let core = self.checkpoint_core(cp, &view).expect("PQ checkpoint");
+        let fc = &self.fork_choice;
+        let parent = fc.parent(child).expect("boosted block's parent");
+        let head = self.state.read_view(parent.state_id);
+        let request = ShufflingRequest::new(&head, parent.slot / SLOTS_PER_EPOCH)
+            .expect("parent slot shuffling is in its own state");
+        let shuffling = self.shuffling_cache.get(request);
+        if fc.is_head_weak(parent, &shuffling, core, view.validators) {
+            // The proposer root still decides payload ties.
+            self.fork_choice.proposer_boost_score = 0;
+        }
     }
 
     #[timed]
@@ -90,6 +207,7 @@ impl BeaconStateTile {
         // checkpoint and fold weight against the new balances in this same pass.
         self.lift_checkpoints();
         self.refresh_justified_balances();
+        self.refresh_pq_boost();
         self.fork_choice.recompute_head();
         self.follow_head(emit);
         self.shuffling_cache.protect_head(&self.state.read_view(self.last_applied));
@@ -364,5 +482,131 @@ impl BeaconStateTile {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use silver_beacon_state_data::{
+        EFFECTIVE_BALANCE_INCREMENT as ETH,
+        pq_variant::{AttestingSet, PQ_FORK_VERSION},
+    };
+
+    use super::*;
+    use crate::{
+        fork_choice::BlockImport,
+        stf::VoteTarget,
+        tile::tests::{anchor_child, make_tile_at_wall_slot, seed_tile},
+    };
+
+    #[test]
+    fn pq_restart_after_empty_slots_uses_the_anchor_states_epoch() {
+        let slot = SLOTS_PER_EPOCH + 1;
+        let mut tile = make_tile_at_wall_slot(slot);
+        Arc::make_mut(&mut tile.spec).pq_fork_epoch = 0;
+        seed_tile(&mut tile, 4, slot);
+        let mut fork = tile.state.apply_block_view(tile.last_applied);
+        let mut epoch = fork.epoch.roll_fresh();
+        epoch.state_mut().fork.current_version = PQ_FORK_VERSION;
+        for i in 0..=2 {
+            epoch.pq_tail_mut().set(AttestingSet {
+                epoch: i,
+                core: (0..=i as u32).collect(),
+                ..Default::default()
+            });
+        }
+        fork.epoch_idx = Some(epoch.commit());
+        let mut header = fork.view.slot.state().latest_block_header;
+        header.slot = SLOTS_PER_EPOCH - 1;
+        fork.view.slot.state_mut().latest_block_header = header;
+        tile.last_applied = fork.commit();
+        tile.seed_anchor(tile.last_applied, header, 4);
+        tile.refresh_justified_balances();
+        assert_eq!(tile.fork_choice.current_epoch(), 1);
+        assert_eq!(tile.fork_choice.justified_checkpoint.epoch, 1);
+        assert_eq!(tile.fork_choice.justified.total_weight(), 2 * 32 * ETH);
+        assert_eq!(tile.fork_choice.node(0).slot, header.slot);
+    }
+
+    #[test]
+    fn pq_checkpoint_uses_the_upgraded_view_without_replacing_the_block_state() {
+        let mut tile = make_tile_at_wall_slot(SLOTS_PER_EPOCH);
+        let spec = Arc::make_mut(&mut tile.spec);
+        spec.pq_fork_epoch = 1;
+        spec.pq.core_size = 2;
+        spec.pq.orbit_size = 1;
+        seed_tile(&mut tile, 4, SLOTS_PER_EPOCH - 1);
+        let cp = tile.fork_choice.justified_checkpoint;
+        let anchor = tile.fork_choice.node(0).state_id;
+        tile.refresh_justified_balances();
+        assert_eq!(tile.fork_choice.justified.total_weight(), 4 * 32 * ETH);
+        tile.fork_choice.on_tick(SLOTS_PER_EPOCH);
+        tile.refresh_justified_balances();
+        assert_eq!(tile.fork_choice.justified_checkpoint, cp);
+        assert_eq!(tile.fork_choice.node(0).state_id, anchor);
+        assert_eq!(tile.slot_state_at(anchor).slot, SLOTS_PER_EPOCH - 1);
+        let cached = tile.precomputed_epochs.find(cp.root, 1).unwrap();
+        assert_eq!(tile.slot_state_at(cached).slot, SLOTS_PER_EPOCH);
+        assert_eq!(tile.fork_choice.justified.total_weight(), 2 * 32 * ETH);
+        assert_eq!(tile.checkpoint_state_id(Checkpoint { epoch: 1, ..cp }), cached);
+    }
+
+    #[test]
+    fn pq_early_equivocation_withholds_boost_until_core_votes_arrive() {
+        let mut tile = make_tile_at_wall_slot(2);
+        Arc::make_mut(&mut tile.spec).pq_fork_epoch = 0;
+        seed_tile(&mut tile, 64, 0);
+        let mut fork = tile.state.apply_block_view(tile.last_applied);
+        let mut epoch = fork.epoch.roll_fresh();
+        epoch.state_mut().fork.current_version = PQ_FORK_VERSION;
+        epoch.pq_tail_mut().set(AttestingSet {
+            epoch: 0,
+            core: vec![0, 1],
+            orbit: (2..64).collect(),
+            orbit_candidate_count: 62,
+        });
+        fork.epoch_idx = Some(epoch.commit());
+        let id = fork.commit();
+        tile.fork_choice.nodes[0].state_id = id;
+        let (parent, sibling, child) = ([2; 32], [3; 32], [4; 32]);
+        tile.fork_choice.on_block(BlockImport { slot: 1, ..anchor_child(parent, id) });
+        tile.fork_choice.on_block(BlockImport {
+            slot: 1,
+            timely: false,
+            ptc_timely: false,
+            ..anchor_child(sibling, id)
+        });
+        tile.fork_choice.on_tick(2);
+        tile.fork_choice.on_block(BlockImport {
+            slot: 2,
+            parent_root: parent,
+            ..anchor_child(child, id)
+        });
+        tile.refresh_justified_balances();
+        tile.fork_choice.set_proposer_boost(child);
+        tile.refresh_pq_boost();
+        tile.fork_choice.recompute_head();
+        assert_eq!(tile.fork_choice.find_head(), child, "late sibling");
+        let sibling_idx = tile.fork_choice.find_node_idx(&sibling).unwrap();
+        tile.fork_choice.nodes[sibling_idx].ptc_timely = true;
+        let target = VoteTarget {
+            block_root: parent,
+            attestation_slot: 1,
+            target_epoch: 0,
+            payload_present: false,
+        };
+        tile.fork_choice.record_votes(&target, &[2, 3], 64);
+        tile.refresh_pq_boost();
+        tile.fork_choice.recompute_head();
+        assert_eq!(tile.fork_choice.proposer_boost_root, child);
+        assert_eq!(tile.fork_choice.proposer_boost_score, 0);
+        assert_eq!(tile.fork_choice.find_head(), sibling, "only orbit votes");
+        tile.fork_choice.record_votes(&target, &[0], 64);
+        tile.refresh_pq_boost();
+        tile.fork_choice.recompute_head();
+        assert_eq!(tile.fork_choice.proposer_boost_score, 64 * ETH / SLOTS_PER_EPOCH * 40 / 100);
+        assert_eq!(tile.fork_choice.find_head(), child, "strong parent");
     }
 }

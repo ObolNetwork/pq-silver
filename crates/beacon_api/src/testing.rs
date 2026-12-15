@@ -72,8 +72,8 @@ pub(crate) fn answer(ctx: &ApiCtx, req: &ParsedRequest<'_>) -> Vec<u8> {
 }
 
 pub(crate) fn body(response: &[u8]) -> &[u8] {
-    let text = std::str::from_utf8(response).unwrap();
-    &response[text.find("\r\n\r\n").unwrap() + 4..]
+    let at = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    &response[at + 4..]
 }
 
 pub(crate) fn status_code(response: &[u8]) -> &str {

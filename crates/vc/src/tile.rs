@@ -122,11 +122,15 @@ mod tests {
     fn keys_join_sorted_once_every_signer_is_ready() {
         let mut loading = LoadingKeys { pubkeys: Vec::new(), signers_loading: 2 };
         let mut added = Vec::new();
-        loading.pubkeys.extend([[3; 32], [1; 32]]);
+        loading.pubkeys.extend([[3; size_of::<XMSSPubkey>()], [1; size_of::<XMSSPubkey>()]]);
         loading.on_ready(|pubkey| added.push(pubkey));
         assert!(added.is_empty(), "one signer tile still loading");
-        loading.pubkeys.push([2; 32]);
+        loading.pubkeys.push([2; size_of::<XMSSPubkey>()]);
         loading.on_ready(|pubkey| added.push(pubkey));
-        assert_eq!(added, [[1; 32], [2; 32], [3; 32]]);
+        assert_eq!(added, [
+            [1; size_of::<XMSSPubkey>()],
+            [2; size_of::<XMSSPubkey>()],
+            [3; size_of::<XMSSPubkey>()]
+        ]);
     }
 }

@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use silver_beacon_state_data::{B256, CheckpointState, SLOTS_PER_EPOCH, SpecConfig};
+use silver_beacon_state_data::{B256, BeaconState, CheckpointState, SLOTS_PER_EPOCH, SpecConfig};
 use silver_config::{BootSource, ChainConfig, Genesis};
 use silver_storage::latest_local_checkpoint;
 
@@ -82,10 +82,15 @@ impl BootCheckpoint {
     }
 
     /// Consumes the SSZ, so a download is freed before the node runs.
-    pub fn decompose(self, spec: &SpecConfig) -> CheckpointState {
+    pub fn decompose(self, spec: &SpecConfig) -> io::Result<CheckpointState> {
+        let mut state = BeaconState::from_checkpoint(&self.ssz, spec, &self.pubkeys)
+            .map_err(io::Error::other)?;
+        if spec.is_pq_at(0) && state.slot_states.finalized_view().slot_number() == 0 {
+            silver_beacon_state::genesis::validate_pq_genesis(&mut state, spec)?;
+        }
         match self.expected_root {
-            Some(block_root) => CheckpointState::downloaded(&self.ssz, spec, block_root),
-            None => CheckpointState::trusted(&self.ssz, spec, &self.pubkeys),
+            Some(root) => CheckpointState::from_downloaded_state(state, root),
+            None => Ok(CheckpointState::Trusted(state)),
         }
     }
 
@@ -95,12 +100,9 @@ impl BootCheckpoint {
         let Some(path) = &chain.genesis_state_path else { return Ok(None) };
         let source = Self::from_file(path, None)?;
         source.check_chain(chain)?;
-        let mut state =
-            silver_beacon_state_data::BeaconState::decompose(source.ssz(), &chain.spec, None)
-                .map_err(io::Error::other)?;
-        if !state.is_finalized_pq() {
-            return Err(io::Error::other("genesis state has the wrong fork for PQ"));
-        }
+        let mut state = BeaconState::from_checkpoint(source.ssz(), &chain.spec, &[])
+            .map_err(io::Error::other)?;
+        silver_beacon_state::genesis::validate_pq_genesis(&mut state, &chain.spec)?;
         let id = state.roll_fresh();
         let view = state.read_view(id);
         let root = silver_beacon_state::ssz_hash::hash_tree_root_state(&view);
@@ -210,6 +212,18 @@ mod tests {
         let chain_config =
             Config::load(toml.to_str(), Overrides::default()).unwrap().chain().unwrap();
         BootCheckpoint::load(&chain_config)
+    }
+
+    #[test]
+    fn malformed_boot_checkpoint_returns_an_error() {
+        let mut spec = SpecConfig::mainnet();
+        spec.pq_fork_epoch = 0;
+        let mut truncated = vec![0; 52];
+        truncated.extend_from_slice(&spec.pq_fork_version);
+        for expected_root in [None, Some([1; 32])] {
+            let boot = BootCheckpoint { ssz: truncated.clone(), pubkeys: vec![], expected_root };
+            assert!(boot.decompose(&spec).is_err());
+        }
     }
 
     #[test]

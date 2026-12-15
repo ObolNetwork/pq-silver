@@ -14,7 +14,7 @@ use lh_common::{
     libp2p_to_silver_peer_id, wait_for_silver_connect,
 };
 use silver_common::{
-    PeerConnectionId, RpcRequest,
+    METADATA_V4_SIZE, PeerConnectionId, RpcRequest,
     ssz_view::{METADATA_SIZE, STATUS_V2_SIZE},
     test_util::ShmemDir,
 };
@@ -24,6 +24,7 @@ use tracing_subscriber::filter::LevelFilter;
 const PING_PROTOCOL: &str = lh_client::PING_PROTOCOL;
 const STATUS_V2_PROTOCOL: &str = lh_client::STATUS_V2_PROTOCOL;
 const METADATA_V3_PROTOCOL: &str = lh_client::METADATA_V3_PROTOCOL;
+const METADATA_V4_PROTOCOL: &str = lh_client::METADATA_V4_PROTOCOL;
 
 // ─── silver-as-server tests ────────────────────────────────────────────
 //
@@ -90,14 +91,26 @@ fn silver_responds_to_status_v2() {
 
 #[test]
 fn silver_responds_to_metadata() {
+    check_metadata_reply(22, METADATA_V3_PROTOCOL);
+}
+
+#[test]
+fn silver_responds_to_metadata_v4_without_syncnets() {
+    check_metadata_reply(23, METADATA_V4_PROTOCOL);
+}
+
+fn check_metadata_reply(seed: u8, protocol: &'static str) {
     tracing_subscriber::fmt().with_max_level(LevelFilter::INFO).try_init().ok();
 
-    let (mut silver, _td) = build_silver_listener(22);
+    let (mut silver, _td) = build_silver_listener(seed);
     let mut canned = DUMMY_METADATA;
     canned[0] = 0x77;
+    canned[8] = 1;
+    canned[16] = 0x0f;
+    canned[17..].copy_from_slice(&64u64.to_le_bytes());
     silver.controller.set_metadata(canned);
 
-    let mut client = LhClient::new_dialer_for(METADATA_V3_PROTOCOL);
+    let mut client = LhClient::new_dialer_for(protocol);
     client.dial(silver.addr).expect("dial");
 
     drive_until(&mut silver, &mut client, Duration::from_secs(5), |_, c| {
@@ -105,7 +118,7 @@ fn silver_responds_to_metadata() {
     });
     let peer = client.connected_peer().expect("connected");
 
-    let req_id = client.send_metadata(peer);
+    let req_id = client.send_request(peer, protocol, Vec::new());
 
     let mut response = None;
     drive_until(&mut silver, &mut client, Duration::from_secs(5), |_, c| {
@@ -114,8 +127,11 @@ fn silver_responds_to_metadata() {
     });
     let (result, body) = response.expect("no MetaData response");
     assert_eq!(result, 0);
-    assert_eq!(body.len(), METADATA_SIZE);
-    assert_eq!(&body[..], &canned[..]);
+    let mut expected = canned.to_vec();
+    if protocol == METADATA_V4_PROTOCOL {
+        expected.remove(16);
+    }
+    assert_eq!(body, expected);
 }
 
 // ─── silver-as-client tests ────────────────────────────────────────────
@@ -134,6 +150,10 @@ fn drive_silver_dialer(
     client.set_auto_response(PING_PROTOCOL, vec![0u8; 8]);
     client.set_auto_response(STATUS_V2_PROTOCOL, vec![0u8; STATUS_V2_SIZE]);
     client.set_auto_response(METADATA_V3_PROTOCOL, vec![0u8; METADATA_SIZE]);
+    let mut v4 = vec![0; METADATA_V4_SIZE];
+    v4[8] = 1;
+    v4[16] = 64;
+    client.set_auto_response(METADATA_V4_PROTOCOL, v4);
 
     let lh_addr = client.listen_addr().expect("lh listening");
     let lh_silver_pid = libp2p_to_silver_peer_id(client.local_peer_id());
@@ -203,17 +223,16 @@ fn silver_sends_metadata_to_libp2p() {
     tracing_subscriber::fmt().with_max_level(LevelFilter::INFO).try_init().ok();
 
     let (mut silver, mut client, peer, _td) = drive_silver_dialer(32);
-    inject_silver_rpc_request(&mut silver, peer, /* application_id */ 3, RpcRequest::MetaData);
-
-    let received = drive_until(&mut silver, &mut client, Duration::from_secs(5), |_, c| {
-        c.received_requests().iter().any(|r| r.protocol.as_ref() == METADATA_V3_PROTOCOL)
-    });
-    assert!(received, "libp2p never observed MetaData request");
-
-    let req = client
-        .received_requests()
-        .iter()
-        .find(|r| r.protocol.as_ref() == METADATA_V3_PROTOCOL)
-        .expect("metadata req");
-    assert!(req.body.is_empty(), "MetaData body should be empty, got {} bytes", req.body.len());
+    for (application_id, request, protocol) in [
+        (3, RpcRequest::MetaData, METADATA_V3_PROTOCOL),
+        (4, RpcRequest::MetaDataV4, METADATA_V4_PROTOCOL),
+    ] {
+        inject_silver_rpc_request(&mut silver, peer, application_id, request);
+        let received = drive_until(&mut silver, &mut client, Duration::from_secs(5), |_, c| {
+            c.received_requests()
+                .iter()
+                .any(|r| r.protocol.as_ref() == protocol && r.body.is_empty())
+        });
+        assert!(received, "libp2p never observed an empty {protocol} request");
+    }
 }

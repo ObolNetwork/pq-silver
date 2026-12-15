@@ -3,13 +3,11 @@ use std::collections::hash_map::Entry;
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot};
 use silver_ssz::ssz_view::{
-    BEACON_BLOCK_HEADER_SIZE, PROPOSER_SLASHING_SIZE, ProposerSlashingView, SignedBeaconBlockView,
+    BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView, SIGNED_BLS_FIXED, SIGNED_PQ_FIXED,
+    SignedBeaconBlockPqView, SignedBeaconBlockView,
 };
 
 use crate::PROOFS_CAPACITY;
-
-const SIGNED_HEADER_SIZE: usize = PROPOSER_SLASHING_SIZE / 2;
-const _: () = assert!(SIGNED_HEADER_SIZE == BEACON_BLOCK_HEADER_SIZE + 96);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct ProposalKey {
@@ -17,38 +15,37 @@ struct ProposalKey {
     proposer_index: u64,
 }
 
-/// SSZ `SignedBeaconBlockHeader`.
-#[derive(Clone, Copy)]
-pub struct SignedHeader([u8; SIGNED_HEADER_SIZE]);
+/// SSZ signed header in its original signature scheme. Keep the variable
+/// signature out of the map's buckets, especially for XMSS proposals.
+pub struct SignedHeader(Box<[u8]>);
 
 impl SignedHeader {
     pub fn of_block(block: &[u8], body_root: &B256) -> Self {
-        let mut ssz = [0u8; SIGNED_HEADER_SIZE];
-        ssz[0..8].copy_from_slice(&SignedBeaconBlockView::slot(block).to_le_bytes());
-        ssz[8..16].copy_from_slice(&SignedBeaconBlockView::proposer_index(block).to_le_bytes());
-        ssz[16..48].copy_from_slice(SignedBeaconBlockView::parent_root(block));
-        ssz[48..80].copy_from_slice(SignedBeaconBlockView::state_root(block));
-        ssz[80..112].copy_from_slice(body_root);
-        ssz[112..].copy_from_slice(SignedBeaconBlockView::signature(block));
-        Self(ssz)
+        Self::new(&block[SIGNED_BLS_FIXED..], body_root, SignedBeaconBlockView::signature(block))
     }
 
-    fn message(&self) -> &[u8] {
-        &self.0[..BEACON_BLOCK_HEADER_SIZE]
+    pub fn of_pq_block(block: &[u8], body_root: &B256) -> Self {
+        Self::new(&block[SIGNED_PQ_FIXED..], body_root, SignedBeaconBlockPqView::signature(block))
+    }
+
+    fn new(message: &[u8], body_root: &B256, signature: &[u8]) -> Self {
+        // The first four fields of BeaconBlock and BeaconBlockHeader coincide.
+        let mut ssz = Vec::with_capacity(BEACON_BLOCK_HEADER_SIZE + signature.len());
+        ssz.extend_from_slice(&message[..BEACON_BLOCK_HEADER_SIZE - size_of::<B256>()]);
+        ssz.extend_from_slice(body_root);
+        ssz.extend_from_slice(signature);
+        Self(ssz.into_boxed_slice())
+    }
+
+    fn message(&self) -> &[u8; BEACON_BLOCK_HEADER_SIZE] {
+        self.0.first_chunk().expect("signed header")
     }
 
     fn key(&self) -> ProposalKey {
         ProposalKey {
-            slot: u64::from_le_bytes(self.0[0..8].try_into().unwrap()),
-            proposer_index: u64::from_le_bytes(self.0[8..16].try_into().unwrap()),
+            slot: BeaconBlockHeaderView::slot(self.message()),
+            proposer_index: BeaconBlockHeaderView::proposer_index(self.message()),
         }
-    }
-
-    fn slashing_with(&self, second: &Self) -> [u8; PROPOSER_SLASHING_SIZE] {
-        let mut ssz = [0u8; PROPOSER_SLASHING_SIZE];
-        ssz[..SIGNED_HEADER_SIZE].copy_from_slice(&self.0);
-        ssz[SIGNED_HEADER_SIZE..].copy_from_slice(&second.0);
-        ssz
     }
 }
 
@@ -61,7 +58,7 @@ struct Proposal {
 #[derive(Default)]
 pub struct DoubleProposals {
     firsts: FxHashMap<ProposalKey, Proposal>,
-    proofs: Vec<[u8; PROPOSER_SLASHING_SIZE]>,
+    proofs: Vec<Box<[u8]>>,
 }
 
 impl DoubleProposals {
@@ -90,9 +87,13 @@ impl DoubleProposals {
         if first.header.message() == header.message() {
             return false;
         }
-        if !local && first.provable && self.proofs.len() < PROOFS_CAPACITY {
+        if !local &&
+            first.provable &&
+            first.header.0.len() == header.0.len() &&
+            self.proofs.len() < PROOFS_CAPACITY
+        {
             first.provable = false;
-            self.proofs.push(first.header.slashing_with(&header));
+            self.proofs.push([&*first.header.0, &*header.0].concat().into_boxed_slice());
         }
         true
     }
@@ -103,17 +104,15 @@ impl DoubleProposals {
 
     /// The newest queued proof whose proposer is slashable, left queued.
     /// Proofs ahead of it are dropped.
-    pub fn next_proof(
-        &mut self,
-        slashable: impl Fn(u64) -> bool,
-    ) -> Option<&[u8; PROPOSER_SLASHING_SIZE]> {
+    pub fn next_proof(&mut self, slashable: impl Fn(u64) -> bool) -> Option<&[u8]> {
         while let Some(proof) = self.proofs.last() {
-            if slashable(ProposerSlashingView::h1_proposer_index(proof)) {
+            let header = proof.first_chunk().expect("two signed headers");
+            if slashable(BeaconBlockHeaderView::proposer_index(header)) {
                 break;
             }
             self.proofs.pop();
         }
-        self.proofs.last()
+        self.proofs.last().map(AsRef::as_ref)
     }
 
     pub fn pop_proof(&mut self) {

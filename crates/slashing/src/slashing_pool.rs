@@ -7,17 +7,22 @@ use silver_beacon_state_data::{
 use silver_common::{BeaconStateEvent, PoolChange, TCacheProducer, TCacheRead, TProducer};
 use silver_log::warn;
 use silver_ssz::ssz_view::{
-    AttesterSlashingView, BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView,
-    MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_PROPOSER_SLASHINGS, PROPOSER_SLASHING_PQ_SIZE,
-    PROPOSER_SLASHING_SIZE,
+    AttesterSlashingPqView, AttesterSlashingView, BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView,
+    IndexedAttestationPqView, MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_ATTESTER_SLASHINGS_PQ,
+    MAX_PROPOSER_SLASHINGS, PROPOSER_SLASHING_PQ_SIZE, PROPOSER_SLASHING_SIZE,
 };
+
+use crate::pq_variant::{MAX_SHARED, append_subset};
 
 const PROPOSER_SLASHINGS_CAPACITY: usize = 128;
 // Attester proofs can occupy about 2.5 MiB each, including offender indices.
 const ATTESTER_SLASHINGS_CAPACITY: usize = 16;
+// Two blocks of singleton proofs, or at most 36 MiB of mainnet PQ proofs.
+const PQ_ATTESTER_SLASHINGS_CAPACITY: usize = 2 * MAX_ATTESTER_SLASHINGS_PQ;
 
-const _: () =
-    assert!(MAX_ATTESTER_SLASHINGS_ELECTRA == 1, "Selection carries at most one attester slashing");
+const _: () = assert!(MAX_ATTESTER_SLASHINGS_ELECTRA == 1);
+// Even one proof per selected signer fits both presets.
+const _: () = assert!(MAX_SHARED <= MAX_ATTESTER_SLASHINGS_PQ);
 
 /// Accepts proofs already verified on `head`; does not verify signatures or
 /// slashing conditions. Ranks proofs by the effective balance they can slash.
@@ -25,6 +30,7 @@ const _: () =
 pub struct SlashingPool {
     proposer: Bounded<ProposerSlashing, PROPOSER_SLASHINGS_CAPACITY>,
     attester: Bounded<AttesterSlashing, ATTESTER_SLASHINGS_CAPACITY>,
+    pq_attester: Bounded<AttesterSlashing, PQ_ATTESTER_SLASHINGS_CAPACITY>,
     /// Shared by both kinds, so ids order proofs by admission.
     next_id: u64,
     events: Option<SpineProducer<BeaconStateEvent>>,
@@ -46,6 +52,7 @@ pub enum Admission {
 pub struct Selection {
     proposer_slashings: Vec<u8>,
     attester_slashings: Vec<u8>,
+    attester_signature_count: usize,
     /// Every offender named by the selected proofs, slashable or not.
     offenders: Vec<usize>,
 }
@@ -59,6 +66,11 @@ impl Selection {
         &self.attester_slashings
     }
 
+    /// PQ signatures spent on both sides of the selected attester slashings.
+    pub fn attester_signature_count(&self) -> usize {
+        self.attester_signature_count
+    }
+
     pub fn offenders(&self) -> &[usize] {
         &self.offenders
     }
@@ -66,13 +78,20 @@ impl Selection {
     pub fn clear(&mut self) {
         self.proposer_slashings.clear();
         self.attester_slashings.clear();
+        self.attester_signature_count = 0;
         self.offenders.clear();
     }
 }
 
 impl Default for SlashingPool {
     fn default() -> Self {
-        Self { proposer: Bounded::new(), attester: Bounded::new(), next_id: 0, events: None }
+        Self {
+            proposer: Bounded::new(),
+            attester: Bounded::new(),
+            pq_attester: Bounded::new(),
+            next_id: 0,
+            events: None,
+        }
     }
 }
 
@@ -114,40 +133,49 @@ impl SlashingPool {
         head: &StateReadView,
         handoff: &mut TProducer,
     ) -> Admission {
-        debug_assert!(AttesterSlashingView::check_size(ssz));
-        let signers = [
-            AttesterSlashingView::att1_attesting_indices(ssz),
-            AttesterSlashingView::att2_attesting_indices(ssz),
-        ];
-        let target_epochs = [
-            AttesterSlashingView::att1_target_epoch(ssz),
-            AttesterSlashingView::att2_target_epoch(ssz),
-        ];
-        self.insert_attester(ssz, offenders, signers, target_epochs, head, handoff)
-    }
-
-    fn insert_attester(
-        &mut self,
-        ssz: &[u8],
-        offenders: &[u32],
-        signers: [&[u8]; 2],
-        target_epochs: [Epoch; 2],
-        head: &StateReadView,
-        handoff: &mut TProducer,
-    ) -> Admission {
         let finalized = head.validators.finalized().validator_count() as u64;
-        // Verified attestations have sorted indices. Finalized keys survive reorgs.
-        if signers
-            .iter()
-            .filter_map(|list| list.last_chunk())
-            .any(|&last| u64::from_le_bytes(last) >= finalized)
-        {
-            return Admission::UnfinalizedSigner;
-        }
         let head = ForkFacts::of(head);
+        let (offenders, target_epochs) = if head.pq {
+            debug_assert!(AttesterSlashingPqView::check_canonical(ssz));
+            // Only shared signers with finalized keys may enter a proposal.
+            // Keep the submitted proof intact for the API mirror.
+            let n = offenders.partition_point(|&vi| u64::from(vi) < finalized);
+            if n == 0 {
+                return Admission::UnfinalizedSigner;
+            }
+            let sides = [
+                AttesterSlashingPqView::attestation_1(ssz),
+                AttesterSlashingPqView::attestation_2(ssz),
+            ];
+            (&offenders[..n], sides.map(|side| IndexedAttestationPqView::data(side).target_epoch()))
+        } else {
+            debug_assert!(AttesterSlashingView::check_size(ssz));
+            // A BLS aggregate signature commits to every signer on its side.
+            let signers = [
+                AttesterSlashingView::att1_attesting_indices(ssz),
+                AttesterSlashingView::att2_attesting_indices(ssz),
+            ];
+            if signers
+                .iter()
+                .filter_map(|list| list.last_chunk())
+                .any(|&last| u64::from_le_bytes(last) >= finalized)
+            {
+                return Admission::UnfinalizedSigner;
+            }
+            let epochs = [
+                AttesterSlashingView::att1_target_epoch(ssz),
+                AttesterSlashingView::att2_target_epoch(ssz),
+            ];
+            (offenders, epochs)
+        };
         let id = self.next_id;
         let incoming = AttesterSlashing::new(ssz, offenders, target_epochs, head, id);
-        let (admission, evicted) = self.attester.admit(incoming, |a| a.value(head, &[]));
+        let value = |a: &AttesterSlashing| a.value(head, &[]);
+        let (admission, evicted) = if head.pq {
+            self.pq_attester.admit(incoming, value)
+        } else {
+            self.attester.admit(incoming, value)
+        };
         if let Some(evicted) = evicted {
             publish(&mut self.events, PoolChange::AttesterSlashingRemoved { id: evicted.id });
         }
@@ -212,6 +240,10 @@ impl SlashingPool {
         let slashed = &slashed[..slashed_len];
         into.offenders.extend_from_slice(slashed);
 
+        if pre_state.pq {
+            return self.select_pq_attesters(pre_state, into);
+        }
+
         let attester_slashing = self
             .attester
             .0
@@ -227,12 +259,55 @@ impl SlashingPool {
         }
     }
 
+    fn select_pq_attesters(&self, fork: ForkFacts, into: &mut Selection) {
+        // Every PQ offender costs exactly two signatures. Rank individual
+        // offenders to use the remaining budget even for a partial proof.
+        let mut ranked = Vec::new();
+        for (proof, a) in self.pq_attester.0.iter().enumerate() {
+            if !a.signatures_hold(fork) {
+                continue;
+            }
+            for &vi in &a.offenders {
+                let balance = fork.slashable_balance(vi as usize);
+                if balance > 0 {
+                    ranked.push((Reverse(balance), proof, vi));
+                }
+            }
+        }
+        ranked.sort_unstable();
+        let mut chosen = Vec::new();
+        for (_, proof, vi) in ranked {
+            // Exclude both proposer slashings and overlapping proofs.
+            if into.offenders.contains(&(vi as usize)) {
+                continue;
+            }
+            into.offenders.push(vi as usize);
+            chosen.push((proof, vi));
+            if chosen.len() == MAX_SHARED {
+                break;
+            }
+        }
+        into.attester_signature_count = 2 * chosen.len();
+
+        // Group by proof, then serialize the two sides in validator order.
+        chosen.sort_unstable();
+        let groups = chosen.chunk_by(|a, b| a.0 == b.0);
+        let list = &mut into.attester_slashings;
+        list.resize(groups.clone().count() * size_of::<u32>(), 0);
+        for (i, group) in groups.enumerate() {
+            let offset = list.len() as u32;
+            list[i * 4..][..4].copy_from_slice(&offset.to_le_bytes());
+            let proof = &self.pq_attester.0[group[0].0];
+            append_subset(list, &proof.ssz, group.iter().map(|&(_, vi)| vi));
+        }
+    }
+
     /// Retains proofs until all offenders are slashed or withdrawable in
     /// `finalized`. Ignores signing versions: the head may have upgraded
     /// before finalization.
     pub fn prune(&mut self, finalized: &StateReadView) {
         let finalized = ForkFacts::of(finalized);
-        let Self { proposer, attester, events, .. } = self;
+        let Self { proposer, attester, pq_attester, events, .. } = self;
         proposer.0.retain(|p| {
             let retired = p.is_retired(finalized);
             if retired {
@@ -240,13 +315,15 @@ impl SlashingPool {
             }
             !retired
         });
-        attester.0.retain(|a| {
-            let retired = a.is_retired(finalized);
-            if retired {
-                publish(events, PoolChange::AttesterSlashingRemoved { id: a.id });
-            }
-            !retired
-        });
+        for entries in [&mut attester.0, &mut pq_attester.0] {
+            entries.retain(|a| {
+                let retired = a.is_retired(finalized);
+                if retired {
+                    publish(events, PoolChange::AttesterSlashingRemoved { id: a.id });
+                }
+                !retired
+            });
+        }
     }
 }
 
@@ -283,7 +360,10 @@ impl ProposerSlashing {
     }
 
     fn signatures_hold(&self, fork: ForkFacts) -> bool {
-        fork.signing_version(self.signing_epoch()) == self.signing_version
+        // The previous signing version can still match after the upgrade,
+        // but the block has switched to fixed-size XMSS headers.
+        (self.ssz.len() == PROPOSER_SLASHING_PQ_SIZE) == fork.pq &&
+            fork.signing_version(self.signing_epoch()) == self.signing_version
     }
 
     fn value(&self, fork: ForkFacts) -> u64 {
@@ -369,6 +449,7 @@ struct ForkFacts<'a> {
     validators: ValidatorsView<'a>,
     versions: EpochReadView<'a>,
     epoch: Epoch,
+    pq: bool,
 }
 
 impl<'a> ForkFacts<'a> {
@@ -377,6 +458,7 @@ impl<'a> ForkFacts<'a> {
             validators: state.validators,
             versions: state.epoch,
             epoch: state.slot.current_epoch(),
+            pq: state.is_pq(),
         }
     }
 

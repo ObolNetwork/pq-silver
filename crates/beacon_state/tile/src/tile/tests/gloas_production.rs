@@ -20,6 +20,7 @@ use silver_common::{
 use super::*;
 use crate::tile::block_production::BlockProduction;
 
+mod orbit;
 mod publication;
 
 struct ProductionRig {
@@ -69,16 +70,24 @@ impl ProductionRig {
     }
 
     fn on(layout: SignedBlockLayout, fixture: &str) -> Self {
+        let fork = if layout == SignedBlockLayout::Pq { "pq" } else { "gloas" };
+        let (pre, block, _) = sanity_fixture_of(fork, fixture);
+        Self::from_fixture(layout, &pre, &block)
+    }
+
+    fn from_fixture(layout: SignedBlockLayout, pre: &[u8], block: &[u8]) -> Self {
         let pq = layout == SignedBlockLayout::Pq;
-        let (pre, block, _) = sanity_fixture_of(if pq { "pq" } else { "gloas" }, fixture);
-        let mut spec =
-            SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
+        let mut spec = SpecConfig {
+            fulu_fork_epoch: 0,
+            gloas_fork_epoch: 0,
+            ..if pq { SpecConfig::reference() } else { SpecConfig::mainnet() }
+        };
         if pq {
             (spec.heze_fork_epoch, spec.pq_fork_epoch) = (0, 0);
         }
-        let state = BeaconState::from_checkpoint(&pre, &spec, &[]).unwrap();
-        let slot = layout.slot(&block);
-        let body = layout.body(&block);
+        let state = BeaconState::from_checkpoint(pre, &spec, &[]).unwrap();
+        let slot = layout.slot(block);
+        let body = layout.body(block);
         let offsets = BodyOffsets::new(body, layout.body_fork()).unwrap();
         let signed = offsets.signed_bid().unwrap();
         let bid = signed_bid_message(signed);
@@ -91,6 +100,10 @@ impl ProductionRig {
         };
         let (mut tile, boundary, gossip, mut spine, adapter) =
             tile_for_production(slot, state, spec);
+        if pq {
+            // The shared test ticker assumes mainnet slot durations.
+            tile.ticker.set_current_slot(slot);
+        }
         let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
         engine_requests(&mut sink);
         produced_blocks(&mut sink);

@@ -136,6 +136,10 @@ pub enum DecomposeError {
     GloasTooMany { field: &'static str, n: usize, max: usize },
     #[error("{field} {index} out of range: count {count}")]
     IndexOutOfRange { field: &'static str, index: u64, count: usize },
+    #[error("missing PQ attesting set for epoch {epoch}")]
+    MissingAttestingSet { epoch: types::Epoch },
+    #[error("invalid PQ attesting set at epoch {epoch}: {reason}")]
+    InvalidAttestingSet { epoch: types::Epoch, reason: &'static str },
 }
 
 #[inline]
@@ -321,11 +325,28 @@ impl BeaconState {
         }
 
         let current_epoch = slot.state().slot / SLOTS_PER_EPOCH;
-        let epoch_balances = validators.finalized().sweep_epoch_balances(
+        let mut epoch_balances = validators.finalized().sweep_epoch_balances(
             prev_participation_bytes,
             curr_participation_bytes,
             current_epoch,
         );
+        if is_pq {
+            let set = epoch
+                .pq_tail
+                .get(current_epoch)
+                .ok_or(DecomposeError::MissingAttestingSet { epoch: current_epoch })?;
+            let mut balance = 0;
+            for index in set.indices() {
+                balance += validators.finalized().effective_balance(index as usize).ok_or(
+                    DecomposeError::IndexOutOfRange {
+                        field: "attesting_sets",
+                        index: u64::from(index),
+                        count: n,
+                    },
+                )?;
+            }
+            epoch_balances.set_pq_attesting_balance(balance);
+        }
         let slot = slot.with_epoch_balances(epoch_balances);
 
         let epoch = epoch.with_increments(validators.finalized().effective_balances());
@@ -369,7 +390,6 @@ impl Immutable {
         self.heze_fork_version = cfg.heze_fork_version;
         self.pq_fork_version = cfg.pq_fork_version;
         self.pq_fork_epoch = cfg.pq_fork_epoch;
-        self.pq_committee_limit = cfg.pq.committee_limit as usize;
     }
 
     #[timed]

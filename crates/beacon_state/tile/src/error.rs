@@ -179,8 +179,6 @@ pub enum Error {
     InvalidBlockSig,
     #[error("BLS sig batch verification failed")]
     SigBatchFailed,
-    #[error("PQ attestation verification unavailable")]
-    UnsupportedPqAttestations,
 
     #[error("invalid attestation: {0}")]
     InvalidAttestation(#[from] AttestationError),
@@ -346,6 +344,12 @@ pub enum AttestationError {
     TooShort { len: usize, min: usize },
     #[error("malformed PQ attestation (len {len})")]
     Malformed { len: usize },
+    #[error("invalid XMSS attestation signature")]
+    BadSignature,
+    #[error("missing attesting set for epoch {epoch}")]
+    MissingAttestingSet { epoch: u64 },
+    #[error("{count} orbit attestation signatures exceed block limit {max}")]
+    TooManyOrbitSignatures { count: usize, max: usize },
     #[error("Gloas attestation payload-vote index invalid: {index}")]
     InvalidPayloadIndex { index: u64 },
     #[error("att_slot {att_slot} not {min_inclusion_delay} slot(s) before state slot {state_slot}")]
@@ -416,6 +420,8 @@ pub enum AttesterSlashingError {
     IndicesNotSorted,
     #[error("malformed PQ attester slashing (len {len})")]
     Malformed { len: usize },
+    #[error("invalid XMSS indexed attestation signature")]
+    BadSignature,
     #[error("indexed attestation has no attesting indices")]
     NoAttestingIndices,
     #[error("no slashable validator in attesting-indices intersection")]

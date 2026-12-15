@@ -1,5 +1,5 @@
-# PQ-from-genesis devnet: one Silver, one Lighthouse and one Prysm node, sixteen
-# validators each. See net-pq.yaml for how to run it and build silver:pq-devnet-0.
+# Historical pq-devnet-0 aggregation network. These sidecars, images and key
+# formats are incompatible with orb-devnet-0. See README.md for Orbit.
 #
 # Silver is listed last: it opens its ports only at genesis, and Kurtosis
 # starts consensus nodes in order, so nodes after it would start late.

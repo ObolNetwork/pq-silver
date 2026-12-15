@@ -1,9 +1,10 @@
 use silver_beacon_state_data::{Epoch, Slot};
-use silver_ssz::ssz_view::SINGLE_ATT_SIZE;
+use silver_ssz::ssz_view::{SINGLE_ATT_PQ_SIZE, SINGLE_ATT_SIZE};
 
 use crate::{
     DoubleProposals, PROOFS_CAPACITY, aggregate_votes::AggregateVotes,
-    attester_proof::AttesterProof, public_votes::PublicVotes, surround_votes::SurroundVotes,
+    attester_proof::AttesterProof, pq_variant, public_votes::PublicVotes,
+    surround_votes::SurroundVotes,
 };
 
 // Each publication costs two signature checks when gossip validation sees it.
@@ -38,10 +39,12 @@ impl SlotBudget {
 pub struct SlashingDetection {
     pub proposals: DoubleProposals,
     votes: PublicVotes,
+    pq_votes: pq_variant::PublicVotes,
     surround: Option<SurroundVotes>,
     aggregates: AggregateVotes,
     proofs: Vec<AttesterProof>,
     publications: SlotBudget,
+    pq_duplicate_checks: SlotBudget,
 }
 
 impl SlashingDetection {
@@ -51,11 +54,13 @@ impl SlashingDetection {
         Self {
             proposals: DoubleProposals::default(),
             votes: PublicVotes::default(),
+            pq_votes: pq_variant::PublicVotes::new(surround_epochs),
             surround: (surround_epochs > 0)
                 .then(|| SurroundVotes::new(surround_epochs, validators)),
             aggregates: AggregateVotes::default(),
             proofs: Vec::with_capacity(PROOFS_CAPACITY),
             publications: SlotBudget::default(),
+            pq_duplicate_checks: SlotBudget::default(),
         }
     }
 
@@ -72,6 +77,39 @@ impl SlashingDetection {
         {
             self.proofs.push(proof);
         }
+    }
+
+    /// Both public votes must have passed XMSS verification, even when only
+    /// one survives gossip deduplication.
+    pub fn record_pq_vote(&mut self, vote: &[u8; SINGLE_ATT_PQ_SIZE]) {
+        if let Some(proof) = self.pq_votes.record(vote, self.has_room()) {
+            let vi = proof.offenders().next().expect("PQ single has one signer");
+            if !self.has_proof_for(vi) {
+                self.proofs.push(proof);
+            }
+        }
+    }
+
+    pub fn conflicts_with_public_pq(&self, single: &[u8; SINGLE_ATT_PQ_SIZE]) -> Option<Offence> {
+        self.pq_votes.conflicts(single)
+    }
+
+    /// Gossip normally skips signature checks for duplicates. For potential
+    /// double votes, bound extra verification work by the publication rate,
+    /// even when all the conflicting signatures turn out to be invalid.
+    pub fn reserve_pq_duplicate_check(&mut self, wall_slot: Slot, vi: u64) -> bool {
+        if !self.has_room() ||
+            !self.pq_duplicate_checks.available(wall_slot) ||
+            self.has_proof_for(vi)
+        {
+            return false;
+        }
+        self.pq_duplicate_checks.spend(wall_slot);
+        true
+    }
+
+    fn has_proof_for(&self, vi: u64) -> bool {
+        self.proofs.iter().any(|proof| proof.offenders().any(|i| i == vi))
     }
 
     /// Takes a public `Attestation` of one committee whose signature verified

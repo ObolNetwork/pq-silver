@@ -24,15 +24,20 @@ use silver_common::{
     ReplayBlock, RequestId, RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse,
     SilverSpine, SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable,
     TProducer, hex32, routes,
-    ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
+    ssz_view::{
+        ExecutionPayloadEnvelopeView, ExecutionPayloadView, MAX_ATTESTING_INDICES, SIGNED_PQ_FIXED,
+        STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE, SignedBeaconBlockPqView,
+        SignedExecutionPayloadEnvelopePqView,
+    },
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
     typed,
 };
 use silver_config::{PendingBounds, SyncingConfig};
 use silver_slashing::{Offence, SlashingDetection, SlashingPool};
 
+#[cfg(feature = "ef_tests")]
+use crate::error::RejectReason;
 use crate::{
-    error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
     ssz_hash, stf,
     tile::{
@@ -358,13 +363,10 @@ impl BeaconStateTile {
         validator_custody: ValidatorCustody,
         surround_epochs: u8,
     ) -> Self {
-        let (mut state, expected_root) = match checkpoint {
+        let (state, expected_root) = match checkpoint {
             CheckpointState::Trusted(state) => (state, None),
             CheckpointState::Downloaded { state, block_root } => (state, Some(block_root)),
         };
-        if state.slot_states.finalized_view().slot_number() == 0 && spec.is_pq_at(0) {
-            pq_variant::initialize_genesis(&mut state, &spec);
-        }
         let mut owner = BeaconStateOwner::new(state);
         let val_cap = owner.state().validators.finalized().capacity();
         let validators = owner.state().validators.finalized().validator_count();
@@ -588,7 +590,16 @@ impl BeaconStateTile {
             (slot_state.latest_block_root, anchor_payload)
         };
 
-        let trusted = Checkpoint { epoch: slot.div_ceil(SLOTS_PER_EPOCH), root: block_root };
+        let anchor_epoch = slot / SLOTS_PER_EPOCH;
+        // A PQ checkpoint can be restored after empty slots. Its core is
+        // that of the anchor state, even if the latest block is older. A
+        // block *after* this epoch's boundary can first anchor the next one.
+        let trusted_epoch = if self.spec.is_pq_at(anchor_epoch) {
+            anchor_epoch.max(header.slot.div_ceil(SLOTS_PER_EPOCH))
+        } else {
+            slot.div_ceil(SLOTS_PER_EPOCH)
+        };
+        let trusted = Checkpoint { epoch: trusted_epoch, root: block_root };
         self.bootstrap_root = block_root;
         self.last_seen_head_root = block_root;
 
@@ -603,7 +614,11 @@ impl BeaconStateTile {
             anchor_payload,
             anchor,
             validators_capacity,
-        );
+        )
+        .with_pq_fork_epoch(self.spec.pq_fork_epoch);
+        if self.spec.is_pq_at(anchor_epoch) {
+            self.fork_choice.on_tick(slot);
+        }
 
         self.state.publish_state_id(anchor);
 
@@ -611,12 +626,11 @@ impl BeaconStateTile {
 
         // Warm {E-1, E, E+1} shufflings and aggregates before the first
         // message, so no block or attestation pays a shuffle inline.
-        let anchor_epoch = slot / SLOTS_PER_EPOCH;
         let view = self.state.read_view(anchor);
         self.shuffling_cache.protect_head(&view);
         self.shuffling_cache.precompute(&view, anchor_epoch + 1);
         self.shuffling_cache.precompute(&view, anchor_epoch);
-        self.fork_choice.justified.precompute(trusted, view.validators);
+        self.precompute_checkpoint_balances(trusted);
     }
 
     fn fork_digest(&mut self) -> [u8; 4] {
@@ -1295,86 +1309,77 @@ impl BeaconStateTile {
 
         let id = RequestId::from(application_id);
 
-        let pq = match response {
+        let (topic, digest, ssz) = match response {
             RpcResponse::BeaconBlock { fork_digest, ssz }
-                if id.is(DataKind::Block, Origin::Live) &&
-                    self.pq_rpc_digests.contains(&fork_digest) =>
-            {
-                Some((GossipTopic::BeaconBlock, ssz))
-            }
-            RpcResponse::ExecutionPayloadEnvelope { fork_digest, ssz }
-                if id.is(DataKind::Envelope, Origin::Live) &&
-                    self.pq_rpc_digests.contains(&fork_digest) =>
-            {
-                Some((GossipTopic::ExecutionPayload, ssz))
-            }
-            _ => None,
-        };
-        if let Some((topic, ssz)) = pq {
-            let acquired = self.reader.acquire(ssz);
-            let Ok((data, _)) = acquired.buffer() else { return };
-            if topic.check_pq_signed_message(data).is_err() {
-                producers.produce(silver_common::PeerEvent::RpcMisbehaviour {
-                    p2p_peer: stream_id.peer(),
-                    severity: silver_common::RpcSeverity::LowTolerance,
-                    offence: silver_common::RpcOffence::ChunkFraming,
-                });
-                return;
-            }
-            if topic == GossipTopic::BeaconBlock {
-                silver_log::debug!(?stream_id, "received PQ beacon block over rpc");
-                self.handle_rpc_block(
-                    stream_id,
-                    typed::Pin::<routes::PayloadCaches, _>::from(acquired).into(),
-                    false,
-                    producers,
-                );
-            } else {
-                self.handle_execution_payload_envelope(
-                    typed::Pin::<routes::PayloadCaches, _>::from(acquired.clone()).into(),
-                    data,
-                    BlockSource::Rpc,
-                    producers,
-                );
-            }
-            return;
-        }
-
-        match response {
-            RpcResponse::BeaconBlock { fork_digest: _, ssz }
                 if id.is(DataKind::Block, Origin::Live) =>
             {
-                silver_log::debug!(?stream_id, "received beacon block over rpc");
-                let acquired = self.reader.acquire(ssz);
-                self.handle_rpc_block(
-                    stream_id,
-                    typed::Pin::<routes::PayloadCaches, _>::from(acquired).into(),
-                    false,
-                    producers,
-                );
+                (GossipTopic::BeaconBlock, fork_digest, ssz)
             }
-            RpcResponse::ExecutionPayloadEnvelope { fork_digest: _, ssz }
+            RpcResponse::ExecutionPayloadEnvelope { fork_digest, ssz }
                 if id.is(DataKind::Envelope, Origin::Live) =>
             {
-                let acquired = self.reader.acquire(ssz);
-                match acquired.buffer() {
-                    Ok((data, _)) => {
-                        self.handle_execution_payload_envelope(
-                            typed::Pin::<routes::PayloadCaches, _>::from(acquired.clone()).into(),
-                            data,
-                            BlockSource::Rpc,
-                            producers,
-                        );
-                    }
-                    Err(e) => silver_log::error!(
-                        ?e,
-                        seq = acquired.seq(),
-                        "rpc envelope buffer acquire failed"
-                    ),
-                }
+                (GossipTopic::ExecutionPayload, fork_digest, ssz)
             }
-            _ => {}
+            _ => return,
+        };
+        let acquired = self.reader.acquire(ssz);
+        let (data, _) = match acquired.buffer() {
+            Ok(buffer) => buffer,
+            Err(e) => {
+                silver_log::error!(?e, seq = acquired.seq(), "rpc buffer acquire failed");
+                return;
+            }
+        };
+        // The context bytes are supplied by the peer. A different digest must
+        // never steer a PQ block or envelope around its structural checks.
+        if (self.spec.pq_fork_epoch == 0 ||
+            self.pq_rpc_digests.contains(&digest) ||
+            data.starts_with(&(SIGNED_PQ_FIXED as u32).to_le_bytes())) &&
+            !self.valid_pq_response(topic, digest, data)
+        {
+            producers.produce(silver_common::PeerEvent::RpcMisbehaviour {
+                p2p_peer: stream_id.peer(),
+                severity: silver_common::RpcSeverity::LowTolerance,
+                offence: silver_common::RpcOffence::ChunkFraming,
+            });
+            return;
         }
+        if topic == GossipTopic::BeaconBlock {
+            silver_log::debug!(?stream_id, "received beacon block over rpc");
+            self.handle_rpc_block(
+                stream_id,
+                typed::Pin::<routes::PayloadCaches, _>::from(acquired).into(),
+                false,
+                producers,
+            );
+        } else {
+            self.handle_execution_payload_envelope(
+                typed::Pin::<routes::PayloadCaches, _>::from(acquired.clone()).into(),
+                data,
+                BlockSource::Rpc,
+                producers,
+            );
+        }
+    }
+
+    fn valid_pq_response(&self, topic: GossipTopic, digest: [u8; 4], data: &[u8]) -> bool {
+        if topic.check_pq_signed_message(data).is_err() {
+            return false;
+        }
+        let slot = match topic {
+            GossipTopic::BeaconBlock => SignedBeaconBlockPqView::slot(data),
+            GossipTopic::ExecutionPayload => {
+                let message = SignedExecutionPayloadEnvelopePqView::message(data);
+                ExecutionPayloadView::slot_number(ExecutionPayloadEnvelopeView::payload(message))
+            }
+            _ => return false,
+        };
+        self.spec.is_pq_at_slot(slot) &&
+            digest ==
+                self.spec.fork_digest_at(
+                    slot / SLOTS_PER_EPOCH,
+                    &self.state.state().immutable.genesis_validators_root,
+                )
     }
 
     /// Replay an on-disk block stream (no EL notify / producer events), then
@@ -1403,6 +1408,21 @@ impl BeaconStateTile {
         &self.fork_choice
     }
 
+    /// The pyspec gossip harness can pair a state advanced across empty
+    /// slots with a synthetic anchor at the state's slot. Only the store's
+    /// anchor changes. The state's latest_block_header still names the last
+    /// actual block and is needed as-is for the next slot transition.
+    pub fn ef_gossip_anchor(&mut self, slot: Slot, root: B256, state_root: B256) {
+        let mut fork = self.state.apply_block_view(self.last_applied);
+        assert_eq!(fork.view.slot.state().slot, slot);
+        fork.view.slot.state_mut().latest_block_root = root;
+        let anchor = fork.commit();
+        self.last_applied = anchor;
+        let header = BeaconBlockHeader { slot, state_root, ..Default::default() };
+        let capacity = self.state.state().validators.finalized().capacity();
+        self.seed_anchor(anchor, header, capacity);
+    }
+
     pub fn ef_tick(&mut self, since_genesis_ms: u64) {
         self.ticker.set_since_genesis_ms(since_genesis_ms);
         self.fork_choice_tick(|_| {});
@@ -1415,13 +1435,18 @@ impl BeaconStateTile {
         }
     }
 
-    pub fn ef_apply_attestation(&mut self, ssz: &[u8]) {
-        self.apply_attestation(ssz);
+    pub fn ef_apply_attestation(&mut self, ssz: &[u8]) -> bool {
+        let accepted = if self.spec.is_pq_at(self.fork_choice.current_epoch()) {
+            self.ef_apply_pq_attestation(ssz)
+        } else {
+            self.apply_attestation(ssz) == Feedback::Accept
+        };
         self.recompute_head(|_| {});
+        accepted
     }
 
     pub fn ef_apply_attester_slashing(&mut self, ssz: &[u8]) {
-        if self.handle_attester_slashing(ssz) == Feedback::Accept {
+        if self.ef_gossip_attester_slashing(ssz) == Feedback::Accept {
             self.recompute_head(|_| {});
         }
     }
@@ -1448,13 +1473,21 @@ impl BeaconStateTile {
     pub fn ef_apply_payload_attestation(&mut self, ssz: &[u8]) -> bool {
         use silver_beacon_state_data::xmss::SignatureCheck;
         use silver_common::ssz_view::{
-            PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PayloadAttestationMessagePqView as Message,
+            PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PayloadAttestationDataView as Data,
+            PayloadAttestationMessagePqView as Message,
         };
 
         if let Ok(message) = <&[u8; PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE]>::try_from(ssz) {
-            let resolved =
-                self.resolve_ptc_vote(Message::validator_index(message), Message::data(message));
-            let Ok((vote, state_id)) = resolved else { return false };
+            let data = Message::data(message);
+            let resolved = self.resolve_ptc_vote(Message::validator_index(message), data);
+            let Ok((vote, state_id)) = resolved else {
+                // EF's valid flag means the handler returned without an assertion.
+                // A known block at a different slot is a successful no-op.
+                return self
+                    .fork_choice
+                    .find_node_idx(Data::beacon_block_root(data))
+                    .is_some_and(|idx| self.fork_choice.node(idx).slot != Data::slot(data));
+            };
             let rv = self.state.read_view(state_id);
             let Some(pubkey) = rv.validator_xmss_pubkey(vote.validator as usize) else {
                 return false;
@@ -1570,6 +1603,9 @@ impl BeaconStateTile {
     }
 
     pub fn ef_gossip_attestation(&mut self, ssz: &[u8], subnet: u64) -> Feedback {
+        if self.state.read_view(self.canonical_state_id()).is_pq() {
+            return self.ef_pq_attestation(ssz, subnet);
+        }
         self.handle_attestation(ssz, subnet)
     }
 
@@ -1586,6 +1622,12 @@ impl BeaconStateTile {
     }
 
     pub fn ef_gossip_attester_slashing(&mut self, ssz: &[u8]) -> Feedback {
+        if self.state.read_view(self.canonical_state_id()).is_pq() {
+            if let Err(reason) = GossipTopic::AttesterSlashing.check_pq_signed_message(ssz) {
+                return Feedback::reject(reason);
+            }
+            return self.handle_pq_attester_slashing(ssz);
+        }
         self.handle_attester_slashing(ssz)
     }
 

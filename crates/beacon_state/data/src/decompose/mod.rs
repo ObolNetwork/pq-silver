@@ -26,13 +26,13 @@ impl BeaconState {
             if let Ok(pubkeys) = decode_checkpoint_pubkeys(pubkey_sidecar) &&
                 let Ok(state) = Self::decompose(ssz, cfg, Some(&pubkeys))
             {
-                state.check_indices()?;
+                state.check_indices(cfg)?;
                 return Ok(state);
             }
             silver_log::warn!("checkpoint pubkey sidecar unusable; decompressing from SSZ");
         }
         let state = Self::decompose(ssz, cfg, None)?;
-        state.check_indices()?;
+        state.check_indices(cfg)?;
         Ok(state)
     }
 
@@ -124,16 +124,18 @@ mod tests {
 
     #[test]
     fn pq_validator_keys_reads_each_record_and_refuses_misframing() {
+        const KEY: usize = size_of::<super::XMSSPubkey>();
+        const ROOT: usize = size_of::<super::VRFNode>();
         let start = PQ_BALANCES + 4;
         let mut ssz = vec![0; start + 2 * VALIDATOR_PQ_SSZ_SIZE];
         ssz[PQ_VALIDATORS..PQ_VALIDATORS + 4].copy_from_slice(&(start as u32).to_le_bytes());
         let end = ssz.len() as u32;
         ssz[PQ_BALANCES..PQ_BALANCES + 4].copy_from_slice(&end.to_le_bytes());
-        ssz[start..start + 32].fill(0xaa);
-        ssz[start + 32..start + 64].fill(0xa1);
-        ssz[start + VALIDATOR_PQ_SSZ_SIZE..][..32].fill(0xbb);
+        ssz[start..start + KEY].fill(0xaa);
+        ssz[start + KEY..][..ROOT].fill(0xa1);
+        ssz[start + VALIDATOR_PQ_SSZ_SIZE..][..KEY].fill(0xbb);
         let keys = pq_validator_keys(&ssz).unwrap().map(|(k, r)| (*k, *r)).collect::<Vec<_>>();
-        assert_eq!(keys, [([0xaa; 32], [0xa1; 32]), ([0xbb; 32], [0; 32])]);
+        assert_eq!(keys, [([0xaa; KEY], [0xa1; ROOT]), ([0xbb; KEY], [0; ROOT])]);
 
         ssz.pop();
         assert!(pq_validator_keys(&ssz).is_err(), "the list now ends past the state");

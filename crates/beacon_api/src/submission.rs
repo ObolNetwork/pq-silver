@@ -107,7 +107,12 @@ fn reads_submission(req: &Request<'_>, resp: &mut Response<'_>) -> bool {
     true
 }
 
-fn submit(ctx: &ApiCtx, resp: &mut Response<'_>, body_index: usize, entry: impl SubmittedEntry) {
+pub(crate) fn submit(
+    ctx: &ApiCtx,
+    resp: &mut Response<'_>,
+    body_index: usize,
+    entry: impl SubmittedEntry,
+) {
     let topics = match entry.accept(ctx) {
         Ok(topics) => topics,
         Err(message) => return resp.fail_entry(body_index, message),
@@ -362,9 +367,12 @@ pub(crate) mod tests {
             test_keys::{privkey, sign},
         },
         pq::PQ_FORK_VERSION,
-        pq_variant::test_signing::{BottomTree, SecretKey},
+        pq_variant::{AttestingSet, test_signing::SecretKey},
     };
-    use silver_common::{SyncUpdate, ssz_view::XMSSSignature};
+    use silver_common::{
+        SyncUpdate,
+        ssz_view::{VRF_NODE_SIZE, XMSSSignature},
+    };
 
     use super::*;
     use crate::ctx::{ApiCtx, test_ctx};
@@ -416,13 +424,8 @@ pub(crate) mod tests {
         ctx
     }
 
-    /// The key every validator of [`pq_ctx`] signs with, and its first bottom
-    /// tree, which holds the attestation leaves of the first epochs.
-    static XMSS_KEY: LazyLock<(SecretKey, BottomTree)> = LazyLock::new(|| {
-        let key = SecretKey::new(&[7; 32]);
-        let bottom = key.bottom_tree(0);
-        (key, bottom)
-    });
+    /// Shared pruned key for the validators of [`pq_ctx`].
+    static XMSS_KEY: LazyLock<SecretKey> = LazyLock::new(|| SecretKey::new(&[7; 32]));
 
     /// Enough that a body at the entry cap holds one attestation per validator.
     pub(crate) const PQ_ACTIVE: usize = MAX_SUBMISSION_ENTRIES;
@@ -442,8 +445,8 @@ pub(crate) mod tests {
         let seeds: Vec<_> =
             (0..PQ_ACTIVE).map(|_| ValSeed { activation_epoch: 0, ..ValSeed::default() }).collect();
         let mut state = BeaconState::for_test(epoch, &seeds, SLOT);
-        let mut record = XMSS_KEY.0.public_key().to_vec();
-        record.extend_from_slice(&[0; 32 + 32]);
+        let mut record = XMSS_KEY.public_key().to_vec();
+        record.extend_from_slice(&[0; VRF_NODE_SIZE + 32]);
         record.extend_from_slice(&32_000_000_000u64.to_le_bytes());
         record.push(0);
         for epoch in [0, 0, u64::MAX, u64::MAX] {
@@ -453,14 +456,26 @@ pub(crate) mod tests {
             FinalizedValidators::try_new_xmss(&record.repeat(PQ_ACTIVE)).unwrap(),
             HashFormat::Progressive,
         );
+        state.immutable.pq_fork_epoch = 0;
         let mut owner = BeaconStateOwner::new(state);
         let anchor = owner.roll_fresh();
-        owner.publish_state_id(anchor);
+        let mut fork = owner.apply_block_view(anchor);
+        let mut epoch = fork.epoch.roll_fresh();
+        let order: Vec<_> = (0..PQ_ACTIVE as u32).collect();
+        epoch.pq_tail_mut().set(AttestingSet {
+            epoch: SLOT / SLOTS_PER_EPOCH,
+            core: order.clone(),
+            ..Default::default()
+        });
+        fork.epoch_idx = Some(epoch.commit());
+        let head = fork.commit();
+        owner.publish_state_id(head);
 
         let mut ctx = test_ctx(&spec, owner.reader());
         let id =
             ctx.read_state(|view| ShufflingId::from_state(&view, SLOT / SLOTS_PER_EPOCH).unwrap());
-        ctx.shufflings.record(id, &[0u8; PQ_ACTIVE * size_of::<u32>()]);
+        let shuffled: Vec<_> = order.into_iter().flat_map(u32::to_le_bytes).collect();
+        ctx.shufflings.record(id, &shuffled);
         ctx
     }
 
@@ -469,13 +484,7 @@ pub(crate) mod tests {
         let genesis_validators_root = Immutable::default().genesis_validators_root;
         let domain = bls::compute_domain(domain_type, PQ_FORK_VERSION, &genesis_validators_root);
         let signing_root = bls::compute_signing_root(object_root, &domain);
-        let (key, first_bottom) = &*XMSS_KEY;
-        let leaf = leaf as u32;
-        if leaf >> 16 == 0 {
-            key.sign(first_bottom, &signing_root, leaf)
-        } else {
-            key.sign(&key.bottom_tree(leaf >> 16), &signing_root, leaf)
-        }
+        XMSS_KEY.sign(&signing_root, leaf.try_into().unwrap())
     }
 
     /// How many committees the posted active set shuffles into, which bounds

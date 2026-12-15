@@ -7,6 +7,7 @@ pub(crate) mod operations;
 pub(crate) mod payload_attestations;
 pub(crate) mod payload_submission;
 pub(crate) mod pools;
+mod pq_json;
 pub(crate) mod proposer_preferences;
 pub(crate) mod states;
 pub(crate) mod validators;

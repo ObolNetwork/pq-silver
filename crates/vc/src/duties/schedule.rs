@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use silver_beacon_state_data::PTC_SIZE_PQ;
 use silver_common::{SLOTS_PER_EPOCH, ssz_view::VRFProof};
 
 pub use crate::pq_variant::AttesterDuty;
@@ -42,6 +43,7 @@ pub enum Fetch {
 }
 
 struct Fetched<T> {
+    head_root: Option<[u8; 32]>,
     dependent_root: Option<[u8; 32]>,
     duties: Vec<T>,
     fetch: Fetch,
@@ -49,21 +51,23 @@ struct Fetched<T> {
 
 impl<T> Fetched<T> {
     fn new() -> Self {
-        Self { dependent_root: None, duties: Vec::new(), fetch: Fetch::Done }
+        Self { head_root: None, dependent_root: None, duties: Vec::new(), fetch: Fetch::Done }
     }
 
     fn reset(&mut self) {
-        self.dependent_root = None;
-        self.duties.clear();
+        self.head_root = None;
         self.refetch();
     }
 
     fn refetch(&mut self) {
+        self.dependent_root = None;
+        self.duties.clear();
         self.fetch = Fetch::Due { from_slot: 0 };
     }
 
     fn refetch_unless_rooted_at(&mut self, root: &[u8; 32]) -> bool {
-        let changed = self.dependent_root.is_some_and(|known| known != *root);
+        let previous = self.head_root.replace(*root);
+        let changed = self.dependent_root.or(previous).is_some_and(|known| known != *root);
         if changed {
             self.refetch();
         }
@@ -83,7 +87,13 @@ impl<T> Fetched<T> {
         fill: impl FnOnce(&mut Vec<T>) -> Result<[u8; 32], &'static str>,
     ) -> bool {
         self.duties.clear();
-        match fill(&mut self.duties) {
+        let answer = fill(&mut self.duties).and_then(|root| {
+            if self.head_root.is_some_and(|expected| expected != root) {
+                return Err("duties do not match the head's dependent root");
+            }
+            Ok(root)
+        });
+        match answer {
             Ok(dependent_root) => {
                 self.dependent_root = Some(dependent_root);
                 self.fetch = Fetch::Done;
@@ -109,8 +119,7 @@ struct EpochDuties {
     attesters: Fetched<AttesterDuty>,
     proposers: Fetched<ProposerDuty>,
     ptc: Fetched<PtcDuty>,
-    /// Tells the beacon node which subnets to join, and which of them to
-    /// aggregate.
+    /// Subscribe for the assigned single votes. Orbit has no aggregators.
     subscription: Fetch,
 }
 
@@ -201,11 +210,19 @@ impl DutySchedule {
         };
         let fetched = entry.attesters.answered(slot, entry.epoch, "attester", |attesters| {
             let dependent_root = duties.for_each(validators.len(), |duty| {
-                if let Some(key) = validators.key(&duty.pubkey) {
+                // The node returns only members of this epoch's core and orbit.
+                if Some(duty.slot / SLOTS_PER_EPOCH) == entry.epoch &&
+                    duty.committee_index < duty.committees_at_slot &&
+                    let Some(key) = validators.key(&duty.pubkey, duty.validator_index)
+                {
                     attesters.push(duty.for_key(key));
                 }
             })?;
-            attesters.sort_unstable_by_key(|duty| duty.slot);
+            attesters.sort_unstable_by_key(|duty| duty.key);
+            if attesters.windows(2).any(|pair| pair[0].key == pair[1].key) {
+                return Err("duplicate attester assignment");
+            }
+            attesters.sort_by_key(|duty| duty.slot);
             Ok(dependent_root)
         });
         if fetched {
@@ -227,7 +244,10 @@ impl DutySchedule {
         };
         entry.proposers.answered(slot, entry.epoch, "proposer", |proposers| {
             let dependent_root = duties.for_each(SLOTS_PER_EPOCH as usize, |duty| {
-                if let Some(key) = validators.key(&duty.pubkey) {
+                // Proposers are drawn independently of the attesting set.
+                if Some(duty.slot / SLOTS_PER_EPOCH) == entry.epoch &&
+                    let Some(key) = validators.key(&duty.pubkey, duty.validator_index)
+                {
                     proposers.push(ProposerDuty {
                         key,
                         validator_index: duty.validator_index,
@@ -253,8 +273,13 @@ impl DutySchedule {
             return;
         };
         entry.ptc.answered(slot, entry.epoch, "PTC", |members| {
-            let dependent_root = duties.for_each(validators.len(), |duty| {
-                if let Some(key) = validators.key(&duty.pubkey) {
+            // A key can occupy multiple positions in a slot and many
+            // slots per epoch. Only one signature per validator and slot.
+            let max = PTC_SIZE_PQ * SLOTS_PER_EPOCH as usize;
+            let dependent_root = duties.for_each(max, |duty| {
+                if Some(duty.slot / SLOTS_PER_EPOCH) == entry.epoch &&
+                    let Some(key) = validators.key(&duty.pubkey, duty.validator_index)
+                {
                     members.push(PtcDuty {
                         key,
                         validator_index: duty.validator_index,
@@ -262,7 +287,8 @@ impl DutySchedule {
                     });
                 }
             })?;
-            members.sort_unstable_by_key(|duty| duty.slot);
+            members.sort_unstable_by_key(|duty| (duty.slot, duty.key));
+            members.dedup();
             Ok(dependent_root)
         });
     }
@@ -337,12 +363,14 @@ impl DutySchedule {
 
     pub fn attesters_at(&self, slot: u64) -> &[AttesterDuty] {
         let entry = &self.epochs[(slot / SLOTS_PER_EPOCH % 2) as usize];
-        &entry.attesters.duties[entry.slot_range(&entry.attesters.duties, slot, |duty| duty.slot)]
+        let duties = entry.attesters.fetched();
+        &duties[entry.slot_range(duties, slot, |duty| duty.slot)]
     }
 
     pub fn ptc_at(&self, slot: u64) -> &[PtcDuty] {
         let entry = &self.epochs[(slot / SLOTS_PER_EPOCH % 2) as usize];
-        &entry.ptc.duties[entry.slot_range(&entry.ptc.duties, slot, |duty| duty.slot)]
+        let duties = entry.ptc.fetched();
+        &duties[entry.slot_range(duties, slot, |duty| duty.slot)]
     }
 
     pub fn ask_randao(&mut self, mut ask: impl FnMut(&ProposerDuty)) {
@@ -431,7 +459,7 @@ mod tests {
             .iter()
             .map(|(pubkey, index, committee, slot)| {
                 format!(
-                    r#"{{"pubkey":"0x{}","validator_index":"{index}","committee_index":"{committee}","committee_length":"1","committees_at_slot":"1","validator_committee_index":"0","slot":"{slot}"}}"#,
+                    r#"{{"pubkey":"0x{}","validator_index":"{index}","committee_index":"{committee}","committee_length":"1","committees_at_slot":"8","validator_committee_index":"0","slot":"{slot}"}}"#,
                     hex::encode(pubkey)
                 )
             })
@@ -469,7 +497,7 @@ mod tests {
             key,
             validator_index,
             committee_index,
-            committees_at_slot: 1,
+            committees_at_slot: 8,
             slot,
         };
         assert_eq!(schedule.attesters_at(65), [duty(0, 7, 3, 65)]);
@@ -521,9 +549,78 @@ mod tests {
         assert!(sent(&mut requests).is_empty());
 
         schedule.on_head(&head(67, 0xc0, 0xee));
+        assert!(schedule.attesters_at(100).is_empty(), "old duties invalid immediately");
+        assert_eq!(schedule.attesters_at(65).len(), 1);
         schedule.request_due(67, &validators, &mut requests);
         let paths = sent(&mut requests).into_iter().map(|(_, path)| path).collect::<Vec<_>>();
-        assert_eq!(paths, ["/eth/v1/validator/duties/attester/3"]);
+        assert_eq!(paths, [
+            "/eth/v1/validator/duties/attester/3",
+            "/eth/v1/validator/duties/ptc/3"
+        ]);
+    }
+
+    #[test]
+    fn first_answer_must_match_the_head_even_when_the_head_arrived_in_flight() {
+        let validators = validators();
+        let mut schedule = DutySchedule::new(false);
+        let mut requests = BeaconRequests::default();
+        schedule.roll(2);
+        schedule.request_due(64, &validators, &mut requests);
+        let id = sent(&mut requests)[0].0;
+        schedule.on_head(&head(64, 2, 3));
+        let stale = duties_json(1, &[(A, 7, 0, 65)]);
+        schedule.on_duties(id, &AttesterDuties(stale.as_bytes()), &validators, 64);
+        assert!(schedule.attesters_at(65).is_empty());
+        schedule.request_due(65, &validators, &mut requests);
+        let id = sent(&mut requests)[0].0;
+        let fresh = duties_json(2, &[(B, 9, 0, 65)]);
+        schedule.on_duties(id, &AttesterDuties(fresh.as_bytes()), &validators, 65);
+        assert_eq!(schedule.attesters_at(65)[0].validator_index, 9);
+    }
+
+    #[test]
+    fn one_subscription_per_assigned_attester_and_no_aggregation() {
+        let validators = validators();
+        let mut schedule = DutySchedule::new(true);
+        let mut requests = BeaconRequests::default();
+        schedule.roll(2);
+        schedule.request_due(64, &validators, &mut requests);
+        let sent = sent(&mut requests);
+        let votes = duties_json(1, &[(A, 7, 0, 65), (B, 7, 0, 65)]);
+        schedule.on_duties(sent[0].0, &AttesterDuties(votes.as_bytes()), &validators, 64);
+        assert_eq!(schedule.attesters_at(65).len(), 1);
+        schedule.subscriptions_due(64, &mut requests);
+        let mut subscribed = Vec::new();
+        requests.drain(|_, _, _, body| {
+            subscribed = serde_json::from_slice::<Vec<serde_json::Value>>(body).unwrap();
+        });
+        assert_eq!(subscribed.len(), 1);
+        assert_eq!(subscribed[0]["validator_index"], "7");
+        assert_eq!(subscribed[0]["is_aggregator"], false);
+
+        let proposals = proposers_json(1, &[(B, 9, 65), (A, 7, 100)]);
+        schedule.on_proposer_duties(sent[1].0, &SlotDuties(proposals.as_bytes()), &validators, 64);
+        assert_eq!(schedule.proposer_at(65).unwrap().validator_index, 9, "outside attesting set");
+        let mut asked = Vec::new();
+        schedule.ask_randao(|duty| asked.push(duty.slot));
+        assert_eq!(asked, [65], "ignore assignments for the wrong epoch");
+    }
+
+    #[test]
+    fn ptc_allows_multiple_slots_but_one_vote_per_key_and_slot() {
+        let validators = validators();
+        let mut schedule = DutySchedule::new(false);
+        let mut requests = BeaconRequests::default();
+        schedule.roll(2);
+        schedule.request_due(64, &validators, &mut requests);
+        let id = sent(&mut requests)[1].0;
+        let ptc = proposers_json(1, &[(A, 7, 65), (A, 7, 66), (A, 7, 65), (A, 7, 67)]);
+        schedule.on_ptc_duties(id, &SlotDuties(ptc.as_bytes()), &validators, 64);
+        for slot in 65..=67 {
+            assert_eq!(schedule.ptc_at(slot).len(), 1);
+        }
+        schedule.on_head(&head(64, 2, 3));
+        assert!(schedule.ptc_at(65).is_empty());
     }
 
     #[test]
@@ -583,7 +680,7 @@ mod tests {
             "/eth/v2/validator/duties/proposer/3",
             "/eth/v1/validator/duties/ptc/3"
         ]);
-        let json = proposers_json(0xc0, &[(A, 7, 65), ([0xcc; 32], 100, 66)]);
+        let json = proposers_json(0xc0, &[(A, 7, 65), ([0xcc; size_of::<XMSSPubkey>()], 100, 66)]);
         schedule.on_proposer_duties(fetches[1].0, &SlotDuties(json.as_bytes()), &validators, 64);
         let duty = ProposerDuty { key: 0, validator_index: 7, slot: 65, randao: Reveal::Unasked };
         assert_eq!(schedule.proposer_at(65), Some(&duty));

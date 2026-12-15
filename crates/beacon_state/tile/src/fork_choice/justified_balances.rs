@@ -1,11 +1,11 @@
 use flux_profiler::timed;
-use silver_beacon_state_data::{Checkpoint, ValidatorsView};
+use silver_beacon_state_data::{Checkpoint, SLOTS_PER_EPOCH, ValidatorsView};
 
 use crate::stf::EFFECTIVE_BALANCE_INCREMENT;
 
-/// Per-validator effective balance of the justified state, zero for validators
-/// inactive or slashed at the checkpoint epoch: the weight each LMD vote
-/// carries.
+/// The weight each LMD vote carries at the justified checkpoint. At PQ only
+/// unslashed core members carry weight. Keep the full index space so a latest
+/// message from an orbit member gains weight if they join a later core.
 ///
 /// The next checkpoint's snapshot is built ahead of time (`precompute`) from
 /// the checkpoint block's post-state, which exists an epoch before the
@@ -50,6 +50,10 @@ impl JustifiedBalances {
         self.current.total_weight
     }
 
+    pub(super) fn committee_fraction(&self, percent: u64) -> u64 {
+        (self.total_weight() / SLOTS_PER_EPOCH) * percent / 100
+    }
+
     /// `(applied, current, unapplied)`: move each unapplied index's weight
     /// from its applied balance to its current one.
     pub fn pending_weight_update(&self) -> (&[u64], &[u64], &[u32]) {
@@ -66,15 +70,25 @@ impl JustifiedBalances {
     }
 
     #[timed]
-    pub fn precompute(&mut self, cp: Checkpoint, validators: ValidatorsView<'_>) {
-        self.candidate.rebuild(cp, validators, &self.current.balances);
+    pub fn precompute(
+        &mut self,
+        cp: Checkpoint,
+        validators: ValidatorsView<'_>,
+        core: Option<&[u32]>,
+    ) {
+        self.candidate.rebuild(cp, validators, core, &self.current.balances);
     }
 
     /// A second install before the weights catch up diffs against the same
     /// `applied`. The candidate was diffed against `current`, so it only
     /// serves once `current` is applied.
     #[timed]
-    pub fn install(&mut self, cp: Checkpoint, validators: ValidatorsView<'_>) {
+    pub fn install(
+        &mut self,
+        cp: Checkpoint,
+        validators: ValidatorsView<'_>,
+        core: Option<&[u32]>,
+    ) {
         let current_applied = self.current.unapplied.is_empty();
         let from_candidate = self.candidate.checkpoint.take() == Some(cp) && current_applied;
         silver_log::debug!(
@@ -92,7 +106,7 @@ impl JustifiedBalances {
             self.current.checkpoint = Some(cp);
             self.candidate.checkpoint = None;
         } else {
-            self.current.rebuild(cp, validators, &self.applied);
+            self.current.rebuild(cp, validators, core, &self.applied);
         }
     }
 }
@@ -102,9 +116,34 @@ impl Snapshot {
         Self { balances: Vec::with_capacity(capacity), ..Default::default() }
     }
 
-    fn rebuild(&mut self, cp: Checkpoint, validators: ValidatorsView<'_>, applied: &[u64]) {
+    fn rebuild(
+        &mut self,
+        cp: Checkpoint,
+        validators: ValidatorsView<'_>,
+        core: Option<&[u32]>,
+        applied: &[u64],
+    ) {
         self.balances.clear();
         self.balances.resize(validators.count(), 0);
+        let total_weight = if let Some(core) = core {
+            let mut total = 0;
+            for &index in core {
+                let i = index as usize;
+                if !validators.is_slashed(i) {
+                    self.balances[i] = validators.effective_balance(i);
+                    total += self.balances[i];
+                }
+            }
+            total
+        } else {
+            self.active_balances(cp, validators)
+        };
+        self.diff_against(applied);
+        self.total_weight = total_weight.max(EFFECTIVE_BALANCE_INCREMENT);
+        self.checkpoint = Some(cp);
+    }
+
+    fn active_balances(&mut self, cp: Checkpoint, validators: ValidatorsView<'_>) -> u64 {
         let mut act = validators.iter_activation_epochs();
         let mut exit = validators.iter_exit_epochs();
         let mut eff = validators.iter_effective_balances();
@@ -121,9 +160,7 @@ impl Snapshot {
             total_weight += *weight;
         }
 
-        self.diff_against(applied);
-        self.total_weight = total_weight.max(EFFECTIVE_BALANCE_INCREMENT);
-        self.checkpoint = Some(cp);
+        total_weight
     }
 
     /// A validator missing from one side counts as zero there. Before the
@@ -185,17 +222,17 @@ mod tests {
         let [first, second] = [1, 3].map(|epoch| Checkpoint { epoch, root: [epoch as u8; 32] });
 
         let mut inline = JustifiedBalances::default();
-        inline.install(first, validators);
+        inline.install(first, validators, None);
         inline.mark_applied();
-        inline.install(second, validators);
+        inline.install(second, validators, None);
 
         let mut precomputed = JustifiedBalances::default();
-        precomputed.install(first, validators);
+        precomputed.install(first, validators, None);
         precomputed.mark_applied();
         assert!(precomputed.wants_candidate(second));
-        precomputed.precompute(second, validators);
+        precomputed.precompute(second, validators, None);
         assert!(!precomputed.wants_candidate(second), "candidate built once");
-        precomputed.install(second, other.read_view(other_id).validators);
+        precomputed.install(second, other.read_view(other_id).validators, None);
 
         assert_eq!(precomputed.pending_weight_update(), inline.pending_weight_update());
         assert_eq!(precomputed.total_weight(), inline.total_weight());

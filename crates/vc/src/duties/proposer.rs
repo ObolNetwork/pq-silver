@@ -139,7 +139,8 @@ pub struct Proposer {
     block_root: [u8; 32],
     produced: Produced,
     preparation: Fetch,
-    preferences_through: u64,
+    /// The gossip identity of a preference is its slot and dependent root.
+    sent_preferences: Vec<(u64, [u8; 32])>,
 }
 
 impl Proposer {
@@ -152,7 +153,7 @@ impl Proposer {
             block_root: [0; 32],
             produced: Produced::default(),
             preparation: Fetch::Due { from_slot: 0 },
-            preferences_through: 0,
+            sent_preferences: Vec::new(),
         }
     }
 
@@ -162,6 +163,7 @@ impl Proposer {
 
     pub fn slot_started(&mut self, slot: u64) {
         self.slot = slot;
+        self.sent_preferences.retain(|&(at, _)| at > slot);
         self.proposal = Proposal::Idle;
         self.validator_index = 0;
         self.block_root = [0; 32];
@@ -209,9 +211,15 @@ impl Proposer {
         domains: &SigningDomains,
         signs: &mut SignRequests,
     ) {
-        let after = self.preferences_through.max(slot);
-        for (duty, dependent_root) in schedule.proposals().filter(|(duty, _)| duty.slot > after) {
-            self.preferences_through = self.preferences_through.max(duty.slot);
+        for (duty, dependent_root) in schedule.proposals() {
+            let id = (duty.slot, *dependent_root);
+            if duty.slot <= slot ||
+                !domains.preferences_allowed(duty.slot) ||
+                self.sent_preferences.contains(&id)
+            {
+                continue;
+            }
+            self.sent_preferences.push(id);
             let message = self.preferences(duty.slot, duty.validator_index, dependent_root);
             let root = ProposerPreferencesView::hash_tree_root(&message);
             let signing_root = domains.signing_root(DOMAIN_PROPOSER_PREFERENCES, duty.slot, &root);

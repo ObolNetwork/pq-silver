@@ -8,6 +8,8 @@ use silver_common::PayloadResolution;
 use super::{vote::branch_voted_for, *};
 use crate::stf::{BlockVote, VoteTarget};
 
+mod pq;
+
 /// Opaque per-tier bundle for topology/weight tests that never resolve
 /// state. Built field-by-field — `StateId` deliberately has no `Default`.
 fn test_state_id() -> StateId {
@@ -74,6 +76,7 @@ fn block(
         payload_verified: true,
         is_gloas: false,
         timely: true,
+        ptc_timely: true,
     }
 }
 
@@ -122,7 +125,7 @@ fn with_balance(
 }
 
 fn install(fc: &mut ForkChoice, group: &ValidatorsGroup, id: ValidatorsId) {
-    fc.justified.install(fc.justified_checkpoint, group.view(id));
+    fc.justified.install(fc.justified_checkpoint, group.view(id), None);
 }
 
 fn vote(fc: &mut ForkChoice, validator: u32, block_root: B256, target_epoch: Epoch) {
@@ -157,9 +160,10 @@ fn anchored(validators: usize) -> ForkChoice {
 fn vote_consistency_follows_validate_on_attestation() {
     let fin = cp(0, 1);
     let mut fc = anchored(0);
-    fc.on_block(block(10, root(2), root(1), fin, fin));
-    fc.on_block(block(40, root(3), root(2), fin, fin));
-    fc.on_block(block(20, root(4), root(1), fin, fin));
+    let slot = SLOTS_PER_EPOCH + 2;
+    fc.on_block(block(1, root(2), root(1), fin, fin));
+    fc.on_block(block(slot, root(3), root(2), fin, fin));
+    fc.on_block(block(2, root(4), root(1), fin, fin));
     let vote = |block_root, target_root, attestation_slot| BlockVote {
         target: VoteTarget {
             block_root,
@@ -170,23 +174,23 @@ fn vote_consistency_follows_validate_on_attestation() {
         target_root,
     };
 
-    // The ancestor of `root(3)` at slot 32 is `root(2)`.
-    assert!(fc.is_consistent_vote(&vote(root(3), root(2), 40)));
-    assert!(!fc.is_consistent_vote(&vote(root(3), root(4), 40)), "target off the branch");
-    assert!(!fc.is_consistent_vote(&vote(root(3), root(3), 40)), "target after the epoch start");
-    assert!(!fc.is_consistent_vote(&vote(root(3), root(2), 39)), "block newer than the vote");
-    assert!(fc.is_consistent_vote(&vote(root(9), root(2), 40)), "unknown block");
+    // The ancestor of `root(3)` at the epoch boundary is `root(2)`.
+    assert!(fc.is_consistent_vote(&vote(root(3), root(2), slot)));
+    assert!(!fc.is_consistent_vote(&vote(root(3), root(4), slot)), "target off the branch");
+    assert!(!fc.is_consistent_vote(&vote(root(3), root(3), slot)), "target after the epoch start");
+    assert!(!fc.is_consistent_vote(&vote(root(3), root(2), slot - 1)), "block newer than the vote");
+    assert!(fc.is_consistent_vote(&vote(root(9), root(2), slot)), "unknown block");
 }
 
 #[test]
 fn shufflings_are_shared_through_the_decision_block() {
     let fin = cp(0, 1);
     let mut fc = anchored(0);
-    fc.on_block(block(10, root(2), root(1), fin, fin));
-    fc.on_block(block(40, root(3), root(2), fin, fin));
-    fc.on_block(block(20, root(4), root(1), fin, fin));
+    fc.on_block(block(1, root(2), root(1), fin, fin));
+    fc.on_block(block(SLOTS_PER_EPOCH + 2, root(3), root(2), fin, fin));
+    fc.on_block(block(2, root(4), root(1), fin, fin));
     let decided_by_root_2 = ShufflingId { epoch: 2, dependent_root: root(2), ..Default::default() };
-    assert_eq!(decided_by_root_2.decision_slot(), 31);
+    assert_eq!(decided_by_root_2.decision_slot(), SLOTS_PER_EPOCH - 1);
 
     assert!(fc.shares_shuffling(&root(2), decided_by_root_2));
     assert!(fc.shares_shuffling(&root(3), decided_by_root_2));
@@ -278,9 +282,10 @@ fn finality_excludes_branches_that_do_not_descend_from_it() {
         test_state_id(),
         0,
     );
-    fc.on_block(block(32, root(2), root(1), genesis, genesis)); // epoch 1 checkpoint block
-    fc.on_block(block(33, root(3), root(1), genesis, genesis)); // skips root(2)
-    fc.on_block(block(40, root(4), root(2), genesis, genesis));
+    let start = SLOTS_PER_EPOCH;
+    fc.on_block(block(start, root(2), root(1), genesis, genesis)); // epoch 1 checkpoint block
+    fc.on_block(block(start + 1, root(3), root(1), genesis, genesis)); // skips root(2)
+    fc.on_block(block(start + 2, root(4), root(2), genesis, genesis));
 
     let mut deltas = vec![WeightDelta::default(); fc.nodes.len()];
     deltas[2].pending = 100; // root(3)
@@ -289,8 +294,8 @@ fn finality_excludes_branches_that_do_not_descend_from_it() {
     assert_eq!(fc.find_head(), root(3));
 
     fc.lift_finalized(cp(1, 2));
-    fc.on_block(block(41, root(5), root(3), genesis, genesis));
-    fc.on_block(block(42, root(6), root(4), genesis, genesis));
+    fc.on_block(block(start + 3, root(5), root(3), genesis, genesis));
+    fc.on_block(block(start + 4, root(6), root(4), genesis, genesis));
     fc.weight_deltas = vec![WeightDelta::default(); fc.nodes.len()];
     fc.apply_score_changes();
     assert_eq!(fc.find_head(), root(6));
@@ -745,7 +750,7 @@ fn viability_genesis_exception() {
 #[test]
 fn viability_unrealized_justified_and_plus_two() {
     // Genesis finalized isolates the justified rule; store justified
-    // promoted to epoch 2 (node root(2) at slot 64).
+    // promoted to epoch 2 (node root(2) at the epoch boundary).
     let g = cp(0, 1);
     let mut fc = ForkChoice::init(
         g,
@@ -757,10 +762,10 @@ fn viability_unrealized_justified_and_plus_two() {
         test_state_id(),
         0,
     );
-    fc.on_block(block(64, root(2), root(1), cp(2, 2), g)); // A @ epoch 2
+    fc.on_block(block(2 * SLOTS_PER_EPOCH, root(2), root(1), cp(2, 2), g)); // A @ epoch 2
     fc.justified_checkpoint = cp(2, 2);
     // C @ epoch 2, child of A, realized justified stale (epoch 1).
-    fc.on_block(block(65, root(3), root(2), cp(1, 9), g));
+    fc.on_block(block(2 * SLOTS_PER_EPOCH + 1, root(3), root(2), cp(1, 9), g));
     let c = fc.find_node_idx(&root(3)).unwrap();
 
     // Stale unrealized (epoch 1) at current_epoch 3: C is prior-epoch, so its
@@ -1556,7 +1561,7 @@ fn repeated_ptc_observations_replace_only_the_selected_positions() {
     votes.record(1, true, false);
     let mut positions = [0; super::node::PTC_MASK_WORDS];
     positions[0] = 1;
-    votes.record_mask(&positions, false, false);
+    votes.record_mask(&positions, PTC_SIZE, false, false);
     assert_eq!((votes.present_count(), votes.da_count()), (1, 0));
     votes.record(1, false, true);
     assert_eq!((votes.present_count(), votes.da_count()), (0, 1));

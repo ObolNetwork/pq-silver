@@ -33,6 +33,7 @@ use silver_ssz::block_body::{
 
 use super::{
     BeaconStateTile, Feedback, Producers,
+    attestation_pool::PqProposal,
     bid_pool::BidBranch,
     block::AppliedBlock,
     gossip::BidSignature,
@@ -1005,13 +1006,23 @@ impl BeaconStateTile {
         if self.spec.is_pq_at_slot(proposal.slot) {
             packed.clear();
             self.slashing_pool.select(&pre_state, &mut packed.slashings);
+            let Some(shuffling) = self.shuffling_cache.for_block(&pre_state, epoch) else {
+                silver_log::warn!(
+                    slot = proposal.slot,
+                    "no shuffling for the proposal, packed no attestations"
+                );
+                return;
+            };
             self.attestation_pool.pack_pq(
-                &pre_state,
-                proposal.slot,
-                proposal.parent_root,
-                builds_on_full_parent,
+                PqProposal {
+                    view: &pre_state,
+                    shuffling,
+                    slot: proposal.slot,
+                    parent_root: proposal.parent_root,
+                    builds_on_full_parent,
+                },
+                packed.slashings.attester_signature_count(),
                 &mut packed.attestations,
-                &mut packed.body_tail,
             );
             return;
         }

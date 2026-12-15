@@ -1,8 +1,4 @@
-use std::{
-    fmt,
-    ops::RangeInclusive,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{fmt, ops::RangeInclusive};
 
 use flux::type_hash_derive::TypeHash;
 pub use silver_beacon_state_data::SYNC_COMMITTEE_SUBNETS;
@@ -11,7 +7,8 @@ use silver_beacon_state_data::{ForkName, SLOTS_PER_EPOCH};
 use crate::{
     Error, SlotSubnets,
     ssz_view::{
-        ATTESTER_SLASHING_MAX, ATTESTER_SLASHING_MIN, AttesterSlashingView,
+        ATTESTER_SLASHING_MAX, ATTESTER_SLASHING_MIN, ATTESTER_SLASHING_PQ_MAX,
+        ATTESTER_SLASHING_PQ_MIN, AttesterSlashingView, DATA_COLUMN_SIDECAR_GLOAS_MAX,
         DATA_COLUMN_SIDECAR_GLOAS_MIN, DATA_COLUMN_SIDECAR_MAX, DataColumnSidecarFuluView,
         LIGHT_CLIENT_FINALITY_UPDATE_MAX, LIGHT_CLIENT_FINALITY_UPDATE_MIN,
         LIGHT_CLIENT_OPTIMISTIC_UPDATE_MAX, LIGHT_CLIENT_OPTIMISTIC_UPDATE_MIN,
@@ -179,23 +176,11 @@ impl GossipTopic {
 }
 
 pub const ATTESTATION_SUBNETS: usize = 64;
-/// The default `ATTESTATION_SUBNET_COUNT_PQ`, and the most a network may set.
 pub use silver_preset::pq_variant::ATTESTATION_SUBNETS_PQ;
 
-/// `ATTESTATION_SUBNET_COUNT_PQ` of the network this process runs. Topics and
-/// subnet arithmetic have no configuration in reach, so it is process-wide.
-static CONFIGURED_SUBNETS_PQ: AtomicUsize = AtomicUsize::new(ATTESTATION_SUBNETS_PQ);
-
-/// Call once at startup, before any tile runs. `count` is a power of two, at
-/// most [`ATTESTATION_SUBNETS_PQ`].
-pub fn set_attestation_subnets_pq(count: usize) {
-    assert!(count.is_power_of_two() && count <= ATTESTATION_SUBNETS_PQ, "PQ subnet count {count}");
-    CONFIGURED_SUBNETS_PQ.store(count, Ordering::Relaxed);
-}
-
-pub fn attestation_subnet_count(format: ForkName) -> usize {
+pub const fn attestation_subnet_count(format: ForkName) -> usize {
     match format {
-        ForkName::Pq => CONFIGURED_SUBNETS_PQ.load(Ordering::Relaxed),
+        ForkName::Pq => ATTESTATION_SUBNETS_PQ,
         _ => ATTESTATION_SUBNETS,
     }
 }
@@ -236,7 +221,6 @@ impl SubnetsBySlot {
         }
         held.attesting |= added.attesting;
         held.aggregating |= added.aggregating;
-        held.aggregator_positions |= added.aggregator_positions;
     }
 
     pub fn held(&self) -> impl Iterator<Item = &SlotSubnets> {
@@ -262,6 +246,9 @@ pub fn compute_subnet_for_attestation(
     slot: u64,
     committee_index: u64,
 ) -> u64 {
+    if format == ForkName::Pq {
+        return 0;
+    }
     let committees_since_epoch_start = committees_per_slot * (slot % SLOTS_PER_EPOCH);
     (committees_since_epoch_start + committee_index) % attestation_subnet_count(format) as u64
 }
@@ -343,6 +330,8 @@ impl GossipTopic {
     pub fn max_uncompressed_size(self, format: ForkName) -> usize {
         if format == ForkName::Pq {
             match self {
+                Self::AttesterSlashing => return ATTESTER_SLASHING_PQ_MAX,
+                Self::DataColumnSidecar(_) => return DATA_COLUMN_SIDECAR_GLOAS_MAX,
                 Self::BeaconAttestation(_) => return SINGLE_ATT_PQ_SIZE,
                 Self::ProposerSlashing => return PROPOSER_SLASHING_PQ_SIZE,
                 Self::ExecutionPayloadBid => return SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX,
@@ -375,6 +364,7 @@ impl GossipTopic {
             match self {
                 Self::BeaconBlock => return SIGNED_BEACON_BLOCK_PQ_MIN,
                 Self::ExecutionPayload => return SIGNED_EXECUTION_PAYLOAD_ENVELOPE_PQ_MIN,
+                Self::AttesterSlashing => return ATTESTER_SLASHING_PQ_MIN,
                 Self::BeaconAttestation(_) => return SINGLE_ATT_PQ_SIZE,
                 Self::ProposerSlashing => return PROPOSER_SLASHING_PQ_SIZE,
                 Self::ExecutionPayloadBid => return SIGNED_EXECUTION_PAYLOAD_BID_PQ_MIN,
@@ -552,6 +542,19 @@ mod tests {
     }
 
     #[test]
+    fn pq_all_committees_use_subnet_zero() {
+        assert_eq!(attestation_subnet_mask(ForkName::Pq), 1);
+        assert_eq!(attestation_subnet_mask(ForkName::Heze), u64::MAX);
+        for subnet in 0..64 {
+            let topic = GossipTopic::BeaconAttestation(subnet);
+            assert_eq!(topic.supports_format(ForkName::Pq), subnet == 0);
+            assert!(topic.supports_format(ForkName::Heze));
+            assert_eq!(compute_subnet_for_attestation(ForkName::Pq, 64, 1, subnet), 0);
+            assert_eq!(compute_subnet_for_attestation(ForkName::Heze, 64, 1, subnet), subnet);
+        }
+    }
+
+    #[test]
     fn roundtrip_subnets() {
         for i in [0u64, 1, 3] {
             for t in [
@@ -659,9 +662,10 @@ mod tests {
 
         let max = |topic: GossipTopic| topic.max_uncompressed_size(ForkName::Gloas);
         assert_eq!(max(GossipTopic::BeaconBlock), 10_485_760);
-        assert_eq!(max(GossipTopic::BeaconAggregateAndProof), 16_829);
+        let minimal = silver_preset::MAX_COMMITTEES_PER_SLOT == 4;
+        assert_eq!(max(GossipTopic::BeaconAggregateAndProof), if minimal { 1_462 } else { 16_829 });
         assert_eq!(max(GossipTopic::BeaconAttestation(0)), 240);
-        assert_eq!(max(GossipTopic::AttesterSlashing), 2_097_616);
+        assert_eq!(max(GossipTopic::AttesterSlashing), if minimal { 131_536 } else { 2_097_616 });
         assert_eq!(max(GossipTopic::DataColumnSidecar(0)), 8_782_180);
     }
 
@@ -672,6 +676,10 @@ mod tests {
         let min = |topic: GossipTopic| topic.min_uncompressed_size(ForkName::Pq);
         assert_eq!(max(GossipTopic::BeaconBlock), 10_485_760);
         assert_eq!(max(GossipTopic::ExecutionPayloadBid), SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX);
+        assert_eq!(min(GossipTopic::AttesterSlashing), ATTESTER_SLASHING_PQ_MIN);
+        assert_eq!(max(GossipTopic::AttesterSlashing), ATTESTER_SLASHING_PQ_MAX);
+        assert_eq!(min(GossipTopic::DataColumnSidecar(0)), DATA_COLUMN_SIDECAR_GLOAS_MIN);
+        assert_eq!(max(GossipTopic::DataColumnSidecar(0)), DATA_COLUMN_SIDECAR_GLOAS_MAX);
         assert_eq!(max(GossipTopic::BeaconAttestation(0)), SINGLE_ATT_PQ_SIZE);
         assert_eq!(min(GossipTopic::BeaconAttestation(0)), SINGLE_ATT_PQ_SIZE);
         assert_eq!(max(GossipTopic::ProposerSlashing), PROPOSER_SLASHING_PQ_SIZE);
@@ -681,5 +689,63 @@ mod tests {
         );
         assert_eq!(max(GossipTopic::ProposerPreferences), SIGNED_PROPOSER_PREFERENCES_PQ_SIZE);
         assert_eq!(min(GossipTopic::BeaconBlock), SIGNED_BEACON_BLOCK_PQ_MIN);
+    }
+
+    #[test]
+    fn pq_payload_rejects_too_many_execution_requests() {
+        use crate::{
+            ssz_view::{MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, VOLUNTARY_EXIT_REQUEST_SIZE},
+            test_util::empty_signed_envelope_pq,
+        };
+
+        let mut signed = empty_signed_envelope_pq(42, [0; 32]);
+        // Voluntary exits are the last list, so appending one whole request
+        // keeps the SSZ canonical at both sides of the operation limit.
+        let exits = MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD * VOLUNTARY_EXIT_REQUEST_SIZE;
+        signed.resize(signed.len() + exits, 0);
+        let topic = GossipTopic::ExecutionPayload;
+        assert!(topic.check_pq_signed_message(&signed).is_ok());
+        signed.extend([0; VOLUNTARY_EXIT_REQUEST_SIZE]);
+        assert_eq!(
+            topic.check_pq_signed_message(&signed),
+            Err("PQ execution request count exceeds limit")
+        );
+    }
+
+    #[test]
+    fn pq_slashing_allows_the_full_signature_budget() {
+        use crate::ssz_view::{
+            INDEXED_ATTESTATION_PQ_FIXED, MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
+            XMSS_SIGNATURE_SIZE,
+        };
+
+        let indexed = |count: usize| {
+            let mut bytes = vec![0; INDEXED_ATTESTATION_PQ_FIXED];
+            bytes[..4].copy_from_slice(&(INDEXED_ATTESTATION_PQ_FIXED as u32).to_le_bytes());
+            for index in 0..count {
+                bytes.extend_from_slice(&(index as u64).to_le_bytes());
+            }
+            let offset = (bytes.len() as u32).to_le_bytes();
+            bytes[INDEXED_ATTESTATION_PQ_FIXED - 4..INDEXED_ATTESTATION_PQ_FIXED]
+                .copy_from_slice(&offset);
+            bytes.resize(bytes.len() + count * XMSS_SIGNATURE_SIZE, 0);
+            bytes
+        };
+        let topic = GossipTopic::AttesterSlashing;
+        let count = MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK / 2;
+        let first = indexed(count);
+        let mut bytes = 8u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&((8 + first.len()) as u32).to_le_bytes());
+        bytes.extend_from_slice(&first);
+        bytes.extend_from_slice(&indexed(count));
+        assert_eq!(bytes.len(), topic.max_uncompressed_size(ForkName::Pq));
+        assert!(topic.check_pq_signed_message(&bytes).is_ok());
+        if MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK == 64 {
+            assert_eq!(bytes.len(), 145_688);
+            assert!(bytes.len() > topic.max_uncompressed_size(ForkName::Heze));
+        }
+        bytes.truncate(8 + first.len());
+        bytes.extend_from_slice(&indexed(count + 1));
+        assert!(topic.check_pq_signed_message(&bytes).is_err());
     }
 }

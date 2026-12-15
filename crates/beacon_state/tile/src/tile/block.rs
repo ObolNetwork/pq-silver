@@ -64,11 +64,12 @@ impl AppliedBlock {
         block_fork: BlockFork,
         votes: stf::BlockVotes,
     ) -> Self {
-        let es = fork.epoch_view().state();
-        let justified = es.current_justified_checkpoint;
+        let epoch = fork.epoch_view();
+        let justified = epoch.state().current_justified_checkpoint;
         // Spec `compute_pulled_up_tip`: the j/f this post-state would realize at
         // its epoch boundary, read-only on the live view.
-        let unrealized = stf::unrealized_checkpoints(&fork.view, es, header.slot / SLOTS_PER_EPOCH);
+        let unrealized =
+            stf::unrealized_checkpoints(&fork.view, &epoch, header.slot / SLOTS_PER_EPOCH);
         let slot_state = fork.view.slot.state();
         let execution_block_hash = if block_fork.since_gloas() {
             slot_state.latest_block_hash
@@ -687,7 +688,15 @@ impl BeaconStateTile {
         }
         let at = Nanos::now();
 
-        let gate = if !pq { StfGate::Now } else { StfGate::NoAttestations };
+        let gate = if !pq {
+            StfGate::Now
+        } else if body.attestations().is_some_and(|s| !s.is_empty()) ||
+            body.attester_slashings().is_some_and(|s| !s.is_empty())
+        {
+            StfGate::Verify
+        } else {
+            StfGate::NoAttestations
+        };
 
         let applied = AppliedBlock::commit(fork, &parsed.header, parsed.fork, votes);
         Ok((applied, StfDone { at, gate }))
@@ -773,6 +782,8 @@ impl BeaconStateTile {
             payload_verified,
             is_gloas,
             timely,
+            ptc_timely: parsed.header.slot == current_slot &&
+                self.ticker.is_before_payload_attestation_due(current_slot),
         });
 
         // Block-included attester slashings: mark the slashed validators

@@ -257,3 +257,6 @@ pub(crate) fn apply_parent_execution_payload(
     slot.set_payload_available(parent_slot, true);
     slot.latest_block_hash = parent_block_hash;
 }
+
+#[cfg(test)]
+mod tests;

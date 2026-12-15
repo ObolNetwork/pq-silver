@@ -1,0 +1,201 @@
+use hex::FromHex;
+use silver_beacon_state_data::{
+    BeaconState, BodyFork, BuilderPreregistration, EpochState, EpochStateFinalized,
+    ExecutionPayloadBid, FinalizedValidators, Fork, ForkWriter, HashFormat,
+    PREREGISTRATION_EXPIRY_EPOCHS, ValidatorPreregistration, ValidatorsGroup, Withdrawals,
+    pq::PQ_FORK_VERSION,
+};
+use silver_ssz::{
+    block_body::BeaconBlockBodyPq,
+    ssz_view::{
+        BUILDER_DEPOSIT_REQUEST_SIZE, BUILDER_EXIT_REQUEST_SIZE,
+        BUILDER_PREREGISTRATION_REQUEST_SIZE, CONSOLIDATION_REQUEST_SIZE, DEPOSIT_REQUEST_SIZE,
+        ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE, ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
+        VALIDATOR_PREREGISTRATION_REQUEST_SIZE, VOLUNTARY_EXIT_REQUEST_SIZE, VRF_PROOF_SIZE,
+        WITHDRAWAL_REQUEST_SIZE, XMSS_SIGNATURE_SIZE,
+    },
+};
+
+use super::*;
+
+const PARENT_HASH: B256 = [0xab; 32];
+const PARENT_SLOT: Slot = SLOTS_PER_EPOCH - 1;
+
+fn state(pq_fork_epoch: u64) -> BeaconState {
+    let epoch = EpochStateFinalized::from_state(EpochState {
+        fork: Fork { current_version: PQ_FORK_VERSION, epoch: pq_fork_epoch, ..Default::default() },
+        ..Default::default()
+    });
+    let mut state = BeaconState::for_test(epoch, &[], PARENT_SLOT + 1);
+    state.validators = ValidatorsGroup::new(
+        FinalizedValidators::try_new_xmss(&[]).unwrap(),
+        HashFormat::Progressive,
+    );
+    state.immutable.pq_fork_epoch = pq_fork_epoch;
+    state
+}
+
+fn process(
+    fork: &mut ForkWriter,
+    parent_block_hash: B256,
+    execution_requests_root: B256,
+    requests: &[u8],
+) -> Result<(), E> {
+    let mut cfg = SpecConfig::reference();
+    cfg.gloas_fork_epoch = 0;
+    cfg.heze_fork_epoch = 0;
+    cfg.pq_fork_epoch = fork.view.imm.pq_fork_epoch;
+    cfg.shard_committee_period = 1;
+    fork.view.slot.state_mut().latest_execution_payload_bid = ExecutionPayloadBid {
+        block_hash: PARENT_HASH,
+        slot: PARENT_SLOT,
+        execution_requests_root,
+        ..Default::default()
+    };
+    let mut bid = Vec::new();
+    ExecutionPayloadBid { parent_block_hash, slot: PARENT_SLOT + 1, ..Default::default() }
+        .write_signed_ssz(&[0; XMSS_SIGNATURE_SIZE], &mut bid);
+    let body = BeaconBlockBodyPq {
+        randao_reveal: &[0; VRF_PROOF_SIZE],
+        graffiti: &[0; 32],
+        proposer_slashings: &[],
+        attester_slashings: &[],
+        attestations: &[],
+        signed_execution_payload_bid: &bid,
+        parent_execution_requests: requests,
+        tail: &[],
+    };
+    let mut bytes = vec![0; body.ssz_len()];
+    body.encode(&mut bytes);
+    let body = BodyOffsets::validated(&bytes, BodyFork::Pq).unwrap();
+    let epoch = fork.epoch.view_opt(fork.epoch_idx);
+    process_parent_execution_payload(&mut fork.view, &epoch, &cfg, &body, PARENT_SLOT)
+}
+
+fn orbit_requests() -> [Vec<u8>; 10] {
+    let mut lists: [Vec<u8>; 10] = Default::default();
+    lists[7] = [&[7; 40][..], &[0x17; 32], &[0x27; 40]].concat();
+    lists[8] = [&[8; 40][..], &[0x18; 32]].concat();
+    lists[9] = vec![9; 40];
+    lists
+}
+
+fn encode(lists: &[Vec<u8>; 10]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut offset = 40u32;
+    for list in lists {
+        bytes.extend_from_slice(&offset.to_le_bytes());
+        offset += list.len() as u32;
+    }
+    bytes.extend(lists.iter().flatten());
+    bytes
+}
+
+// Roots below come from the pq-orbit Python spec at eda0e51e.
+#[test]
+fn full_parent_commits_to_all_three_new_lists_before_applying_them() {
+    let mut state = state(0);
+    let mut fork = state.fresh_fork_writer();
+    let index = fork.view.append_xmss_validator(&[9; 40], [0; 40], Withdrawals::default());
+    fork.view.validators.set_activation_epoch(index, 0);
+    fork.view.validators.set_effective_balance(index, 32_000_000_000);
+    fork.view.balances.set(index, 32_000_000_000);
+    let root =
+        B256::from_hex("2b720956f019253b8f5d0abd25c240a417e13b28ea0d5bde77c33d04f589206b").unwrap();
+    for i in 7..=9 {
+        let mut lists = orbit_requests();
+        lists[i][0] ^= 1;
+        assert!(matches!(
+            process(&mut fork, PARENT_HASH, root, &encode(&lists)),
+            Err(E::RequestsRootMismatch { expected, got }) if expected == root && got != root
+        ));
+    }
+    assert!(!fork.view.slot.state().payload_available(PARENT_SLOT));
+    assert!(fork.view.preregistrations.validators().reader().is_empty());
+    assert!(fork.view.preregistrations.builders().reader().is_empty());
+    assert_eq!(fork.view.validators.exit_epoch(index as usize), u64::MAX);
+
+    process(&mut fork, PARENT_HASH, root, &encode(&orbit_requests())).unwrap();
+    assert!(fork.view.slot.state().payload_available(PARENT_SLOT));
+    assert_eq!(fork.view.slot.state().latest_block_hash, PARENT_HASH);
+    let expiry_epoch = 1 + PREREGISTRATION_EXPIRY_EPOCHS;
+    let registrations = fork.view.preregistrations.hashed_reader();
+    assert_eq!(registrations.validators.iter().collect::<Vec<_>>(), [ValidatorPreregistration {
+        pubkey: [7; 40],
+        withdrawal_credentials: [0x17; 32],
+        vrf_root: [0x27; 40],
+        expiry_epoch,
+    }]);
+    assert_eq!(registrations.builders.iter().collect::<Vec<_>>(), [BuilderPreregistration {
+        pubkey: [8; 40],
+        withdrawal_credentials: [0x18; 32],
+        expiry_epoch,
+    }]);
+    assert_ne!(fork.view.validators.exit_epoch(index as usize), u64::MAX);
+}
+
+#[test]
+fn empty_parent_ignores_the_commitment_but_requires_all_ten_lists_empty() {
+    let mut state = state(0);
+    let mut fork = state.fresh_fork_writer();
+    let previous_hash = fork.view.slot.state().latest_block_hash;
+    let empty_root =
+        B256::from_hex("3fa9e7e1275ca0c5f61961a6f401b17eacf60c163aa7d93d8a6833363124c390").unwrap();
+    let sizes = [
+        DEPOSIT_REQUEST_SIZE,
+        WITHDRAWAL_REQUEST_SIZE,
+        CONSOLIDATION_REQUEST_SIZE,
+        BUILDER_DEPOSIT_REQUEST_SIZE,
+        BUILDER_EXIT_REQUEST_SIZE,
+        ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
+        ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE,
+        VALIDATOR_PREREGISTRATION_REQUEST_SIZE,
+        BUILDER_PREREGISTRATION_REQUEST_SIZE,
+        VOLUNTARY_EXIT_REQUEST_SIZE,
+    ];
+    for (i, size) in sizes.into_iter().enumerate() {
+        let mut lists: [Vec<u8>; 10] = Default::default();
+        lists[i] = vec![i as u8; size];
+        let requests = encode(&lists);
+        let Err(E::RequestsRootMismatch { got, .. }) =
+            process(&mut fork, PARENT_HASH, empty_root, &requests)
+        else {
+            panic!("a full parent must commit to list {i}");
+        };
+        assert!(matches!(
+            process(&mut fork, previous_hash, got, &requests),
+            Err(E::EmptyParentHasRequests)
+        ));
+    }
+    process(&mut fork, previous_hash, [0xff; 32], &EMPTY_EXECUTION_REQUESTS_PQ).unwrap();
+    assert!(!fork.view.slot.state().payload_available(PARENT_SLOT));
+    assert_eq!(fork.view.slot.state().latest_block_hash, previous_hash);
+    process(&mut fork, PARENT_HASH, empty_root, &EMPTY_EXECUTION_REQUESTS_PQ).unwrap();
+    assert!(fork.view.slot.state().payload_available(PARENT_SLOT));
+}
+
+#[test]
+fn first_pq_block_checks_the_heze_root_and_forbids_each_new_list() {
+    let mut state = state(1);
+    let mut fork = state.fresh_fork_writer();
+    let root =
+        B256::from_hex("dc01b7dffa768ba6b08521604da3526439914e91415d8198d4a5c6f5e917cdd3").unwrap();
+    let mut lists: [Vec<u8>; 10] = Default::default();
+    lists[1] = vec![1; WITHDRAWAL_REQUEST_SIZE];
+    let requests = encode(&lists);
+    let pq_root = RequestsLayout::Pq.hash_tree_root(&requests);
+    assert!(matches!(
+        process(&mut fork, PARENT_HASH, pq_root, &requests),
+        Err(E::RequestsRootMismatch { got, .. }) if got == root
+    ));
+    for i in 7..=9 {
+        lists[i] = orbit_requests()[i].clone();
+        assert!(matches!(
+            process(&mut fork, PARENT_HASH, root, &encode(&lists)),
+            Err(E::Malformed)
+        ));
+        lists[i].clear();
+    }
+    process(&mut fork, PARENT_HASH, root, &requests).unwrap();
+    assert!(fork.view.slot.state().payload_available(PARENT_SLOT));
+}

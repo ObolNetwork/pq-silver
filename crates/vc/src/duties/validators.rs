@@ -39,8 +39,9 @@ impl Validators {
         &self.pubkeys[key]
     }
 
-    pub fn key(&self, pubkey: &XMSSPubkey) -> Option<usize> {
-        self.pubkeys.binary_search(pubkey).ok()
+    pub fn key(&self, pubkey: &XMSSPubkey, index: u64) -> Option<usize> {
+        let key = self.pubkeys.binary_search(pubkey).ok()?;
+        (self.indices[key] == Some(index)).then_some(key)
     }
 
     pub fn known(&self) -> usize {

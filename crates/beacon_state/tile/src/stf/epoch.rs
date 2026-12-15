@@ -5,15 +5,16 @@ pub(crate) use silver_beacon_state_data::EFFECTIVE_BALANCE_INCREMENT;
 use silver_beacon_state_data::{
     self as common, BLSPubkey, Checkpoint, EPOCHS_PER_SLASHINGS_VECTOR, Epoch, EpochBalances,
     EpochView, EpochWriteView, Eth1WriteView, HistoricalSummary, LongtailWriteView,
-    MIN_SEED_LOOKAHEAD, PARTICIPATION_FLAGS, PARTICIPATION_WEIGHTS, PROPOSER_LOOKAHEAD_SIZE,
-    SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE, SlotStateWriteView,
-    SpecConfig, StateWriterView, SyncCommittees, TIMELY_TARGET_FLAG, ValidatorsView, bls,
+    MIN_SEED_LOOKAHEAD, PARTICIPATION_FLAGS, PARTICIPATION_WEIGHTS, PARTICIPATION_WEIGHTS_PQ,
+    PROPOSER_LOOKAHEAD_SIZE, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE,
+    SlotStateWriteView, SpecConfig, StateWriterView, SyncCommittees, TIMELY_TARGET_FLAG,
+    ValidatorsView, bls,
     pq::{KeyScheme, deposit_vrf_root, xmss_pubkey},
 };
 use silver_preset::EPOCHS_PER_ETH1_VOTING_PERIOD;
 
 use crate::{
-    merkle, pq_variant,
+    merkle,
     shuffling::{self, DOMAIN_BEACON_PROPOSER},
     stf::validator::{
         ActiveStatus, get_balance_churn_limit, initiate_validator_exit, is_active,
@@ -48,7 +49,7 @@ pub fn process_justification_and_finalization(
     if current_epoch <= 1 {
         return;
     }
-    let (prev_root, curr_root) = justification_target_roots(view, current_epoch);
+    let (prev_root, curr_root) = justification_target_roots(view, &epoch.reader(), current_epoch);
     let es = epoch.state_mut();
     let (prev_just, curr_just, finalized, bits) = justification_transition(
         es.previous_justified_checkpoint,
@@ -71,13 +72,14 @@ pub fn process_justification_and_finalization(
 #[timed]
 pub(crate) fn unrealized_checkpoints(
     view: &StateWriterView,
-    es: &common::EpochState,
+    epoch: &EpochView,
     current_epoch: Epoch,
 ) -> (Checkpoint, Checkpoint) {
+    let es = epoch.state();
     if current_epoch <= 1 {
         return (es.current_justified_checkpoint, es.finalized_checkpoint);
     }
-    let (prev_root, curr_root) = justification_target_roots(view, current_epoch);
+    let (prev_root, curr_root) = justification_target_roots(view, epoch, current_epoch);
     let (_, curr_just, finalized, _) = justification_transition(
         es.previous_justified_checkpoint,
         es.current_justified_checkpoint,
@@ -94,17 +96,53 @@ pub(crate) fn unrealized_checkpoints(
 /// threshold). `None` when the threshold isn't met.
 fn justification_target_roots(
     view: &StateWriterView,
+    epoch: &EpochView,
     current_epoch: Epoch,
 ) -> (Option<common::B256>, Option<common::B256>) {
     let previous_epoch = current_epoch - 1;
-    let balances = view.slot.epoch_balances();
-    debug_assert_eq!(balances, sweep_epoch_balances(view, current_epoch));
+    let (total, previous, current) = if epoch.is_pq(view.imm) {
+        // Both thresholds use the current core. Each numerator uses the
+        // target epoch's core, even for a validator that changed roles.
+        let validators = view.validators.reader();
+        let (_, previous) = core_balances(epoch, &validators, previous_epoch, |i| {
+            view.previous_participation.get(i)
+        });
+        let (total, current) =
+            core_balances(epoch, &validators, current_epoch, |i| view.current_participation.get(i));
+        (total, previous, current)
+    } else {
+        let balances = view.slot.epoch_balances();
+        debug_assert_eq!(balances, sweep_epoch_balances(view, current_epoch));
+        (balances.total_active, balances.previous_target, balances.current_target)
+    };
 
-    let prev_root = (balances.previous_target * 3 >= balances.total_active * 2)
+    let prev_root = (previous * 3 >= total * 2)
         .then(|| view.block_roots.at_slot(previous_epoch * SLOTS_PER_EPOCH));
-    let curr_root = (balances.current_target * 3 >= balances.total_active * 2)
+    let curr_root = (current * 3 >= total * 2)
         .then(|| view.block_roots.at_slot(current_epoch * SLOTS_PER_EPOCH));
     (prev_root, curr_root)
+}
+
+/// Core and unslashed target stake in increments, with the spec's
+/// `get_total_balance` floor on both sums.
+fn core_balances(
+    epoch: &EpochView,
+    validators: &ValidatorsView,
+    target_epoch: Epoch,
+    participation: impl Fn(usize) -> u8,
+) -> (u64, u64) {
+    let set = epoch.pq_tail().get(target_epoch).expect("target epoch in attesting set window");
+    let mut total = 0;
+    let mut target = 0;
+    for &index in &set.core {
+        let increments = epoch.increments().get(index);
+        total += increments;
+        let i = index as usize;
+        if participation(i) & TIMELY_TARGET_FLAG != 0 && !validators.is_slashed(i) {
+            target += increments;
+        }
+    }
+    (total.max(1), target.max(1))
 }
 
 /// Pure justification + finalization bit logic. Given the pre-transition
@@ -161,6 +199,7 @@ pub fn process_inactivity_updates(
         return;
     }
     let inactivity = InactivityRule::new(cfg, epoch, current_epoch);
+    let attesters = PreviousAttesters::new(view, epoch, current_epoch);
     let validators = view.validators.reader();
     let n = validators.count();
     let mut act = validators.iter_activation_epochs();
@@ -174,7 +213,8 @@ pub fn process_inactivity_updates(
             exit_epoch: exit.next().unwrap(),
             slashed: slashed_col.next().unwrap(),
         };
-        let delta = inactivity.delta(status, withdr.next().unwrap(), prev_p.next().unwrap());
+        let duty = attesters.duty(i, status, current_epoch - 1);
+        let delta = inactivity.delta(status, duty, withdr.next().unwrap(), prev_p.next().unwrap());
         if delta != 0 {
             view.inactivity.add_at(i as u32, delta);
         }
@@ -191,7 +231,7 @@ pub fn process_rewards_and_penalties(
     if current_epoch == 0 {
         return;
     }
-    let flag_increments = flag_attesting_increments(view, current_epoch - 1);
+    let flag_increments = flag_attesting_increments(view, epoch, current_epoch);
     let validators = 0..view.validators.count();
     apply_rewards_and_penalties(cfg, view, epoch, current_epoch, &flag_increments, validators);
 }
@@ -242,6 +282,9 @@ pub(super) fn sweep_validators(
     let inactivity = (current_epoch > 0).then(|| InactivityRule::new(cfg, epoch, current_epoch));
     let previous_epoch = current_epoch.saturating_sub(1);
     let registry = RegistryRule::new(cfg, epoch, current_epoch);
+    if range.start == 0 && current_epoch > 0 {
+        flags.attesters = PreviousAttesters::new(view, epoch, current_epoch);
+    }
 
     let validators = view.validators.reader();
     debug_assert!(range.end <= validators.count());
@@ -264,12 +307,13 @@ pub(super) fn sweep_validators(
         let previous_participation = prev_p.next().unwrap();
 
         if let Some(inactivity) = &inactivity {
-            let delta = inactivity.delta(status, withdrawable_epoch, previous_participation);
+            let duty = flags.attesters.duty(i, status, previous_epoch);
+            let delta = inactivity.delta(status, duty, withdrawable_epoch, previous_participation);
             if delta != 0 {
                 view.inactivity.add_at(i as u32, delta);
             }
+            flags.add(status, duty, effective_balance, previous_participation);
         }
-        flags.add(status, previous_epoch, effective_balance, previous_participation);
         updates.classify(
             &registry,
             i as u32,
@@ -306,10 +350,11 @@ impl InactivityRule {
     fn delta(
         &self,
         status: ActiveStatus,
+        duty: Duty,
         withdrawable_epoch: Epoch,
         previous_participation: u8,
     ) -> i64 {
-        if !status.eligible(withdrawable_epoch, self.current_epoch) {
+        if !status.eligible(duty != Duty::None, withdrawable_epoch, self.current_epoch) {
             return 0;
         }
         let target_ok = previous_participation & TIMELY_TARGET_FLAG != 0 && !status.slashed;
@@ -321,27 +366,86 @@ impl InactivityRule {
     }
 }
 
-/// Per-flag sum of effective-balance increments over previous-epoch active,
-/// unslashed validators that set each timely flag.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Duty {
+    None,
+    Regular,
+    Orbit,
+}
+
+/// Both validator passes consult this table. The core is in rank order, so
+/// searching it for each validator would turn the sweep into a nested loop.
 #[derive(Default)]
-pub(super) struct FlagIncrements([u64; 3]);
+enum PreviousAttesters {
+    #[default]
+    AllActive,
+    Pq {
+        duties: Vec<Duty>,
+        orbit_candidate_count: u64,
+        orbit_size: u64,
+    },
+}
+
+impl PreviousAttesters {
+    fn new(view: &StateWriterView, epoch: &EpochView, current_epoch: Epoch) -> Self {
+        if !epoch.is_pq(view.imm) {
+            return Self::AllActive;
+        }
+        let set =
+            epoch.pq_tail().get(current_epoch.saturating_sub(1)).expect("previous attesting set");
+        let mut duties = vec![Duty::None; view.validators.count()];
+        for &index in &set.core {
+            duties[index as usize] = Duty::Regular;
+        }
+        for &index in &set.orbit {
+            duties[index as usize] = Duty::Orbit;
+        }
+        Self::Pq {
+            duties,
+            orbit_candidate_count: set.orbit_candidate_count,
+            orbit_size: set.orbit.len() as u64,
+        }
+    }
+
+    #[inline]
+    fn duty(&self, i: usize, status: ActiveStatus, previous_epoch: Epoch) -> Duty {
+        match self {
+            Self::Pq { duties, .. } => duties[i],
+            Self::AllActive if status.active_at(previous_epoch) => Duty::Regular,
+            Self::AllActive => Duty::None,
+        }
+    }
+}
+
+/// The denominator includes slashed attesters. Only unslashed votes
+/// contribute to the per-flag numerators.
+#[derive(Default)]
+pub(super) struct FlagIncrements {
+    attesters: PreviousAttesters,
+    total: u64,
+    participating: [u64; 3],
+}
 
 impl FlagIncrements {
     #[inline]
     fn add(
         &mut self,
         status: ActiveStatus,
-        previous_epoch: Epoch,
+        duty: Duty,
         effective_balance: u64,
         previous_participation: u8,
     ) {
-        if !status.active_at(previous_epoch) || status.slashed {
+        if duty == Duty::None {
             return;
         }
         let incs = effective_balance / EFFECTIVE_BALANCE_INCREMENT;
+        self.total += incs;
+        if status.slashed {
+            return;
+        }
         for (fi, &flag) in PARTICIPATION_FLAGS.iter().enumerate() {
             if previous_participation & flag != 0 {
-                self.0[fi] += incs;
+                self.participating[fi] += incs;
             }
         }
     }
@@ -356,12 +460,55 @@ pub(super) fn apply_rewards_and_penalties(
     flag_increments: &FlagIncrements,
     range: Range<usize>,
 ) {
-    let FlagIncrements(flag_increments) = flag_increments;
-    let total_active = view.slot.total_active_balance(current_epoch);
-    let sqrt_total = integer_sqrt(total_active);
+    let pq = epoch.is_pq(view.imm);
+    for_each_reward_delta(
+        cfg,
+        view,
+        epoch,
+        current_epoch,
+        flag_increments,
+        range,
+        |balances, i, deltas| {
+            if pq {
+                // The spec floors at zero after each flag. An orbit penalty
+                // cannot consume a reward earned by a later flag.
+                let before = balances.get(i);
+                let after = deltas.into_iter().fold(before, u64::saturating_add_signed);
+                if after != before {
+                    balances.set(i as u32, after);
+                }
+            } else {
+                let delta = deltas.into_iter().sum();
+                if delta != 0 {
+                    balances.add_at(i as u32, delta);
+                }
+            }
+        },
+    );
+}
+
+/// Emit source, target, head and inactivity deltas in spec order. The EF
+/// vectors compare them individually before applying any balance floors.
+fn for_each_reward_delta(
+    cfg: &SpecConfig,
+    view: &mut StateWriterView,
+    epoch: &EpochView,
+    current_epoch: Epoch,
+    flag_increments: &FlagIncrements,
+    range: Range<usize>,
+    mut visit: impl FnMut(&mut common::BalancesWriteView, usize, [i64; 4]),
+) {
+    let previous_epoch = current_epoch.saturating_sub(1);
+    let total_stake = view.slot.total_active_stake(current_epoch);
+    let sqrt_total = integer_sqrt(total_stake);
     let base_reward_per_increment = EFFECTIVE_BALANCE_INCREMENT * BASE_REWARD_FACTOR / sqrt_total;
     let is_leak = is_inactivity_leak(cfg, epoch, current_epoch);
-    let active_increments = total_active / EFFECTIVE_BALANCE_INCREMENT;
+    let (weights, active_increments) = match &flag_increments.attesters {
+        PreviousAttesters::AllActive => {
+            (PARTICIPATION_WEIGHTS, total_stake / EFFECTIVE_BALANCE_INCREMENT)
+        }
+        PreviousAttesters::Pq { .. } => (PARTICIPATION_WEIGHTS_PQ, flag_increments.total.max(1)),
+    };
 
     let validators = view.validators.reader();
     debug_assert!(range.end <= validators.count());
@@ -380,39 +527,79 @@ pub(super) fn apply_rewards_and_penalties(
         };
         let withdrawable_epoch = withdr.next().unwrap();
         let effective_balance = eff.next().unwrap();
-        let previous_participation = prev_p.next().unwrap();
+        let previous_participation = if current_epoch == 0 {
+            view.current_participation.get(i)
+        } else {
+            prev_p.next().unwrap()
+        };
         let inactivity_score = inact.next().unwrap();
-        if !status.eligible(withdrawable_epoch, current_epoch) {
+        let duty = flag_increments.attesters.duty(i, status, previous_epoch);
+        if !status.eligible(duty != Duty::None, withdrawable_epoch, previous_epoch + 1) {
             continue;
         }
+        // Round each flag independently before scaling. Inactivity penalties
+        // always use the unscaled effective balance.
+        let scale = |amount| match (&flag_increments.attesters, duty) {
+            (PreviousAttesters::Pq { orbit_candidate_count, orbit_size, .. }, Duty::Orbit) => {
+                amount * orbit_candidate_count / orbit_size
+            }
+            _ => amount,
+        };
         let base_reward =
             (effective_balance / EFFECTIVE_BALANCE_INCREMENT) * base_reward_per_increment;
         let is_unslashed = !status.slashed;
-        let mut reward: u64 = 0;
-        let mut penalty: u64 = 0;
+        let mut deltas = [0; 4];
         for (fi, &flag) in PARTICIPATION_FLAGS.iter().enumerate() {
-            let weight = PARTICIPATION_WEIGHTS[fi];
+            let weight = weights[fi];
             let participating = is_unslashed && previous_participation & flag != 0;
             if participating && !is_leak {
-                let num = base_reward * weight * flag_increments[fi];
-                reward += num / (active_increments * WEIGHT_DENOMINATOR);
+                let num = base_reward * weight * flag_increments.participating[fi].max(1);
+                deltas[fi] = scale(num / (active_increments * WEIGHT_DENOMINATOR)) as i64;
             } else if !participating && fi != 2 {
-                penalty += base_reward * weight / WEIGHT_DENOMINATOR;
+                deltas[fi] = -(scale(base_reward * weight / WEIGHT_DENOMINATOR) as i64);
             }
         }
         let target_ok = is_unslashed && previous_participation & TIMELY_TARGET_FLAG != 0;
         if !target_ok {
             let pen_num = effective_balance * inactivity_score;
-            penalty += pen_num / (cfg.inactivity_score_bias * cfg.inactivity_penalty_quotient);
+            let denominator = cfg.inactivity_score_bias * cfg.inactivity_penalty_quotient;
+            deltas[3] = -((pen_num / denominator) as i64);
         }
-        if reward != penalty {
-            view.balances.add_at(i as u32, reward as i64 - penalty as i64);
-        }
+        visit(&mut view.balances, i, deltas);
     }
 }
 
-fn flag_attesting_increments(view: &StateWriterView, previous_epoch: Epoch) -> FlagIncrements {
-    let mut flags = FlagIncrements::default();
+#[cfg(feature = "ef_tests")]
+pub fn reward_deltas_debug(
+    cfg: &SpecConfig,
+    view: &mut StateWriterView,
+    epoch: &EpochView,
+) -> [(Vec<u64>, Vec<u64>); 4] {
+    let current_epoch = view.slot.reader().current_epoch();
+    let flags = flag_attesting_increments(view, epoch, current_epoch);
+    let n = view.validators.count();
+    let mut out = std::array::from_fn(|_| (vec![0; n], vec![0; n]));
+    for_each_reward_delta(cfg, view, epoch, current_epoch, &flags, 0..n, |_, i, deltas| {
+        for ((rewards, penalties), delta) in out.iter_mut().zip(deltas) {
+            if delta > 0 {
+                rewards[i] = delta as u64;
+            } else {
+                penalties[i] = delta.unsigned_abs();
+            }
+        }
+    });
+    out
+}
+
+fn flag_attesting_increments(
+    view: &StateWriterView,
+    epoch: &EpochView,
+    current_epoch: Epoch,
+) -> FlagIncrements {
+    let mut flags = FlagIncrements {
+        attesters: PreviousAttesters::new(view, epoch, current_epoch),
+        ..Default::default()
+    };
     let validators = view.validators.reader();
     let n = validators.count();
     let mut act = validators.iter_activation_epochs();
@@ -420,13 +607,19 @@ fn flag_attesting_increments(view: &StateWriterView, previous_epoch: Epoch) -> F
     let mut slashed_col = validators.iter_slashed();
     let mut eff = validators.iter_effective_balances();
     let mut prev_p = view.previous_participation.iter();
-    for _ in 0..n {
+    for i in 0..n {
         let status = ActiveStatus {
             activation_epoch: act.next().unwrap(),
             exit_epoch: exit.next().unwrap(),
             slashed: slashed_col.next().unwrap(),
         };
-        flags.add(status, previous_epoch, eff.next().unwrap(), prev_p.next().unwrap());
+        let duty = flags.attesters.duty(i, status, current_epoch.saturating_sub(1));
+        let participation = if current_epoch == 0 {
+            view.current_participation.get(i)
+        } else {
+            prev_p.next().unwrap()
+        };
+        flags.add(status, duty, eff.next().unwrap(), participation);
     }
     flags
 }
@@ -530,7 +723,7 @@ pub fn process_slashings_reset(view: &mut StateWriterView) {
     view.slashings.set((next_epoch % EPOCHS_PER_SLASHINGS_VECTOR as u64) as u32, 0);
 }
 
-/// Also re-weights `current_target`: a changed target-flagged attester
+/// Also re-weights pre-PQ `current_target`: a changed target-flagged attester
 /// re-contributes at its new effective balance.
 #[timed]
 pub fn process_effective_balance_updates(
@@ -541,6 +734,7 @@ pub fn process_effective_balance_updates(
         EFFECTIVE_BALANCE_INCREMENT * HYSTERESIS_DOWNWARD_MULTIPLIER / HYSTERESIS_QUOTIENT;
     let hys_up = EFFECTIVE_BALANCE_INCREMENT * HYSTERESIS_UPWARD_MULTIPLIER / HYSTERESIS_QUOTIENT;
     let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
+    let track_target = view.slot.epoch_balances().pq_attesting.is_none();
     let mut current_target_delta = 0i64;
     scratch.clear();
     {
@@ -560,7 +754,8 @@ pub fn process_effective_balance_updates(
             };
             if new != effective_balance {
                 scratch.push((i as u32, new));
-                if view.current_participation.get(i) & TIMELY_TARGET_FLAG != 0 &&
+                if track_target &&
+                    view.current_participation.get(i) & TIMELY_TARGET_FLAG != 0 &&
                     !validators.is_slashed(i) &&
                     is_active(&validators, i as u32, current_epoch)
                 {
@@ -580,20 +775,37 @@ pub fn process_participation_flag_updates(view: &mut StateWriterView) {
     view.current_participation.clear_to_zero();
 }
 
-/// The cache's epoch advances with the boundary: the target sums rotate with
-/// their columns, and only the active-balance total refolds — its changes ride
-/// activation/exit epochs set in past epochs, which no boundary pass revisits.
-pub(super) fn reseed_epoch_balances(view: &mut StateWriterView, next_epoch: Epoch) {
+/// Core entry churn reads the current attesting set after effective balances
+/// change. At rotation the same calculation seeds the next epoch's readers.
+pub(super) fn refresh_attesting_balance(view: &mut StateWriterView, epoch: &EpochView, at: Epoch) {
+    let set = epoch.pq_tail().get(at).expect("epoch in attesting set window");
+    let balance = set.indices().map(|index| epoch.increments().get(index)).sum::<u64>() *
+        EFFECTIVE_BALANCE_INCREMENT;
+    view.slot.epoch_balances_mut().set_pq_attesting_balance(balance);
+}
+
+/// The cache's epoch advances with the boundary. Pre-PQ target sums rotate
+/// with their columns. PQ uses the new epoch's core and orbit.
+pub(super) fn reseed_epoch_balances(
+    view: &mut StateWriterView,
+    epoch: &EpochView,
+    next_epoch: Epoch,
+) {
     let (active_validators, balance) =
         view.validators.reader().active_count_and_balance_at(next_epoch);
     let reseeded = EpochBalances {
         active_validators,
         total_active: balance.max(EFFECTIVE_BALANCE_INCREMENT),
+        pq_attesting: None,
         previous_target: view.slot.epoch_balances().current_target,
         current_target: 0,
     };
-    debug_assert_eq!(reseeded, sweep_epoch_balances(view, next_epoch));
     *view.slot.epoch_balances_mut() = reseeded;
+    if epoch.is_pq(view.imm) {
+        refresh_attesting_balance(view, epoch, next_epoch);
+    } else {
+        debug_assert_eq!(reseeded, sweep_epoch_balances(view, next_epoch));
+    }
 }
 
 /// Measured against the latest payload, whose requests the next block still
@@ -625,7 +837,7 @@ pub fn process_pending_deposits(
     let available =
         dep_balance_to_consume + get_deposit_churn_limit(cfg, &view.slot, current_epoch);
     let finalized_slot = epoch.state_mut().finalized_checkpoint.epoch * SLOTS_PER_EPOCH;
-    let heze = epoch.reader().fork_name(view.imm) == common::ForkName::Heze;
+    let heze = epoch.reader().since_heze(view.imm);
 
     postponed.clear();
     let mut processed_amount: u64 = 0;
@@ -644,14 +856,14 @@ pub fn process_pending_deposits(
             break;
         }
 
-        let registry_pubkey = scheme.deposit_pubkey(&deposit.pubkey);
+        let registry_pubkey =
+            scheme.validator_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials.0);
         let vi = view.validators.find_by_pubkey(&registry_pubkey);
         let is_exited = vi.is_some_and(|v| view.validators.exit_epoch(v as usize) != u64::MAX);
         let is_withdrawn =
             vi.is_some_and(|v| view.validators.withdrawable_epoch(v as usize) < next_epoch);
 
-        // A legacy deposit's validator is never active, so it takes no churn.
-        if is_withdrawn || scheme.is_legacy(&deposit.pubkey) {
+        if is_withdrawn {
             apply_pending_deposit(cfg, view, &deposit, &registry_pubkey, vi, heze);
         } else if is_exited {
             postponed.push(deposit);
@@ -903,41 +1115,47 @@ pub fn process_proposer_lookahead(
     let slots_per_epoch = SLOTS_PER_EPOCH as usize;
     let last_epoch_start = PROPOSER_LOOKAHEAD_SIZE - slots_per_epoch;
     let target_epoch = current_epoch + MIN_SEED_LOOKAHEAD + 1;
+    eff_scratch.clear();
+    eff_scratch.extend(view.validators.iter_effective_balances());
+    let proposers = get_beacon_proposer_indices(
+        view,
+        &epoch.reader(),
+        target_epoch,
+        active_scratch,
+        eff_scratch,
+    );
+    let lookahead = &mut epoch.state_mut().proposer_lookahead;
+    lookahead.copy_within(slots_per_epoch.., 0);
+    lookahead[last_epoch_start..].copy_from_slice(&proposers);
+}
 
-    // Read seed/active-indices into locals FIRST, then take &mut epoch.
+/// The same per-epoch draw initializes the full proposer lookahead at
+/// genesis and supplies the new final epoch during rotation.
+pub(crate) fn get_beacon_proposer_indices(
+    view: &StateWriterView,
+    epoch: &EpochView,
+    target_epoch: Epoch,
+    active_scratch: &mut Vec<u32>,
+    effective_balances: &[u64],
+) -> [u64; SLOTS_PER_EPOCH as usize] {
     let seed = shuffling::Seed::from_randao(
         &view.randao_mixes.reader(),
         target_epoch,
         DOMAIN_BEACON_PROPOSER,
     );
-    if epoch.reader().is_pq(view.imm) {
-        pq_variant::proposer_candidates(
+    if epoch.since_gloas(view.imm) {
+        super::attesting_sets::attesting_candidates(
             &view.validators.reader(),
-            epoch.reader().pq_tail(),
             target_epoch,
             active_scratch,
         );
     } else {
         view.validators.reader().active_indices_into(target_epoch, active_scratch);
     }
-    if epoch.reader().since_gloas(view.imm) {
-        retain_unslashed(active_scratch, &view.validators.reader());
-    }
-    eff_scratch.clear();
-    eff_scratch.extend(view.validators.iter_effective_balances());
-
-    let es = epoch.state_mut();
-    es.proposer_lookahead.copy_within(slots_per_epoch.., 0);
-    for i in 0..slots_per_epoch {
+    std::array::from_fn(|i| {
         let slot = target_epoch * SLOTS_PER_EPOCH + i as u64;
-        let proposer = seed.proposer_index(active_scratch, eff_scratch, slot);
-        es.proposer_lookahead[last_epoch_start + i] = proposer as u64;
-    }
-}
-
-/// EIP-8045: restrict a candidate index set to unslashed validators.
-fn retain_unslashed(indices: &mut Vec<u32>, validators: &ValidatorsView) {
-    indices.retain(|&i| !validators.is_slashed(i as usize));
+        seed.proposer_index(active_scratch, effective_balances, slot) as u64
+    })
 }
 
 #[inline]
@@ -957,7 +1175,11 @@ fn get_deposit_churn_limit(
 
 /// Inactivity-leak predicate: the chain hasn't finalized for more than
 /// `min_epochs_to_inactivity_penalty` epochs before the previous one.
-fn is_inactivity_leak(cfg: &SpecConfig, epoch: &EpochView, current_epoch: Epoch) -> bool {
+pub(super) fn is_inactivity_leak(
+    cfg: &SpecConfig,
+    epoch: &EpochView,
+    current_epoch: Epoch,
+) -> bool {
     let previous_epoch = current_epoch.saturating_sub(1);
     let finalized = epoch.state().finalized_checkpoint.epoch;
     previous_epoch.saturating_sub(finalized) > cfg.min_epochs_to_inactivity_penalty
@@ -975,6 +1197,9 @@ pub fn integer_sqrt(n: u64) -> u64 {
     }
     x
 }
+
+#[cfg(test)]
+mod pq_tests;
 
 #[cfg(test)]
 mod tests {

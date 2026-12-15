@@ -6,7 +6,8 @@ use crate::{
     merkle::B256,
     ordered_trie::OrderedTrie,
     rlp::{HEADER_ROOM, RlpList},
-    ssz_hash_gloas::{ExecutionRequestsView, MAX_REQUEST_LISTS},
+    ssz_hash_gloas::ExecutionRequestsView,
+    ssz_hash_pq::{EMPTY_EXECUTION_REQUESTS_PQ, ExecutionRequestsPqView},
     ssz_view::{
         EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadView, WITHDRAWAL_SIZE, WithdrawalView,
     },
@@ -28,8 +29,7 @@ pub struct ExecutionBlockHeader<'a> {
     payload: &'a [u8],
     withdrawals: &'a [u8],
     parent_beacon_block_root: &'a B256,
-    /// Request lists in request-type order; an empty list is left out.
-    requests: [&'a [u8]; MAX_REQUEST_LISTS],
+    requests_hash: B256,
     /// The Gloas fields, absent from earlier headers.
     access_list_and_slot: Option<(&'a [u8], u64)>,
 }
@@ -49,11 +49,18 @@ impl<'a> ExecutionBlockHeader<'a> {
         if withdrawals_at > access_list_at || access_list_at > payload.len() {
             return None;
         }
+        // The first SSZ offset identifies the number of request lists. The
+        // older layouts stop at type 0x06, PQ adds types 0x07 through 0x09.
+        let requests_hash = if execution_requests.starts_with(&EMPTY_EXECUTION_REQUESTS_PQ[..4]) {
+            Self::requests_hash(&ExecutionRequestsPqView::sections(execution_requests))
+        } else {
+            Self::requests_hash(&ExecutionRequestsView::sections(execution_requests))
+        };
         Some(Self {
             payload,
             withdrawals: &payload[withdrawals_at..access_list_at],
             parent_beacon_block_root,
-            requests: ExecutionRequestsView::sections(execution_requests),
+            requests_hash,
             access_list_and_slot: Some((
                 &payload[access_list_at..],
                 ExecutionPayloadView::slot_number(payload),
@@ -86,7 +93,7 @@ impl<'a> ExecutionBlockHeader<'a> {
         list.push_uint(ExecutionPayloadView::blob_gas_used(p));
         list.push_uint(ExecutionPayloadView::excess_blob_gas(p));
         list.push(self.parent_beacon_block_root);
-        list.push(&self.requests_hash());
+        list.push(&self.requests_hash);
         if let Some((access_list, slot)) = self.access_list_and_slot {
             list.push(&Keccak256::digest(access_list));
             list.push_uint(slot);
@@ -125,9 +132,9 @@ impl<'a> ExecutionBlockHeader<'a> {
     }
 
     /// EIP-7685: the sha256 of each non-empty `type ‖ list`, hashed together.
-    fn requests_hash(&self) -> B256 {
+    fn requests_hash(requests: &[&[u8]]) -> B256 {
         let mut hasher = Sha256::new();
-        for (request_type, list) in self.requests.iter().enumerate() {
+        for (request_type, list) in requests.iter().enumerate() {
             if !list.is_empty() {
                 hasher.update(
                     Sha256::new().chain_update([request_type as u8]).chain_update(list).finalize(),
@@ -142,21 +149,33 @@ impl<'a> ExecutionBlockHeader<'a> {
 mod tests {
     use std::{fs, path::Path};
 
-    use super::{ExecutionBlockHeader, MAX_REQUEST_LISTS};
-    use crate::ssz_view::{BeaconBlockBodyFuluView, ExecutionPayloadView, SignedBeaconBlockView};
+    use sha2::{Digest, Sha256};
 
-    fn fulu_requests(requests: &[u8]) -> [&[u8]; MAX_REQUEST_LISTS] {
+    use super::{EMPTY_EXECUTION_REQUESTS_PQ, ExecutionBlockHeader};
+    use crate::ssz_view::{
+        BeaconBlockBodyFuluView, EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadView,
+        SignedBeaconBlockView, VOLUNTARY_EXIT_REQUEST_SIZE,
+    };
+
+    fn fulu_requests(requests: &[u8]) -> [&[u8]; 3] {
         let offset = |at: usize| u32::from_le_bytes(requests[at..at + 4].try_into().unwrap());
         let bounds = [offset(0), offset(4), offset(8), requests.len() as u32].map(|o| o as usize);
         [
             &requests[bounds[0]..bounds[1]],
             &requests[bounds[1]..bounds[2]],
             &requests[bounds[2]..bounds[3]],
-            &[],
-            &[],
-            &[],
-            &[],
         ]
+    }
+
+    #[test]
+    fn pq_requests_include_voluntary_exits_with_type_nine() {
+        let mut requests = EMPTY_EXECUTION_REQUESTS_PQ.to_vec();
+        let exit = [0x42; VOLUNTARY_EXIT_REQUEST_SIZE];
+        requests.extend_from_slice(&exit);
+        let payload = [0; EXECUTION_PAYLOAD_FIXED_GLOAS];
+        let header = ExecutionBlockHeader::gloas(&payload, &[0; 32], &requests).unwrap();
+        let typed_exit_hash = Sha256::new().chain_update([9]).chain_update(exit).finalize();
+        assert_eq!(header.requests_hash, <[u8; 32]>::from(Sha256::digest(typed_exit_hash)));
     }
 
     #[test]
@@ -180,7 +199,9 @@ mod tests {
                 payload,
                 withdrawals: ExecutionPayloadView::withdrawals(payload),
                 parent_beacon_block_root: SignedBeaconBlockView::parent_root(&block),
-                requests: fulu_requests(&body[requests_at..]),
+                requests_hash: ExecutionBlockHeader::requests_hash(&fulu_requests(
+                    &body[requests_at..],
+                )),
                 access_list_and_slot: None,
             };
             assert_eq!(&header.hash(), ExecutionPayloadView::block_hash(payload), "{name}");

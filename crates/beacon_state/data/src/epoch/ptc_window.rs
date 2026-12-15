@@ -17,42 +17,64 @@ pub struct PtcWindow {
     committees: Box<[PtcCommittee; PTC_WINDOW_LEN]>,
     roots: Box<[B256; PTC_WINDOW_LEN]>,
     root: B256,
+    // Keep the existing allocation across forks. Only this prefix of each row
+    // belongs to consensus, both in the SSZ root and in the PTC duties.
+    committee_size: usize,
 }
 
 // Manual so `clone_from` copies into the existing boxes; the derived default
 // would reallocate the 393 KB window on every roll/promote.
 impl Clone for PtcWindow {
     fn clone(&self) -> Self {
-        Self { committees: self.committees.clone(), roots: self.roots.clone(), root: self.root }
+        Self {
+            committees: self.committees.clone(),
+            roots: self.roots.clone(),
+            root: self.root,
+            committee_size: self.committee_size,
+        }
     }
 
     fn clone_from(&mut self, source: &Self) {
         self.committees.clone_from(&source.committees);
         self.roots.clone_from(&source.roots);
         self.root = source.root;
+        self.committee_size = source.committee_size;
     }
 }
 
 impl Default for PtcWindow {
     fn default() -> Self {
         let roots = Box::new([EMPTY_COMMITTEE_ROOT; PTC_WINDOW_LEN]);
-        Self { root: merkleize(&roots[..]), committees: zeroed_ptc_window(), roots }
+        Self {
+            root: merkleize(&roots[..]),
+            committees: zeroed_ptc_window(),
+            roots,
+            committee_size: PTC_SIZE,
+        }
     }
 }
 
 impl PtcWindow {
-    pub(crate) fn new(committees: Box<[PtcCommittee; PTC_WINDOW_LEN]>) -> Self {
+    pub(crate) fn new(
+        committees: Box<[PtcCommittee; PTC_WINDOW_LEN]>,
+        committee_size: usize,
+    ) -> Self {
         let roots: Box<[B256; PTC_WINDOW_LEN]> =
-            Box::new(std::array::from_fn(|i| hash_uint64_vector(&committees[i])));
-        Self { root: merkleize(&roots[..]), committees, roots }
+            Box::new(std::array::from_fn(|i| hash_uint64_vector(&committees[i][..committee_size])));
+        Self { root: merkleize(&roots[..]), committees, roots, committee_size }
     }
 
     pub(super) fn copy_committees(&mut self, committees: &[PtcCommittee; PTC_WINDOW_LEN]) {
         self.committees.copy_from_slice(committees);
         for (root, committee) in self.roots.iter_mut().zip(committees) {
-            *root = hash_uint64_vector(committee);
+            *root = hash_uint64_vector(&committee[..self.committee_size]);
         }
         self.root = merkleize(&self.roots[..]);
+    }
+
+    #[inline]
+    pub fn committee_size(&self) -> usize {
+        self.committee_size
     }
 
     #[inline]
@@ -84,7 +106,7 @@ impl PtcWindow {
         self.committees[PTC_WINDOW_LEN - SPE..].copy_from_slice(new_last_epoch);
         self.roots.copy_within(SPE.., 0);
         for (root, committee) in self.roots[PTC_WINDOW_LEN - SPE..].iter_mut().zip(new_last_epoch) {
-            *root = hash_uint64_vector(committee);
+            *root = hash_uint64_vector(&committee[..self.committee_size]);
         }
         self.root = merkleize(&self.roots[..]);
     }
@@ -93,6 +115,30 @@ impl PtcWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq_hash_and_rotation_use_only_the_active_prefix() {
+        use crate::PTC_SIZE_PQ;
+        let mut rows = zeroed_ptc_window();
+        rows[SPE][PTC_SIZE_PQ - 1] = 42;
+        rows[SPE][PTC_SIZE_PQ] = 99;
+        let mut window = PtcWindow::new(rows, PTC_SIZE_PQ);
+        let mut expected = vec![hash_uint64_vector(&[0; PTC_SIZE_PQ]); PTC_WINDOW_LEN];
+        let mut committee = [0u64; PTC_SIZE_PQ];
+        committee[PTC_SIZE_PQ - 1] = 42;
+        expected[SPE] = hash_uint64_vector(&committee);
+        assert_eq!(window.hash_root(), merkleize(&expected));
+        let mut copy = PtcWindow::default();
+        copy.clone_from(&window);
+        assert_eq!(copy.committee_size(), PTC_SIZE_PQ);
+        let mut next = vec![[0; PTC_SIZE]; SPE];
+        next[0][..PTC_SIZE_PQ].copy_from_slice(&committee);
+        next[0][PTC_SIZE_PQ] = 11;
+        window.rotate(&next);
+        expected.rotate_left(SPE);
+        expected[PTC_WINDOW_LEN - SPE] = hash_uint64_vector(&committee);
+        assert_eq!(window.hash_root(), merkleize(&expected));
+    }
 
     #[test]
     fn replacing_committees_preserves_both_allocations() {
@@ -105,6 +151,6 @@ mod tests {
         assert_eq!(window.committees.as_ptr(), committees);
         assert_eq!(window.roots.as_ptr(), roots);
         assert_eq!(window.committees[1][2], 7);
-        assert_eq!(window.hash_root(), PtcWindow::new(replacement).hash_root());
+        assert_eq!(window.hash_root(), PtcWindow::new(replacement, PTC_SIZE).hash_root());
     }
 }

@@ -108,6 +108,7 @@ mod tests {
             epoch,
             dependent_root: [0; 32],
             is_pq: false,
+            attesting_set_root: [0; 32],
             committee_count: CommitteeCount::Capped(MAX_COMMITTEES_PER_SLOT as u64),
         }
     }
