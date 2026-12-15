@@ -32,6 +32,10 @@ use silver_common::{
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
     typed,
 };
+#[cfg(feature = "ef_tests")]
+use silver_common::{NodeId, TCache, TCacheId};
+#[cfg(feature = "ef_tests")]
+use silver_config::EngineConfig;
 use silver_config::{PendingBounds, SyncingConfig};
 use silver_slashing::{Offence, SlashingDetection, SlashingPool};
 
@@ -1398,6 +1402,42 @@ impl BeaconStateTile {
             }
         }
     }
+}
+
+/// Shared test tile for EF vectors and signed gossip replay under their own
+/// network config.
+#[cfg(feature = "ef_tests")]
+pub fn ef_tile_with_spec(
+    state: silver_beacon_state_data::BeaconState,
+    spec: SpecConfig,
+) -> BeaconStateTile {
+    let lookahead = Duration::from_millis(spec.slot_duration_ms() / 3);
+    let ticker = SlotTicker::new(0, &spec, lookahead);
+    // Producers stay bound through `new`; the tile's consumers keep their caches
+    // alive afterward (mirrors the `make_tile` unit-test harness).
+    let (gp, rp, ep, yp, cp) = (
+        TCache::producer(TCacheId::ControlProcessing, 1 << 16),
+        TCache::producer(TCacheId::NetworkProcessing, 1 << 16),
+        TCache::producer(TCacheId::BoundaryProcessing, 1 << 16),
+        TCache::producer(TCacheId::StorageDelivery, 1 << 16),
+        TCache::producer(TCacheId::ControlSlot, 1 << 16),
+    );
+
+    let mut tile = BeaconStateTile::new(
+        ticker,
+        Arc::new(spec),
+        &SyncingConfig::default(),
+        TCacheTable::from_iter([&gp, &rp, &ep, &yp, &cp].map(|p| p.cache_ref())),
+        TCache::producer(TCacheId::BeaconStateHandoff, 1 << 20),
+        false,
+        CheckpointState::Trusted(state),
+        None,
+        EngineConfig::default().get_payload_timeout(),
+        ValidatorCustody::new(NodeId::new(&[0; 32]), 8),
+        0,
+    );
+    tile.open_tcaches().unwrap();
+    tile
 }
 
 /// EF `fork_choice`/`sync` vector harness API: thin gated wrappers over the

@@ -60,6 +60,7 @@ impl Signer {
         keys: &[ValidatorKey],
         config: &SignerConfig,
         registry: &[(XMSSPubkey, VRFNode)],
+        builders: &[XMSSPubkey],
     ) -> Result<Self, Error> {
         let data_dir = &config.data_dir;
         fs::DirBuilder::new().recursive(true).mode(0o700).create(data_dir)?;
@@ -69,6 +70,15 @@ impl Signer {
         if let Some(twice) = loaded.windows(2).find(|pair| pair[0].pubkey == pair[1].pubkey) {
             let pubkey = hex::encode(twice[0].pubkey);
             return Err(Error::ConfigError(format!("key 0x{pubkey} listed twice")));
+        }
+        // A builder keeps a separate counter and could sign at the same XMSS leaf.
+        for pubkey in builders {
+            if loaded.binary_search_by_key(pubkey, |key| key.pubkey).is_ok() {
+                return Err(Error::ConfigError(format!(
+                    "validator key 0x{} also belongs to a genesis builder",
+                    hex::encode(pubkey)
+                )));
+            }
         }
         // A generator cache contains no record of the leaves used to sign proofs.
         // Check the whole shard before creating any durable counters.

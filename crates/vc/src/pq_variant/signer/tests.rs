@@ -14,6 +14,7 @@ use silver_common::{
 };
 
 use super::*;
+use crate::keys::{Shard, load_keys};
 
 const ACCOUNT: usize = 3;
 const FIRST: u32 = 1022;
@@ -174,6 +175,85 @@ fn orbit_slot_signing_time() {
 }
 
 #[test]
+fn genesis_builder_collision_stops_our_signer_before_reserving_a_leaf() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, registry) = files(dir.path());
+    let conflicting = registry[1].0;
+    let builders = [[5; XMSS_PUBKEY_SIZE], conflicting];
+    let result = Signer::load(&[key(9), key(7)], &config, &registry, &builders);
+    assert!(
+        matches!(result, Err(Error::ConfigError(reason)) if reason.contains("genesis builder"))
+    );
+    for (pubkey, _) in registry {
+        assert!(!config.data_dir.join(format!("0x{}.leaves", hex::encode(pubkey))).exists());
+    }
+    // Only the local signer has to refuse. Other validators can still sign.
+    let mut signer = Signer::load(&[key(9)], &config, &registry, &builders).unwrap();
+    signature(&mut signer, request(registry[0].0, 1), FIRST);
+    drop(signer);
+    config.init_leaf_records = false;
+    config.xmss_cache_url = None;
+    let result = Signer::load(&[key(9)], &config, &registry, &[registry[0].0]);
+    assert!(
+        matches!(result, Err(Error::ConfigError(reason)) if reason.contains("genesis builder"))
+    );
+}
+
+#[test]
+fn pr4_validator_signs_across_an_offline_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    // Public test key and password from eth2-val-tools PR 4 via pq-common 55d81b81.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pr4");
+    let stem = fixture.join("7f975911eaca7091-1-validator");
+    let metadata = fs::read(stem.with_extension("bin")).unwrap();
+    let (pubkey, rest) = metadata.split_first_chunk::<XMSS_PUBKEY_SIZE>().unwrap();
+    let registry = [(*pubkey, rest.try_into().unwrap())];
+    let id = format!("0x{}", hex::encode(pubkey));
+    let key_dir = dir.path().join("keys");
+    fs::create_dir_all(key_dir.join(&id)).unwrap();
+    fs::copy(fixture.join("voting-keystore.json"), key_dir.join(&id).join("voting-keystore.json"))
+        .unwrap();
+    let secret = dir.path().join(&id);
+    fs::write(&secret, "G1jbh8dgE0NXOccGsmjNSSL2bcjPJyCtr9o3QmzBspI=").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    let keys = load_keys(
+        &SignerConfig {
+            deposit_chain_id: 1,
+            keystores_dir: Some(key_dir),
+            secrets_dir: Some(dir.path().into()),
+            ..Default::default()
+        },
+        Shard::WHOLE,
+    )
+    .unwrap();
+
+    let mut config = SignerConfig {
+        data_dir: dir.path().join("signer"),
+        xmss_cache_url: Some(stem.with_extension("xmss").display().to_string()),
+        init_leaf_records: true,
+        ..SignerConfig::default()
+    };
+    let mut signer = Signer::load(&keys, &config, &registry, &[]).unwrap();
+    let attestation = request(*pubkey, 1);
+    let first = signature(&mut signer, attestation, 32256);
+    let SignAnswer::VrfProof(proof) = answer(&mut signer, reveal(*pubkey, SLOT)) else {
+        panic!("missing PR-4 proof")
+    };
+    assert!(SignatureCheck::is_valid_vrf_proof(&proof, SLOT, &registry[0].1));
+    drop(signer);
+
+    config.xmss_cache_url = None;
+    config.init_leaf_records = false;
+    let mut signer = Signer::load(&keys, &config, &registry, &[]).unwrap();
+    assert_eq!(signature(&mut signer, attestation, 32256), first);
+    let block = SignRequest { purpose: SignPurpose::Block, ..request(*pubkey, 2) };
+    signature(&mut signer, block, 32257);
+    assert!(
+        matches!(answer(&mut signer, reveal(*pubkey, SLOT)), SignAnswer::VrfProof(p) if p == proof)
+    );
+}
+
+#[test]
 fn signed_retries_survive_a_restart_and_never_spend_a_second_leaf() {
     let dir = tempfile::tempdir().unwrap();
     let (mut config, registry) = files(dir.path());
@@ -184,16 +264,16 @@ fn signed_retries_survive_a_restart_and_never_spend_a_second_leaf() {
     };
     fs::write(&proofs, proof(pk)).unwrap();
     config.pq_registrations = Some(proofs.clone());
-    let missing = Signer::load(&[key(9), key(7)], &config, &registry);
+    let missing = Signer::load(&[key(9), key(7)], &config, &registry, &[]);
     assert!(matches!(missing, Err(Error::ConfigError(reason)) if reason.contains("no proof")));
     for (pubkey, _) in registry {
         assert!(!config.data_dir.join(format!("0x{}.leaves", hex::encode(pubkey))).exists());
     }
     fs::write(&proofs, [proof(pk), proof(registry[0].0)].join("\n")).unwrap();
-    let mut signer = Signer::load(&[key(9), key(7)], &config, &registry).unwrap();
+    let mut signer = Signer::load(&[key(9), key(7)], &config, &registry, &[]).unwrap();
     assert!(signer.pubkeys().is_sorted());
     assert_eq!(fs::metadata(&config.data_dir).unwrap().permissions().mode() & 0o777, 0o700);
-    assert!(Signer::load(&[key(7)], &config, &registry).is_err(), "exclusive owner");
+    assert!(Signer::load(&[key(7)], &config, &registry, &[]).is_err(), "exclusive owner");
     let attestation = request(pk, 1);
     let block = SignRequest { purpose: SignPurpose::Block, ..request(pk, 2) };
     let envelope = SignRequest { purpose: SignPurpose::Envelope, ..request(pk, 3) };
@@ -214,7 +294,7 @@ fn signed_retries_survive_a_restart_and_never_spend_a_second_leaf() {
     config.init_leaf_records = false;
     config.pq_registrations = None;
     config.xmss_cache_url = None;
-    let mut signer = Signer::load(&[key(7), key(9)], &config, &registry).unwrap();
+    let mut signer = Signer::load(&[key(7), key(9)], &config, &registry, &[]).unwrap();
     assert_eq!(signature(&mut signer, attestation, FIRST + 1), first);
     signature(&mut signer, block, FIRST + 2);
     let last = signature(&mut signer, envelope, LAST);
@@ -230,7 +310,7 @@ fn vrf_opens_both_ends_crosses_batches_and_restarts_offline() {
     config.vrf_state_url = Some(format!("file://{}/keys.vrf", dir.path().display()));
     config.xmss_cache_url = None;
     let (pk, root) = registry[0];
-    let mut signer = Signer::load(&[key(9)], &config, &registry).unwrap();
+    let mut signer = Signer::load(&[key(9)], &config, &registry, &[]).unwrap();
     let proof = |signer: &mut Signer, slot| {
         let SignAnswer::VrfProof(proof) = answer(signer, reveal(pk, slot)) else {
             panic!("no proof")
@@ -252,7 +332,7 @@ fn vrf_opens_both_ends_crosses_batches_and_restarts_offline() {
     drop(signer);
     config.init_leaf_records = false;
     config.vrf_state_url = None;
-    let mut signer = Signer::load(&[key(9)], &config, &registry).unwrap();
+    let mut signer = Signer::load(&[key(9)], &config, &registry, &[]).unwrap();
     assert_eq!(proof(&mut signer, SLOT), first);
 }
 
@@ -260,7 +340,7 @@ fn vrf_opens_both_ends_crosses_batches_and_restarts_offline() {
 fn corrupt_caches_and_inconsistent_registry_or_ranges_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (config, registry) = files(dir.path());
-    let load = |key, registry: &[Registered]| Signer::load(&[key], &config, registry);
+    let load = |key, registry: &[Registered]| Signer::load(&[key], &config, registry, &[]);
     let mut wrong = key(7);
     wrong.pubkey = Some(registry[0].0);
     assert!(load(wrong, &registry).is_err());
@@ -270,7 +350,7 @@ fn corrupt_caches_and_inconsistent_registry_or_ranges_are_refused() {
     let mut wrong_root = registry;
     wrong_root[1].1[0] ^= 1;
     assert!(load(key(7), &wrong_root).is_err());
-    assert!(Signer::load(&[key(7), key(7)], &config, &registry).is_err());
+    assert!(Signer::load(&[key(7), key(7)], &config, &registry, &[]).is_err());
 
     let corrupt = |name: &str, header_offset| {
         let path = dir.path().join(name);
@@ -338,7 +418,7 @@ fn http_reads_only_the_requested_sparse_account_ranges() {
             socket.write_all(body).unwrap();
         }
     });
-    let mut signer = Signer::load(&[key(9), key(7)], &config, &registry).unwrap();
+    let mut signer = Signer::load(&[key(9), key(7)], &config, &registry, &[]).unwrap();
     server.join().unwrap();
     // Both validators can reveal after the server has gone offline.
     for (pk, _) in registry {
@@ -355,15 +435,15 @@ fn pruned_keys_can_be_built_from_parameters_and_checked_against_genesis() {
     let (pk, root) = registry[1];
     let mut forged = registry;
     forged[1].0[0] ^= 1; // authentic parameter but a different root
-    assert!(Signer::load(&[key(7)], &config, &forged).is_err());
-    let mut signer = Signer::load(&[key(7)], &config, &registry).unwrap();
+    assert!(Signer::load(&[key(7)], &config, &forged, &[]).is_err());
+    let mut signer = Signer::load(&[key(7)], &config, &registry, &[]).unwrap();
     signature(&mut signer, request(pk, 1), FIRST);
     drop(signer);
 
     // No previous proposer duty. Neither cache URL is configured.
     config.key_ranges = None;
     config.init_leaf_records = false;
-    let mut signer = Signer::load(&[key(7)], &config, &registry).unwrap();
+    let mut signer = Signer::load(&[key(7)], &config, &registry, &[]).unwrap();
     let SignAnswer::VrfProof(proof) = answer(&mut signer, reveal(pk, SLOT)) else {
         panic!("proof")
     };

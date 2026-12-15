@@ -66,6 +66,20 @@ the genesis SSZ round trip, state and duty roots, block import and rejection
 of corrupted signatures. These deterministic test keys and VRF secrets are
 public and unsafe for a live network.
 
+To replay individual votes through Silver's gossip checks, run the commands
+below after generating the fixtures. The test signs for every committee in
+slots 1 and 2, reloads the saved votes and checks that a corrupted signature
+is rejected before submitting the valid votes.
+
+```bash
+RUST_MIN_STACK=33554432 cargo test --locked -p silver_e2e --test pq_replay -- --ignored --nocapture
+RUST_MIN_STACK=33554432 cargo test --locked -p silver_e2e --features silver_preset/minimal --test pq_replay -- --ignored --nocapture
+```
+
+To use a local genesis instead, set `SILVER_PQ_METADATA` to a directory with
+`config.yaml` and `genesis.ssz` for the selected preset. The replay uses
+synthetic keys in a temporary copy and sends no messages to the network.
+
 ### Check a shared network
 
 Merge the `network_params` in `net-pq.yaml` into a compatible ethereum-package
@@ -88,6 +102,8 @@ Use one signing owner and a durable `--data-dir` for each validator key.
 On first boot, `silver-vc` can load a generator's `--xmss-cache-url` and its
 sibling files or generate pruned trees from `--key-ranges`. It verifies the
 XMSS and VRF caches against genesis before accepting signing requests.
+If a local validator's XMSS key also appears in the genesis builder registry,
+the affected signer refuses to start before it creates any leaf records.
 Allow time and memory for both caches at startup.
 
 Use `--init-leaf-records` once for new keys. If any registration proofs were

@@ -1,7 +1,10 @@
+use std::fs;
+
 use flux::{
     spine::{SpineAdapter, SpineProducers},
     tile::{Tile, TileName},
 };
+use silver_beacon_state_data::{pq_builder_keys, pq_validator_keys};
 use silver_common::{
     Error, VcSpine,
     vc_spine::{SignAnswer, SignerEvent, SignerRequest, SigningReport, VcStat},
@@ -99,11 +102,15 @@ fn load(config: &SignerConfig, shard: Shard) -> Result<Signer, Error> {
     let path = config.genesis_state.as_ref().ok_or_else(|| {
         Error::ConfigError("the Orbit validator client needs the network's genesis.ssz".into())
     })?;
-    let state = std::fs::read(path)?;
-    let registry = silver_beacon_state_data::pq_validator_keys(&state)
+    let state = fs::read(path)?;
+    let registry = pq_validator_keys(&state)
         .map_err(|e| Error::ConfigError(format!("genesis registry in {}: {e}", path.display())))?
         .map(|(pubkey, root)| (*pubkey, *root))
         .collect::<Vec<_>>();
+    let builders = pq_builder_keys(&state)
+        .map_err(|e| Error::ConfigError(format!("genesis builders in {}: {e}", path.display())))?
+        .copied()
+        .collect::<Vec<_>>();
     drop(state);
-    Signer::load(&keys, config, &registry)
+    Signer::load(&keys, config, &registry, &builders)
 }
