@@ -31,8 +31,9 @@ impl GossipTopic {
                     .map_err(|_| "PQ block operation count exceeds limit");
             }
             Self::BeaconAttestation(_) => bytes.len() == SINGLE_ATT_PQ_SIZE,
-            Self::BeaconAggregateAndProof => false,
-            Self::AttesterSlashing => false,
+            Self::BeaconAggregateAndProof | Self::AttesterSlashing => {
+                self.check_variant_message(bytes)
+            }
             Self::ProposerSlashing => bytes.len() == PROPOSER_SLASHING_PQ_SIZE,
             Self::ExecutionPayloadBid => SignedExecutionPayloadBidPqView::check_canonical(bytes),
             Self::ExecutionPayload => SignedExecutionPayloadEnvelopePqView::check_canonical(bytes),

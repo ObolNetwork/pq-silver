@@ -12,8 +12,8 @@ mod block_contents;
 mod clock;
 mod config;
 mod duties;
-mod keys;
-mod signer;
+mod pq_variant;
+use pq_variant::{keys, signer};
 mod signing;
 mod tile;
 

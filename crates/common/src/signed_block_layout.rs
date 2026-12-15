@@ -243,13 +243,7 @@ mod tests {
             block.truncate(SIGNED_PQ_FIXED + BEACON_BLOCK_FIXED);
             block.extend_from_slice(&body);
 
-            if !BeaconBlockBodyPqView::attestations(&body).is_empty() ||
-                !BeaconBlockBodyPqView::attester_slashings(&body).is_empty() ||
-                !BeaconBlockBodyPqView::proof(&body).is_empty()
-            {
-                assert!(crate::GossipTopic::BeaconBlock.check_pq_signed_message(&block).is_err());
-                continue;
-            }
+            assert!(BeaconBlockBodyPqView::check_canonical(&body));
             let layout = SignedBlockLayout::of(&spec(), &block).unwrap();
             assert!(layout.check_canonical(&block));
             assert!(layout.bid(&block).is_some());

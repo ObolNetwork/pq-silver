@@ -70,6 +70,7 @@ pub use silver_ssz::{
 };
 pub use tape_scratch::{FrameOut, TapeError, TapeScratch};
 pub use vc_spine::VcSpine;
+pub mod pq_variant;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod ticker;
@@ -79,7 +80,6 @@ pub mod vc_spine;
 mod waiting;
 mod wheel;
 mod wither;
-pub mod xmss;
 
 pub use enr::{
     BALANCE_PER_ADDITIONAL_CUSTODY_GROUP, EPOCHS_PER_SUBNET_SUBSCRIPTION, Enr,

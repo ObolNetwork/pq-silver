@@ -4,8 +4,6 @@ pub use cl_measurement::*;
 pub use cluster_admin::*;
 use flux::{communication::ShmemData, spine::SpineQueue, spine_derive::from_spine, tile::TileInfo};
 pub use messages::*;
-pub use pq_events::*;
-pub use pq_measurement::*;
 pub use stream_id::{LOCAL_GOSSIP_STREAM_ID, P2pStreamId};
 pub use stream_protocol::{
     ALL_PROTOCOLS, MULTISTREAM_V1, REJECT_RESPONSE, RPC_PROTOCOLS, StreamProtocol,
@@ -13,12 +11,12 @@ pub use stream_protocol::{
 pub use tcache::*;
 
 use crate::cell_store::{CellStoreEvent, RetentionEvent};
+pub use crate::pq_variant::{SlotSubnets, pq_events::*, pq_measurement::*};
 
 mod cl_measurement;
 mod cluster_admin;
 mod messages;
-mod pq_events;
-mod pq_measurement;
+
 mod stream_id;
 mod stream_protocol;
 pub(crate) mod tcache;

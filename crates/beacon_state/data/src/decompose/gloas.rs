@@ -11,6 +11,7 @@ use crate::{
         BUILDER_PENDING_PAYMENT_SSZ, BUILDER_PENDING_PAYMENTS_LEN,
         EXECUTION_PAYLOAD_AVAILABILITY_BYTES, PTC_WINDOW_LEN,
     },
+    pq_variant::StateTail,
 };
 
 // Gloas fixed-part byte offsets, from field 24 on (≤ F23 shares Fulu's
@@ -49,7 +50,7 @@ pub(crate) const fn fixed_part_len(layout: StateLayout) -> usize {
     match layout {
         StateLayout::Fulu | StateLayout::Gloas => layout.at(GLOAS_FIXED_PART),
         StateLayout::Heze => layout.at(GLOAS_FIXED_PART) + 2 * OFFSET,
-        StateLayout::Pq => layout.at(GLOAS_FIXED_PART) + 2 * OFFSET,
+        StateLayout::Pq => layout.at(GLOAS_FIXED_PART) + 2 * OFFSET + StateTail::FIXED_SIZE,
     }
 }
 
@@ -67,13 +68,14 @@ pub(crate) struct GloasOffsets {
     pub(crate) builder_pq_registrations: usize,
     pub(crate) validator_preregistrations: usize,
     builder_preregistrations: usize,
+    tail: usize,
 }
 
 impl GloasOffsets {
     fn preregistrations(&self, ssz: &[u8]) -> Result<Preregistrations, DecomposeError> {
         Preregistrations::from_ssz(
             &ssz[self.validator_preregistrations..self.builder_preregistrations],
-            &ssz[self.builder_preregistrations..],
+            &ssz[self.builder_preregistrations..self.tail],
         )
     }
 }
@@ -92,7 +94,10 @@ pub(super) fn decompose(
         return Err(DecomposeError::TruncatedFixedPart { len: ssz.len(), need: fixed_part });
     }
     let off = read_offsets(ssz, layout)?;
-    let epoch = EpochStateFinalized::from_ssz_gloas(ssz, layout);
+    let mut epoch = EpochStateFinalized::from_ssz_gloas(ssz, layout);
+    if layout == StateLayout::Pq {
+        epoch.pq_tail = StateTail::decode(ssz, fixed_part - StateTail::FIXED_SIZE, off.tail)?;
+    }
     let slot = SlotStateFinalized::from_ssz_gloas(ssz, &off)?;
     let builders = FinalizedBuilders::from_ssz(
         &ssz[off.builders..off.builder_pending_withdrawals],
@@ -168,9 +173,14 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
         latest_execution_payload_bid,
         payload_expected_withdrawals,
     ]);
+    let tail = if layout == StateLayout::Pq {
+        StateTail::variable_start(ssz, fixed_part_len(layout) - StateTail::FIXED_SIZE)
+    } else {
+        ssz.len()
+    };
     let fork_tail: &[usize] = match layout {
         StateLayout::Heze => &[validator_pq_registrations, builder_pq_registrations],
-        StateLayout::Pq => &[validator_preregistrations, builder_preregistrations],
+        StateLayout::Pq => &[validator_preregistrations, builder_preregistrations, tail],
         StateLayout::Fulu | StateLayout::Gloas => &[],
     };
     validate_offsets(in_order.chain(fork_tail.iter().copied()), fixed_part_len(layout), ssz.len())?;
@@ -202,5 +212,6 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
         builder_pq_registrations,
         validator_preregistrations,
         builder_preregistrations,
+        tail,
     })
 }

@@ -95,7 +95,7 @@ impl EntrySignatures {
 
 #[cfg(test)]
 mod tests {
-    use silver_crypto_simd::xmss::{BottomTree, SecretKey};
+    use silver_beacon_state_data::pq_variant::test_signing::{BottomTree, SecretKey};
 
     use super::*;
 

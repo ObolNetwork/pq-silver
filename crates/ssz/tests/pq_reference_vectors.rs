@@ -84,3 +84,19 @@ fn beacon_block_body() {
         assert_eq!(offsets.payload_attestations(), None);
     }
 }
+
+#[test]
+fn nonempty_attestation_sections_are_rejected() {
+    let (body, _) = vectors("BeaconBlockBody").remove(0);
+    for field in [1, 2] {
+        let mut invalid = body.clone();
+        let offsets = BeaconBlockBodyPqView::VARIABLE_OFFSETS;
+        let offset = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().unwrap());
+        for &at in &offsets[field + 1..] {
+            invalid[at..at + 4].copy_from_slice(&(offset(at) + 1).to_le_bytes());
+        }
+        invalid.insert(offset(offsets[field]) as usize, 1);
+        assert!(!BeaconBlockBodyPqView::check_canonical(&invalid));
+        assert!(BodyOffsets::validated(&invalid, BodyFork::Pq).is_err());
+    }
+}

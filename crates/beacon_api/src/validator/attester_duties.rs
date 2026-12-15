@@ -1,11 +1,12 @@
 use silver_beacon_state_data::{
     Epoch, SLOTS_PER_EPOCH, ShufflingId, Slot, StateReadView, committee_at_position,
 };
-use silver_common::{SlotSubnets, SubnetsBySlot};
+use silver_common::SubnetsBySlot;
 
 use crate::{
     ctx::ApiCtx,
     http::{response::Response, router::Request},
+    pq_variant::DutyFields,
     validator::{
         duties::{epoch_param, head_state_lags_boundary, requested_indices},
         shufflings::Shuffling,
@@ -52,16 +53,8 @@ pub(crate) fn post_attester_duties(req: &Request<'_>, ctx: &ApiCtx, resp: &mut R
                     AttesterDuty::read(&view, shuffling, epoch, validator_index)
                 })
                 .inspect(|duty| {
-                    if is_pq &&
-                        window.contains(&duty.slot) &&
-                        let Some(position) = duty.aggregator_position
-                    {
-                        by_slot.insert(SlotSubnets::pq_aggregator(
-                            duty.slot,
-                            duty.committees_at_slot,
-                            duty.committee_index,
-                            position,
-                        ));
+                    if is_pq && window.contains(&duty.slot) {
+                        duty.fields.subscribe(duty, &mut by_slot);
                     }
                 });
             json.attester_duties(id.dependent_root, ctx.node_status.execution_optimistic(), duties);
@@ -82,7 +75,7 @@ pub(crate) struct AttesterDuty<'a> {
     pub(crate) committees_at_slot: u64,
     pub(crate) validator_committee_index: u64,
     pub(crate) slot: Slot,
-    pub(crate) aggregator_position: Option<u64>,
+    pub(crate) fields: DutyFields,
 }
 
 impl<'a> AttesterDuty<'a> {
@@ -109,7 +102,11 @@ impl<'a> AttesterDuty<'a> {
             committees_at_slot: committees_at_slot as u64,
             validator_committee_index: (position - committee.members.start) as u64,
             slot,
-            aggregator_position: None,
+            fields: if view.is_pq() {
+                DutyFields::read(view, epoch, validator_index)?
+            } else {
+                DutyFields::default()
+            },
         })
     }
 }

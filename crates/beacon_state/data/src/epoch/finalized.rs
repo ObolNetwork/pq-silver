@@ -9,6 +9,7 @@ use crate::{
         gloas::{G_DEPOSIT_BALANCE_TO_CONSUME, G_PROPOSER_LOOKAHEAD, G_PTC_WINDOW},
     },
     gloas::zeroed_ptc_window,
+    pq_variant::StateTail,
     types::{EpochState, PTC_SIZE},
 };
 
@@ -19,6 +20,7 @@ pub struct EpochStateFinalized {
     pub(crate) state: EpochState,
     /// [New in Gloas]
     pub(crate) ptc_window: PtcWindow,
+    pub(crate) pq_tail: StateTail,
     pub(crate) increments: EffectiveIncrements,
 }
 
@@ -42,6 +44,7 @@ impl EpochStateFinalized {
     pub(super) fn promote(&mut self, delta: &EpochStateDelta) {
         self.state = delta.state;
         self.ptc_window.clone_from(&delta.ptc_window);
+        self.pq_tail.clone_from(&delta.pq_tail);
         self.increments.clone_from(&delta.increments);
     }
 
@@ -67,6 +70,7 @@ impl EpochStateFinalized {
                 layout.at(G_DEPOSIT_BALANCE_TO_CONSUME),
             ),
             ptc_window: PtcWindow::new(ptc_window),
+            pq_tail: StateTail::default(),
             increments: EffectiveIncrements::default(),
         }
     }

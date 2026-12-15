@@ -154,15 +154,16 @@ impl GossipTopic {
     }
 
     pub const fn is_removed_in_pq(self) -> bool {
-        matches!(
-            self,
-            Self::VoluntaryExit |
-                Self::SyncCommitteeContributionAndProof |
-                Self::SyncCommittee(_) |
-                Self::LightClientFinalityUpdate |
-                Self::LightClientOptimisticUpdate |
-                Self::BlsToExecutionChange
-        )
+        self.removed_by_variant() ||
+            matches!(
+                self,
+                Self::VoluntaryExit |
+                    Self::SyncCommitteeContributionAndProof |
+                    Self::SyncCommittee(_) |
+                    Self::LightClientFinalityUpdate |
+                    Self::LightClientOptimisticUpdate |
+                    Self::BlsToExecutionChange
+            )
     }
 
     pub fn supports_format(self, format: ForkName) -> bool {
@@ -179,7 +180,7 @@ impl GossipTopic {
 
 pub const ATTESTATION_SUBNETS: usize = 64;
 /// The default `ATTESTATION_SUBNET_COUNT_PQ`, and the most a network may set.
-pub const ATTESTATION_SUBNETS_PQ: usize = 16;
+pub use silver_preset::pq_variant::ATTESTATION_SUBNETS_PQ;
 
 /// `ATTESTATION_SUBNET_COUNT_PQ` of the network this process runs. Topics and
 /// subnet arithmetic have no configuration in reach, so it is process-wide.
@@ -533,6 +534,7 @@ mod tests {
     #[test]
     fn pq_drops_removed_topics() {
         for topic in [
+            GossipTopic::BeaconAggregateAndProof,
             GossipTopic::SyncCommitteeContributionAndProof,
             GossipTopic::SyncCommittee(0),
             GossipTopic::LightClientFinalityUpdate,

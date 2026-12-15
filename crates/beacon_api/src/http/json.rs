@@ -865,20 +865,14 @@ impl Json<'_> {
             self.proposer_slashing(slashing);
         }
         self.end_array();
-        self.key("attester_slashings");
-        self.begin_array();
-        self.end_array();
-        self.key("attestations");
-        self.begin_array();
-        self.end_array();
+        self.pq_attestations(body);
         self.key("signed_execution_payload_bid");
         self.signed_execution_payload_bid_pq(BeaconBlockBodyPqView::signed_execution_payload_bid(
             body,
         ));
         self.key("parent_execution_requests");
         self.execution_requests_pq(BeaconBlockBodyPqView::parent_execution_requests(body));
-        self.key("proof");
-        self.hex(BeaconBlockBodyPqView::proof(body));
+        self.pq_body_tail(body);
         self.end_object();
     }
 
@@ -1171,12 +1165,7 @@ impl Json<'_> {
                     json.quoted_u64(duty.validator_committee_index);
                     json.key("slot");
                     json.quoted_u64(duty.slot);
-                    json.key("is_aggregator");
-                    json.bool(duty.aggregator_position.is_some());
-                    if let Some(position) = duty.aggregator_position {
-                        json.key("aggregator_position");
-                        json.quoted_u64(position);
-                    }
+                    duty.fields.write(json);
                 });
             }
         });
@@ -1656,7 +1645,6 @@ mod tests {
                 "attestations",
                 "signed_execution_payload_bid",
                 "parent_execution_requests",
-                "proof",
             ])
         );
         let bid = &data["block"]["body"]["signed_execution_payload_bid"]["message"];

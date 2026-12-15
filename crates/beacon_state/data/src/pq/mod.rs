@@ -2,14 +2,12 @@ use silver_ssz::ssz_view::{
     VRF_NODE_SIZE, VRFNode, VRFProof, XMSS_DEPOSIT_PREFIX, XMSS_DEPOSIT_PREFIX_LEN, XMSSPubkey,
 };
 
+pub use crate::pq_variant::{MIN_ATTESTATION_INCLUSION_DELAY_PQ, PQ_FORK_VERSION};
 use crate::{
     merkle::hash_fixed_bytes,
     pq_variant::legacy_hash,
-    types::{B256, BLSPubkey, Slot, Version},
+    types::{B256, BLSPubkey},
 };
-
-pub const PQ_FORK_VERSION: Version = [0xe0, 0, 0, 0];
-pub const MIN_ATTESTATION_INCLUSION_DELAY_PQ: Slot = 2;
 
 /// How a registry's pubkeys are interpreted. Every record keeps the 48-byte
 /// form; an XMSS key is `XMSS_DEPOSIT_PREFIX ++ pubkey`, the form EL requests

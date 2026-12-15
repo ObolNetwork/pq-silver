@@ -10,15 +10,14 @@ use silver_beacon_state_data::{
     HISTORICAL_ROOTS_LIMIT, MAX_EXTRA_DATA_BYTES, MIN_SEED_LOOKAHEAD, PENDING_CONSOLIDATIONS_LIMIT,
     PENDING_DEPOSITS_LIMIT, PENDING_PARTIAL_WITHDRAWALS_LIMIT, SLOTS_PER_EPOCH,
     SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE, SpecConfig, TARGET_COMMITTEE_SIZE,
-    VALIDATOR_REGISTRY_LIMIT, pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ,
+    VALIDATOR_REGISTRY_LIMIT,
 };
 use silver_common::{
     BALANCE_PER_ADDITIONAL_CUSTODY_GROUP, EPOCHS_PER_SUBNET_SUBSCRIPTION, NUMBER_OF_CUSTODY_GROUPS,
     SAMPLES_PER_SLOT, SUBNETS_PER_NODE, VALIDATOR_CUSTODY_REQUIREMENT,
     ssz_view::{
-        MAX_ATTESTATIONS_PQ, MAX_BLOB_COMMITMENTS_PER_BLOCK,
-        MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD, MAX_COMMITTEES_PER_SLOT,
-        MAX_COMMITTEES_PER_SLOT_PQ, MAX_PAYLOAD_SIZE, MAX_REQUEST_BLOCKS_DENEB,
+        MAX_BLOB_COMMITMENTS_PER_BLOCK, MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
+        MAX_COMMITTEES_PER_SLOT, MAX_PAYLOAD_SIZE, MAX_REQUEST_BLOCKS_DENEB,
         MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD, MAX_VALIDATORS_PER_COMMITTEE,
         MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, NUMBER_OF_COLUMNS,
         SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX, VRF_TREE_DEPTH, XMSS_SIGNATURE_SIZE,
@@ -38,6 +37,7 @@ use silver_preset::{
 use crate::{
     ctx::ApiCtx,
     http::{json::Json, response::Response, router::Request},
+    pq_variant,
 };
 
 /// `presets/<PRESET_BASE>/*.yaml` (consensus-specs v1.6.0), in fork order.
@@ -121,9 +121,6 @@ const PRESET: &[(&str, u64)] = &[
     ("CELLS_PER_EXT_BLOB", 128),
     ("NUMBER_OF_COLUMNS", NUMBER_OF_COLUMNS as u64),
     // pq.yaml
-    ("MAX_COMMITTEES_PER_SLOT_PQ", MAX_COMMITTEES_PER_SLOT_PQ as u64),
-    ("MIN_ATTESTATION_INCLUSION_DELAY_PQ", MIN_ATTESTATION_INCLUSION_DELAY_PQ),
-    ("MAX_ATTESTATIONS_PQ", MAX_ATTESTATIONS_PQ as u64),
     (
         "MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD",
         MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD as u64,
@@ -284,7 +281,7 @@ pub(crate) fn spec_body(spec: &SpecConfig) -> Vec<u8> {
         json.quoted_u64(spec.fork_epoch(fork));
     }
 
-    for (name, value) in configured(spec) {
+    for (name, value) in configured(spec).into_iter().chain(pq_variant::configured(spec)) {
         json.key(name);
         json.quoted_u64(value);
     }
@@ -352,8 +349,6 @@ fn configured(spec: &SpecConfig) -> impl IntoIterator<Item = (&'static str, u64)
         ("MIN_GENESIS_TIME", spec.min_genesis_time),
         ("GENESIS_DELAY", spec.genesis_delay),
         ("TERMINAL_BLOCK_HASH_ACTIVATION_EPOCH", spec.terminal_block_hash_activation_epoch),
-        ("X_MAX_COMMITTEE_COUNT_PER_SLOT", spec.x_max_committee_count_per_slot),
-        ("ATTESTATION_SUBNET_COUNT_PQ", spec.attestation_subnet_count_pq),
         ("SECONDS_PER_SLOT", spec.seconds_per_slot()),
         // Teku and Nimbus reject a body whose two spellings of the slot length
         // disagree, so this is derived rather than a mainnet literal.
@@ -584,9 +579,6 @@ mod tests {
     fn pq_keys_match_the_pq_spec_branch() {
         let spec = spec_map(&SpecConfig::mainnet());
         for (name, value) in [
-            ("MAX_COMMITTEES_PER_SLOT_PQ", "16"),
-            ("MIN_ATTESTATION_INCLUSION_DELAY_PQ", "2"),
-            ("MAX_ATTESTATIONS_PQ", "16"),
             ("MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD", "64"),
             ("MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD", "4"),
             ("MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD", "16"),
@@ -594,7 +586,6 @@ mod tests {
                 "MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ",
                 SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX.to_string().as_str(),
             ),
-            ("ATTESTATION_SUBNET_COUNT_PQ", "16"),
             ("XMSS_SIGNATURE_SIZE", XMSS_SIGNATURE_SIZE.to_string().as_str()),
             ("VRF_TREE_DEPTH", VRF_TREE_DEPTH.to_string().as_str()),
         ] {

@@ -358,10 +358,13 @@ impl BeaconStateTile {
         validator_custody: ValidatorCustody,
         surround_epochs: u8,
     ) -> Self {
-        let (state, expected_root) = match checkpoint {
+        let (mut state, expected_root) = match checkpoint {
             CheckpointState::Trusted(state) => (state, None),
             CheckpointState::Downloaded { state, block_root } => (state, Some(block_root)),
         };
+        if state.slot_states.finalized_view().slot_number() == 0 && spec.is_pq_at(0) {
+            pq_variant::initialize_genesis(&mut state, &spec);
+        }
         let mut owner = BeaconStateOwner::new(state);
         let val_cap = owner.state().validators.finalized().capacity();
         let validators = owner.state().validators.finalized().validator_count();
@@ -1673,3 +1676,5 @@ impl Tile<SilverSpine> for BeaconStateTile {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod pq_variant;

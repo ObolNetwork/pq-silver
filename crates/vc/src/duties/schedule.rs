@@ -2,23 +2,11 @@ use std::ops::Range;
 
 use silver_common::{SLOTS_PER_EPOCH, ssz_view::VRFProof};
 
+pub use crate::pq_variant::AttesterDuty;
 use crate::{
-    beacon_link::{
-        AttesterDuties, BeaconRequests, CommitteeSubscription, Head, RequestId, SlotDuties,
-    },
+    beacon_link::{AttesterDuties, BeaconRequests, Head, RequestId, SlotDuties},
     duties::validators::Validators,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AttesterDuty {
-    /// Position in `Validators`.
-    pub key: usize,
-    pub validator_index: u64,
-    pub committee_index: u64,
-    pub committees_at_slot: u64,
-    pub slot: u64,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[expect(
     clippy::large_enum_variant,
@@ -214,13 +202,7 @@ impl DutySchedule {
         let fetched = entry.attesters.answered(slot, entry.epoch, "attester", |attesters| {
             let dependent_root = duties.for_each(validators.len(), |duty| {
                 if let Some(key) = validators.key(&duty.pubkey) {
-                    attesters.push(AttesterDuty {
-                        key,
-                        validator_index: duty.validator_index,
-                        committee_index: duty.committee_index,
-                        committees_at_slot: duty.committees_at_slot,
-                        slot: duty.slot,
-                    });
+                    attesters.push(duty.for_key(key));
                 }
             })?;
             attesters.sort_unstable_by_key(|duty| duty.slot);
@@ -330,13 +312,7 @@ impl DutySchedule {
             if attesters.is_empty() || from_slot > slot {
                 continue;
             }
-            let subscriptions = attesters.iter().map(|duty| CommitteeSubscription {
-                validator_index: duty.validator_index,
-                committee_index: duty.committee_index,
-                committees_at_slot: duty.committees_at_slot,
-                slot: duty.slot,
-                is_aggregator: false,
-            });
+            let subscriptions = attesters.iter().map(AttesterDuty::subscription);
             entry.subscription = Fetch::InFlight(requests.committee_subscriptions(subscriptions));
         }
     }
@@ -432,8 +408,8 @@ mod tests {
     use super::*;
     use crate::beacon_link::{AttesterDuties, SlotDuties, ValidatorIndices};
 
-    const A: XMSSPubkey = [0xaa; 32];
-    const B: XMSSPubkey = [0xbb; 32];
+    const A: XMSSPubkey = [0xaa; size_of::<XMSSPubkey>()];
+    const B: XMSSPubkey = [0xbb; size_of::<XMSSPubkey>()];
 
     fn validators() -> Validators {
         let mut validators = Validators::new(vec![A, B]);

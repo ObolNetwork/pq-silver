@@ -369,7 +369,7 @@ impl Immutable {
         self.heze_fork_version = cfg.heze_fork_version;
         self.pq_fork_version = cfg.pq_fork_version;
         self.pq_fork_epoch = cfg.pq_fork_epoch;
-        self.x_max_committee_count_per_slot = cfg.x_max_committee_count_per_slot as usize;
+        self.pq_committee_limit = cfg.pq.committee_limit as usize;
     }
 
     #[timed]

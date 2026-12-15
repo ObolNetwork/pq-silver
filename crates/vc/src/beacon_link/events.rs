@@ -121,19 +121,7 @@ struct DutiesBody<'a> {
     data: &'a RawValue,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
-pub struct AttesterDuty {
-    #[serde(deserialize_with = "bytes")]
-    pub pubkey: XMSSPubkey,
-    #[serde(deserialize_with = "uint64")]
-    pub validator_index: u64,
-    #[serde(deserialize_with = "uint64")]
-    pub committee_index: u64,
-    #[serde(deserialize_with = "uint64")]
-    pub committees_at_slot: u64,
-    #[serde(deserialize_with = "uint64")]
-    pub slot: u64,
-}
+use crate::pq_variant::AttesterAssignment as AttesterDuty;
 
 impl AttesterDuties<'_> {
     /// Returns the dependent root. Duties before a malformed one have already
@@ -257,8 +245,8 @@ pub mod tests {
     use super::*;
     use crate::beacon_link::requests::tests::{attestation_data_json, attestation_data_ssz};
 
-    pub const PUBKEY_A: XMSSPubkey = [0xaa; 32];
-    pub const PUBKEY_B: XMSSPubkey = [0xbb; 32];
+    pub const PUBKEY_A: XMSSPubkey = [0xaa; size_of::<XMSSPubkey>()];
+    pub const PUBKEY_B: XMSSPubkey = [0xbb; size_of::<XMSSPubkey>()];
 
     pub fn validators_json(entries: &[(XMSSPubkey, u64)]) -> String {
         let data = entries

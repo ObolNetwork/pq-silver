@@ -43,9 +43,9 @@ pub(crate) const GLOAS_VAR_LEN_SECTIONS: usize = 15;
 /// Number of checkpoint sections for Gloas: the fixed part + the 15 var bodies.
 pub const GLOAS_CHECKPOINT_SECTIONS: usize = 1 + GLOAS_VAR_LEN_SECTIONS;
 
-pub(crate) const PQ_VAR_LEN_SECTIONS: usize = GLOAS_VAR_LEN_SECTIONS + 2;
+pub(crate) const PQ_VAR_LEN_SECTIONS: usize = GLOAS_VAR_LEN_SECTIONS + 3;
 
-pub const PQ_CHECKPOINT_SECTIONS: usize = GLOAS_CHECKPOINT_SECTIONS + 1;
+pub const PQ_CHECKPOINT_SECTIONS: usize = GLOAS_CHECKPOINT_SECTIONS + 2;
 
 const BUILDER_PENDING_WITHDRAWAL_SSZ: usize = 36;
 const WITHDRAWAL_SSZ: usize = 44;
@@ -73,6 +73,7 @@ pub(crate) enum Section {
     BuilderPqRegistrations,
     ValidatorPreregistrations,
     BuilderPreregistrations,
+    PqTail,
 }
 
 impl Section {
@@ -112,9 +113,14 @@ impl Section {
     ];
 
     const PQ: [Section; PQ_CHECKPOINT_SECTIONS] = {
-        let mut sections = Self::HEZE;
-        sections[PQ_CHECKPOINT_SECTIONS - 2] = Section::ValidatorPreregistrations;
-        sections[PQ_CHECKPOINT_SECTIONS - 1] = Section::BuilderPreregistrations;
+        let mut sections = [Section::PqTail; PQ_CHECKPOINT_SECTIONS];
+        let mut i = 0;
+        while i < Self::HEZE.len() - 2 {
+            sections[i] = Self::HEZE[i];
+            i += 1;
+        }
+        sections[i] = Section::ValidatorPreregistrations;
+        sections[i + 1] = Section::BuilderPreregistrations;
         sections
     };
 
@@ -245,6 +251,11 @@ impl BeaconState {
             sl.payload_expected_withdrawals.len() * WITHDRAWAL_SSZ,
             validator_len,
             builder_len,
+            if layout == StateLayout::Pq {
+                self.epoch.finalized().pq_tail.variable_len()
+            } else {
+                0
+            },
         ]
     }
 
@@ -396,6 +407,7 @@ impl BeaconState {
             Section::ValidatorPreregistrations => {
                 self.preregistrations.finalized().validators.write_ssz(w)
             }
+            Section::PqTail => self.epoch.finalized().pq_tail.write_variable(w),
             Section::BuilderPreregistrations => {
                 self.preregistrations.finalized().builders.write_ssz(w)
             }
@@ -609,6 +621,9 @@ impl BeaconState {
         if matches!(layout, StateLayout::Heze | StateLayout::Pq) {
             w_u32(w, offs[15])?;
             w_u32(w, offs[16])?;
+        }
+        if layout == StateLayout::Pq {
+            epoch_base.pq_tail.write_fixed(w, offs[17])?;
         }
         Ok(())
     }

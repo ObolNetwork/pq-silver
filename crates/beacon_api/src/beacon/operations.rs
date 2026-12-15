@@ -13,6 +13,7 @@ use crate::{
     ctx::ApiCtx,
     entry_signatures::{SignatureCheck, xmss_signing_key},
     http::{ids::uint64_list, response::Response, router::Request},
+    pq_variant,
     submission::{SubmittedEntry, post_single_submission, post_submission},
     validator::attestation_data::AttestationData,
 };
@@ -91,7 +92,7 @@ pub(crate) fn post_attester_slashing(req: &Request<'_>, ctx: &ApiCtx, resp: &mut
         resp.error(400, "Eth-Consensus-Version must name pq");
         return;
     }
-    resp.error(400, "PQ attester slashings unavailable");
+    pq_variant::post_attester_slashing(req, ctx, resp);
 }
 
 #[derive(Deserialize)]

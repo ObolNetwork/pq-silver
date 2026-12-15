@@ -63,7 +63,7 @@ use crate::{
         ExecutionStatus, PTC_MASK_WORDS, PayloadAxis, compute_shuffling_dependent_slot,
         compute_shuffling_lookahead_start_slot,
     },
-    merkle, ssz_hash,
+    merkle, pq_variant, ssz_hash,
     stf::{
         self, decode_bid_message, is_gas_limit_target_compatible, max_gas_limit_after,
         verify_execution_payload_bid_signature,
@@ -486,25 +486,32 @@ impl BeaconStateTile {
         let shuffling_id = request.id();
         let attested = self.check_attested_block(data, shuffling_id)?;
         let shuffling = self.shuffling_cache.get(request);
-        if committee_index >= shuffling.committees_per_slot {
-            return Err(attested.committee_reject("attestation committee index out of range"));
-        }
-        if subnet !=
-            compute_subnet_for_attestation(
-                self.spec.fork_at_slot(att_slot),
-                shuffling.committees_per_slot as u64,
-                att_slot,
-                committee_index as u64,
-            )
-        {
-            return Err(attested.committee_reject("attestation wrong subnet"));
-        }
-        let committee = shuffling.committee(att_slot, committee_index);
-        let Some(committee_position) = committee.iter().position(|&v| v == attester_index as u32)
-        else {
-            return Err(attested.committee_reject("attester not in committee"));
+        let (committee_position, committee_len) = if self.spec.is_pq_at_slot(att_slot) {
+            pq_variant::check_vote(&view, &shuffling, data, committee_index, attester_index, subnet)
+                .map_err(|reason| attested.committee_reject(reason))?
+        } else {
+            if committee_index >= shuffling.committees_per_slot {
+                return Err(attested.committee_reject("attestation committee index out of range"));
+            }
+            if subnet !=
+                compute_subnet_for_attestation(
+                    self.spec.fork_at_slot(att_slot),
+                    shuffling.committees_per_slot as u64,
+                    att_slot,
+                    committee_index as u64,
+                )
+            {
+                return Err(attested.committee_reject("attestation wrong subnet"));
+            }
+            let committee = shuffling.committee(att_slot, committee_index);
+            let Some(committee_position) =
+                committee.iter().position(|&v| v == attester_index as u32)
+            else {
+                return Err(attested.committee_reject("attester not in committee"));
+            };
+            let committee_len = committee.len();
+            (committee_position, committee_len)
         };
-        let committee_len = committee.len();
         if attester_index >= view.validators.count() {
             return Err(Feedback::reject("attester index out of range"));
         }
@@ -842,7 +849,7 @@ impl BeaconStateTile {
         self.arrival_timers.attestation(target.attestation_slot, &self.ticker);
         self.seen_attesters.mark(target.target_epoch, checked.attester as usize);
         if checked.attested.is_ready() {
-            self.record_votes(target, std::slice::from_ref(&checked.attester));
+            self.record_pq_votes(target, std::slice::from_ref(&checked.attester));
             return Feedback::Accept;
         }
 
@@ -902,7 +909,7 @@ impl BeaconStateTile {
             match target {
                 Ok(target) => {
                     BeaconStateCounters::UnknownRootVotesPromoted.add(count);
-                    self.record_votes(target, &votes.attesters);
+                    self.record_pq_votes(target, &votes.attesters);
                 }
                 Err(_) => BeaconStateCounters::UnknownRootVotesDropped.add(count),
             }
@@ -1764,9 +1771,7 @@ impl BeaconStateTile {
 
     pub(super) fn defer_aggregate(&mut self, aggregate: NewGossipMsg, producers: &mut Producers) {
         if aggregate.domain.format() == ForkName::Pq {
-            self.flush_aggregates(producers);
-            self.flush_votes(producers);
-            self.handle_gossip(aggregate.ssz, aggregate, false, producers);
+            self.defer_pq_aggregate(aggregate, producers);
             return;
         }
         let pin = self.reader.acquire_in::<PersistCaches>(aggregate.ssz);
@@ -2857,6 +2862,9 @@ impl BeaconStateTile {
             return feedback;
         }
         match m.topic {
+            GossipTopic::BeaconAggregateAndProof | GossipTopic::AttesterSlashing => {
+                self.handle_pq_operation(m, data, producers)
+            }
             GossipTopic::ProposerPreferences => self.handle_proposer_preferences(
                 data,
                 ForkName::Pq,
@@ -3437,7 +3445,7 @@ impl Display for GossipFields<'_> {
 /// cannot sign several bodies under one hash.
 pub(super) fn envelope_block_hash_matches(signed: &[u8]) -> bool {
     let Some(layout) = stf::envelope_layout(signed) else { return false };
-    // The Gloas header cannot hash PQ's eight execution request lists.
+    // The Gloas header cannot hash PQ execution requests.
     if layout == SignedBlockLayout::Pq {
         return true;
     }

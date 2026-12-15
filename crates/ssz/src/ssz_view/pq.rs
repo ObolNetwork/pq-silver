@@ -1,11 +1,8 @@
-pub use silver_preset::MAX_COMMITTEES_PER_SLOT_PQ;
-
 use super::{
     ATTESTATION_DATA_SIZE, AttestationDataView, BEACON_BLOCK_FIXED, BEACON_BLOCK_HEADER_SIZE,
     BYTES_PER_KZG_COMMITMENT, EXECUTION_PAYLOAD_BID_MAX, EXECUTION_PAYLOAD_BID_MIN,
     EXECUTION_PAYLOAD_ENVELOPE_MIN, ExecutionPayloadBidView, ExecutionPayloadEnvelopeView,
-    ExecutionPayloadView, MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_BLOB_COMMITMENTS_PER_BLOCK,
-    MAX_PAYLOAD_SIZE, MAX_PROPOSER_SLASHINGS, MAX_VALIDATORS_PER_COMMITTEE,
+    ExecutionPayloadView, MAX_BLOB_COMMITMENTS_PER_BLOCK, MAX_PAYLOAD_SIZE, MAX_PROPOSER_SLASHINGS,
     PAYLOAD_ATTESTATION_DATA_SIZE, PROPOSER_PREFERENCES_SIZE, fixed, fixed_list_ok, offsets_ok,
     u32_le, u64_le, variable_field, variable_list_len,
 };
@@ -15,9 +12,6 @@ use crate::{
     ssz_hash_pq::ExecutionRequestsPqView,
 };
 
-pub const MAX_ATTESTING_INDICES_PQ: usize =
-    MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT_PQ;
-pub const MAX_ATTESTATIONS_PQ: usize = 16;
 pub const MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: usize = 64;
 pub const MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: usize = 4;
 pub const MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: usize = 16;
@@ -155,23 +149,11 @@ impl SignedBeaconBlockPqView {
     }
 }
 
-const FIRST_OFFSET: usize = VRF_PROOF_SIZE + 32;
-pub const BEACON_BLOCK_BODY_PQ_FIXED: usize = FIRST_OFFSET + 6 * 4;
-
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 #[repr(C)]
 pub struct BeaconBlockBodyPqView;
 
 impl BeaconBlockBodyPqView {
-    pub const VARIABLE_OFFSETS: [usize; 6] = [
-        FIRST_OFFSET,
-        FIRST_OFFSET + 4,
-        FIRST_OFFSET + 8,
-        FIRST_OFFSET + 12,
-        FIRST_OFFSET + 16,
-        FIRST_OFFSET + 20,
-    ];
-
     #[inline]
     pub fn randao_reveal(buf: &[u8]) -> &VRFProof {
         fixed(buf, 0)
@@ -201,12 +183,7 @@ impl BeaconBlockBodyPqView {
         Self::field(buf, 4)
     }
     #[inline]
-    pub fn proof(buf: &[u8]) -> &[u8] {
-        Self::field(buf, 5)
-    }
-
-    #[inline]
-    fn field(buf: &[u8], i: usize) -> &[u8] {
+    pub(crate) fn field(buf: &[u8], i: usize) -> &[u8] {
         debug_assert!(offsets_ok(buf, &Self::VARIABLE_OFFSETS, BEACON_BLOCK_BODY_PQ_FIXED));
         variable_field(buf, &Self::VARIABLE_OFFSETS, i)
     }
@@ -218,13 +195,11 @@ impl BeaconBlockBodyPqView {
         body.len() >= BEACON_BLOCK_BODY_PQ_FIXED &&
             offsets_ok(body, &Self::VARIABLE_OFFSETS, BEACON_BLOCK_BODY_PQ_FIXED) &&
             fixed_list_ok(Self::proposer_slashings(body), PROPOSER_SLASHING_PQ_SIZE, UNCAPPED) &&
-            Self::attestations(body).is_empty() &&
-            Self::attester_slashings(body).is_empty() &&
+            Self::check_variant_fields(body) &&
             SignedExecutionPayloadBidPqView::check_canonical(Self::signed_execution_payload_bid(
                 body,
             )) &&
-            ExecutionRequestsPqView::check_canonical(Self::parent_execution_requests(body)) &&
-            Self::proof(body).is_empty()
+            ExecutionRequestsPqView::check_canonical(Self::parent_execution_requests(body))
     }
 
     /// Spec `verify_block_body_operation_limits`, plus
@@ -237,7 +212,7 @@ impl BeaconBlockBodyPqView {
         )?;
         OperationKind::AttesterSlashings.check_count(
             variable_list_len(Self::attester_slashings(body)),
-            MAX_ATTESTER_SLASHINGS_ELECTRA,
+            MAX_ATTESTER_SLASHINGS_PQ,
         )?;
         OperationKind::Attestations
             .check_count(variable_list_len(Self::attestations(body)), MAX_ATTESTATIONS_PQ)?;
@@ -248,11 +223,6 @@ impl BeaconBlockBodyPqView {
 
 pub const SIGNED_EXECUTION_PAYLOAD_BID_PQ_MIN: usize = SIGNED_PQ_FIXED + EXECUTION_PAYLOAD_BID_MIN;
 pub const SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX: usize = SIGNED_PQ_FIXED + EXECUTION_PAYLOAD_BID_MAX;
-const _: () = assert!(
-    SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX == 199_240,
-    "MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ"
-);
-
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 #[repr(C)]
 pub struct SignedExecutionPayloadBidPqView;

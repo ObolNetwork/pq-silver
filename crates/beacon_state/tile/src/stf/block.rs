@@ -19,7 +19,7 @@ use silver_preset::EPOCHS_PER_ETH1_VOTING_PERIOD;
 
 use crate::{
     error::{BlockError, Error, Result},
-    merkle,
+    merkle, pq_variant,
     ssz_hash::{self, BlockFork},
     stf::{
         BlockAttestations, BlockVotes, DepositSignatures, ShufflingRef, StfScratch,
@@ -354,6 +354,9 @@ pub(super) fn maybe_upgrade_fork(
         silver_log::info!(epoch = current_epoch, "state upgraded to heze");
         upgrade_to_heze(view, epoch);
     }
+    if current_epoch == cfg.pq_fork_epoch && !epoch.reader().is_pq(view.imm) {
+        pq_variant::initialize_tail(view, epoch);
+    }
 }
 
 pub fn process_slot(
@@ -476,12 +479,8 @@ pub fn process_block_body(
     }
     offsets.check_no_deposits().map_err(|e| input.invalid(e.into()))?;
 
-    if input.fork == BlockFork::Pq &&
-        (offsets.attestations().is_some_and(|s| !s.is_empty()) ||
-            offsets.attester_slashings().is_some_and(|s| !s.is_empty()) ||
-            !offsets.proof().is_empty())
-    {
-        return Err(Error::UnsupportedPqAttestations);
+    if input.fork == BlockFork::Pq {
+        pq_variant::validate_body(offsets)?;
     }
     let StfScratch { active, .. } = scratch;
     if let Some(sig_batch) = sig_batch {
@@ -557,18 +556,27 @@ fn apply_block_body(
     if let Some(section) = offsets.proposer_slashings() {
         proposer_reward += process_proposer_slashings(&mut *view, epoch, cfg, section)?;
     }
-    if let Some(section) = offsets.attester_slashings() {
+    if input.fork == BlockFork::Pq {
         proposer_reward +=
-            process_attester_slashings(&mut *view, epoch, cfg, section, &mut out.slashed)?;
+            pq_variant::process_attestations(cfg, view, &epoch, input, parent_slot, scratch, out)?;
+    } else {
+        if let Some(section) = offsets.attester_slashings() {
+            proposer_reward +=
+                process_attester_slashings(&mut *view, epoch, cfg, section, &mut out.slashed)?;
+        }
+        if let Some(section) = offsets.attestations() {
+            let parent_slot = since_gloas.then_some(parent_slot);
+            let attestations =
+                BlockAttestations::new(&view.slot, epoch, block_slot, parent_slot, input.shuffling);
+            proposer_reward += attestations.process_body(
+                view,
+                section,
+                proposer_index,
+                &mut out.votes,
+                scratch,
+            )?;
+        }
     }
-    if let Some(section) = offsets.attestations() {
-        let parent_slot = since_gloas.then_some(parent_slot);
-        let attestations =
-            BlockAttestations::new(&view.slot, epoch, block_slot, parent_slot, input.shuffling);
-        proposer_reward +=
-            attestations.process_body(view, section, proposer_index, &mut out.votes, scratch)?;
-    }
-
     if let Some(section) = offsets.voluntary_exits() {
         process_voluntary_exits(&mut *view, cfg, section)?;
     }

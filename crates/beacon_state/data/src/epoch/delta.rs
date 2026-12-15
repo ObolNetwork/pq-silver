@@ -8,6 +8,7 @@ use crate::{
     ForkName,
     gloas::{PTC_WINDOW_LEN, PtcCommittee},
     pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ,
+    pq_variant::StateTail,
     ring::{Reset, Slot as RingSlot},
     types::{Epoch, EpochState, Fork, Immutable, MIN_ATTESTATION_INCLUSION_DELAY, Slot, Version},
 };
@@ -17,6 +18,7 @@ pub(crate) struct EpochStateDelta {
     pub(super) state: EpochState,
     // [New in Gloas]
     pub(super) ptc_window: PtcWindow,
+    pub(super) pq_tail: StateTail,
     pub(super) increments: EffectiveIncrements,
 }
 
@@ -31,6 +33,7 @@ impl Reset for EpochStateDelta {
     fn reset_from(&mut self, other: &Self) {
         self.state = other.state;
         self.ptc_window.clone_from(&other.ptc_window);
+        self.pq_tail.clone_from(&other.pq_tail);
         self.increments.clone_from(&other.increments);
     }
 }
@@ -76,6 +79,10 @@ impl<'a> EpochReadView<'a> {
     }
 
     #[inline]
+    pub fn pq_tail(&self) -> &'a StateTail {
+        self.delta.map_or(&self.base.pq_tail, |d| &d.pq_tail)
+    }
+
     pub fn ptc_window(&self) -> &'a PtcWindow {
         self.delta.map_or(&self.base.ptc_window, |d| &d.ptc_window)
     }
@@ -151,6 +158,7 @@ impl<'a> EpochWriteView<'a> {
     pub(super) fn fresh(base: &'a EpochStateFinalized, mut fork: RingSlot<'a, EpochGroup>) -> Self {
         fork.state = base.state;
         fork.ptc_window.clone_from(&base.ptc_window);
+        fork.pq_tail.clone_from(&base.pq_tail);
         fork.increments.clone_from(&base.increments);
         Self { base, fork }
     }
@@ -172,6 +180,10 @@ impl<'a> EpochWriteView<'a> {
     }
 
     #[inline]
+    pub fn pq_tail_mut(&mut self) -> &mut StateTail {
+        &mut self.fork.pq_tail
+    }
+
     pub fn state_mut(&mut self) -> &mut EpochState {
         &mut self.fork.state
     }

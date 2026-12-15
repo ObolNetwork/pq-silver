@@ -1,5 +1,7 @@
+pub mod pq_variant;
+use pq_variant::PqConfig;
 use serde::{Deserialize, Deserializer, Serialize};
-use silver_preset::{PRESET_BASE, SLOTS_PER_EPOCH};
+use silver_preset::{PRESET_BASE, SLOTS_PER_EPOCH, pq_variant::MINIMAL_PQ_FORK_VERSION};
 use silver_ssz::{
     body_offsets::BodyFork,
     merkle::{B256, sha256},
@@ -221,17 +223,12 @@ pub struct SpecConfig {
     pub heze_fork_version: [u8; 4],
     #[serde(default = "unscheduled")]
     pub heze_fork_epoch: u64,
-    #[serde(default = "default_fork_version::<0xe0000000>", with = "hex_0x")]
+    #[serde(default = "pq_variant::fork_version", with = "hex_0x")]
     pub pq_fork_version: [u8; 4],
     #[serde(default = "unscheduled")]
     pub pq_fork_epoch: u64,
-    /// Caps the PQ committees of a slot. A devnet lowers it for larger
-    /// committees; at most `MAX_COMMITTEES_PER_SLOT_PQ`.
-    #[serde(default = "default_u64::<16>")]
-    pub x_max_committee_count_per_slot: u64,
-    /// A power of two, at most 16.
-    #[serde(default = "default_u64::<16>")]
-    pub attestation_subnet_count_pq: u64,
+    #[serde(flatten)]
+    pub pq: PqConfig,
     /// Per-epoch override on `max_blobs_per_block` (EIP-7892). Sorted by
     /// `epoch`; the active entry is the highest-epoch entry whose epoch
     /// <= the queried epoch. Empty ⇒ always fall back to the Electra
@@ -756,10 +753,9 @@ impl SpecConfig {
             gloas_fork_epoch: 143616,
             heze_fork_version: default_fork_version::<0x90000910>(),
             heze_fork_epoch: unscheduled(),
-            pq_fork_version: default_fork_version::<0xe0000000>(),
+            pq_fork_version: pq_variant::fork_version(),
             pq_fork_epoch: unscheduled(),
-            x_max_committee_count_per_slot: 16,
-            attestation_subnet_count_pq: 16,
+            pq: PqConfig::default(),
             blob_schedule: vec![
                 BlobParameters { epoch: 52480, max_blobs_per_block: 15 },
                 BlobParameters { epoch: 54016, max_blobs_per_block: 21 },
@@ -834,10 +830,9 @@ impl SpecConfig {
             gloas_fork_epoch: 353024,
             heze_fork_version: default_fork_version::<0x90000077>(),
             heze_fork_epoch: unscheduled(),
-            pq_fork_version: default_fork_version::<0xe0000000>(),
+            pq_fork_version: pq_variant::fork_version(),
             pq_fork_epoch: unscheduled(),
-            x_max_committee_count_per_slot: 16,
-            attestation_subnet_count_pq: 16,
+            pq: PqConfig::default(),
             blob_schedule: vec![
                 BlobParameters { epoch: 274176, max_blobs_per_block: 15 },
                 BlobParameters { epoch: 275712, max_blobs_per_block: 21 },
@@ -910,10 +905,9 @@ impl SpecConfig {
             gloas_fork_epoch: unscheduled(),
             heze_fork_version: default_fork_version::<0x08000000>(),
             heze_fork_epoch: unscheduled(),
-            pq_fork_version: default_fork_version::<0xe0000000>(),
+            pq_fork_version: pq_variant::fork_version(),
             pq_fork_epoch: unscheduled(),
-            x_max_committee_count_per_slot: 16,
-            attestation_subnet_count_pq: 16,
+            pq: PqConfig::default(),
             blob_schedule: default_blob_schedule(),
             gas_limit_schedule: Vec::new(),
             max_blobs_per_block_electra: 9,
@@ -989,7 +983,7 @@ impl SpecConfig {
             gloas_fork_epoch: unscheduled(),
             heze_fork_version: fork_version(0x08),
             heze_fork_epoch: unscheduled(),
-            pq_fork_version: [0xe0, 0x00, 0x00, 0x01],
+            pq_fork_version: MINIMAL_PQ_FORK_VERSION,
             pq_fork_epoch: unscheduled(),
             blob_schedule: Vec::new(),
             deposit_chain_id: 5,

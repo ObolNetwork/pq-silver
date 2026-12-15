@@ -33,6 +33,7 @@ mod genesis;
 mod network;
 mod pbs_config;
 mod peer_score_params;
+mod pq_variant;
 mod retention_config;
 mod syncing_config;
 mod trusted_peer;
@@ -1070,32 +1071,6 @@ mod tests {
         let err = chain.require_pq_from_genesis().unwrap_err();
         let text = format!("{err}");
         assert!(text.contains("PQ_FORK_EPOCH"), "error should name the key: {text}");
-    }
-
-    #[test]
-    fn committee_count_cap_must_fit_the_committee_bits() {
-        let mut chain = Config::mainnet().unwrap().chain().unwrap();
-        for (configured, accepted) in [(0, false), (1, true), (16, true), (17, false)] {
-            chain.spec.x_max_committee_count_per_slot = configured;
-            let checked = chain.require_committee_count_in_range();
-            assert_eq!(checked.is_ok(), accepted, "{configured}");
-            if let Err(err) = checked {
-                assert!(format!("{err}").contains("X_MAX_COMMITTEE_COUNT_PER_SLOT"));
-            }
-        }
-    }
-
-    #[test]
-    fn pq_subnet_count_must_be_a_power_of_two_within_the_attnets() {
-        let mut chain = Config::mainnet().unwrap().chain().unwrap();
-        for (configured, accepted) in [(0, false), (1, true), (2, true), (3, false), (32, false)] {
-            chain.spec.attestation_subnet_count_pq = configured;
-            let checked = chain.require_subnet_count_in_range();
-            assert_eq!(checked.is_ok(), accepted, "{configured}");
-            if let Err(err) = checked {
-                assert!(format!("{err}").contains("ATTESTATION_SUBNET_COUNT_PQ"));
-            }
-        }
     }
 
     #[test]

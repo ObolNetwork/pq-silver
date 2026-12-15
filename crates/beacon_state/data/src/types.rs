@@ -241,7 +241,7 @@ pub struct Immutable {
     pub heze_fork_version: Version,
     pub pq_fork_version: Version,
     pub pq_fork_epoch: Epoch,
-    pub x_max_committee_count_per_slot: usize,
+    pub pq_committee_limit: usize,
 }
 
 impl Default for Immutable {
@@ -257,7 +257,7 @@ impl Default for Immutable {
             heze_fork_version: HEZE_FORK_VERSION,
             pq_fork_version: PQ_FORK_VERSION,
             pq_fork_epoch: FAR_FUTURE_EPOCH,
-            x_max_committee_count_per_slot: MAX_COMMITTEES_PER_SLOT_PQ,
+            pq_committee_limit: MAX_COMMITTEES_PER_SLOT_PQ,
         }
     }
 }
@@ -290,7 +290,7 @@ impl Immutable {
         if epoch < self.pq_fork_epoch {
             return CommitteeCount::Capped(MAX_COMMITTEES_PER_SLOT as u64);
         }
-        CommitteeCount::Capped(self.x_max_committee_count_per_slot as u64)
+        CommitteeCount::Capped(self.pq_committee_limit as u64)
     }
 }
 

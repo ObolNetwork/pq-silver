@@ -1,9 +1,15 @@
 use super::ExecutionRequestsPqView;
 use crate::{
-    merkle::{B256, FixedContainer, ZERO_HASH, hash_concat, merkleize_padded, mix_in_length},
+    merkle::{
+        B256, FixedContainer, ZERO_HASH, hash_concat, hash_fixed_bytes, merkleize_padded,
+        mix_in_length,
+    },
     progressive::active_fields,
     ssz_hash_gloas::RequestCountOutOfBounds,
-    ssz_view::VoluntaryExitRequestView,
+    ssz_view::{
+        BUILDER_PREREGISTRATION_REQUEST_SIZE, VALIDATOR_PREREGISTRATION_REQUEST_SIZE,
+        VOLUNTARY_EXIT_REQUEST_SIZE, VoluntaryExitRequestView, XMSS_PUBKEY_SIZE,
+    },
 };
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
@@ -48,14 +54,14 @@ fn execution_requests<const N: usize>(lists: [Vec<u8>; N]) -> Vec<u8> {
 #[test]
 fn active_fields_clear_gaps() {
     assert_eq!(active_fields(4, &[2])[..2], [0b1011, 0]);
-    assert_eq!(active_fields(10, &[5, 6])[..2], [0b1001_1111, 0b11]);
-    assert_eq!(active_fields(14, &[7, 8, 9, 11])[..2], [0b0111_1111, 0b0011_0100]);
+    assert_eq!(active_fields(10, &[])[..2], [0xff, 0b11]);
+    assert_eq!(active_fields(13, &[1, 6, 7, 8, 9, 11])[..2], [0b0011_1101, 0b0001_0100]);
 }
 
 #[test]
 fn execution_requests_include_registrations() {
-    let exit_requests = pattern(64, 15);
-    let validator_preregistrations = pattern(96, 16);
+    let exit_requests = pattern(2 * VOLUNTARY_EXIT_REQUEST_SIZE, 15);
+    let validator_preregistrations = pattern(VALIDATOR_PREREGISTRATION_REQUEST_SIZE, 16);
     let mut lists: [Vec<u8>; 10] = Default::default();
     lists[7] = validator_preregistrations.clone();
     lists[9] = exit_requests.clone();
@@ -66,16 +72,14 @@ fn execution_requests_include_registrations() {
     assert_eq!(ExecutionRequestsPqView::sections(&requests)[9], exit_requests);
 
     let empty_list = mix_in_length(&ZERO_HASH, 0);
-    let exit_roots: Vec<B256> =
-        exit_requests.chunks(32).map(VoluntaryExitRequestView::hash_tree_root).collect();
-    let vp_root = merkleize_padded(
-        &[
-            validator_preregistrations[..32].try_into().unwrap(),
-            validator_preregistrations[32..64].try_into().unwrap(),
-            validator_preregistrations[64..].try_into().unwrap(),
-        ],
-        4,
-    );
+    let exit_roots: Vec<B256> = exit_requests
+        .chunks(VOLUNTARY_EXIT_REQUEST_SIZE)
+        .map(VoluntaryExitRequestView::hash_tree_root)
+        .collect();
+    let (pubkey, rest) = validator_preregistrations.split_at(XMSS_PUBKEY_SIZE);
+    let (credentials, root) = rest.split_first_chunk().unwrap();
+    let vp_root =
+        merkleize_padded(&[hash_fixed_bytes(pubkey), *credentials, hash_fixed_bytes(root)], 4);
     let expected = progressive_container_ref(10, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], &[
         empty_list,
         empty_list,
@@ -91,14 +95,14 @@ fn execution_requests_include_registrations() {
     assert_eq!(ExecutionRequestsPqView::hash_tree_root(&requests), expected);
 
     let mut lists: [Vec<u8>; 10] = Default::default();
-    lists[8] = pattern(5 * 64, 17);
+    lists[8] = pattern(5 * BUILDER_PREREGISTRATION_REQUEST_SIZE, 17);
     assert_eq!(
         ExecutionRequestsPqView::check_counts(&execution_requests(lists)),
         Err(RequestCountOutOfBounds { kind: "builder_preregistration", count: 5, max: 4 }),
     );
 
     let mut lists: [Vec<u8>; 10] = Default::default();
-    lists[9] = pattern(33, 18);
+    lists[9] = pattern(VOLUNTARY_EXIT_REQUEST_SIZE + 1, 18);
     assert!(!ExecutionRequestsPqView::check_canonical(&execution_requests(lists)));
 }
 
@@ -110,7 +114,7 @@ fn pre_fork_root_commits_to_the_seven_heze_lists() {
     let mut lists: [Vec<u8>; 10] = Default::default();
     lists[5] = pattern(VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, 11);
     let heze = execution_requests::<7>(std::array::from_fn(|i| lists[i].clone()));
-    lists[9] = pattern(32, 12);
+    lists[9] = pattern(VOLUNTARY_EXIT_REQUEST_SIZE, 12);
     let pq = execution_requests(lists);
     assert_eq!(
         ExecutionRequestsPqView::compute_pre_fork_execution_requests_root(&pq),

@@ -1,6 +1,6 @@
 use silver_beacon_state_data::{
     BUILDER_INDEX_SELF_BUILD, EpochState, FinalizedValidators, Fork, HashFormat, ValidatorsGroup,
-    pq::PQ_FORK_VERSION, xmss::SignatureCheck,
+    pq::PQ_FORK_VERSION, pq_variant::test_signing::SecretKey, xmss::SignatureCheck,
 };
 use silver_common::{
     ClObjectKind, ForkName, GossipDomain, compute_subnet_for_attestation,
@@ -9,10 +9,9 @@ use silver_common::{
         BEACON_BLOCK_HEADER_SIZE, EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_FIXED_GLOAS,
         PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PROPOSER_PREFERENCES_SIZE, PROPOSER_SLASHING_PQ_SIZE,
         SIGNED_BEACON_BLOCK_HEADER_PQ_SIZE, SIGNED_PQ_FIXED, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
-        SINGLE_ATT_PQ_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey,
+        SINGLE_ATT_PQ_SIZE, VRF_NODE_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey,
     },
 };
-use silver_crypto_simd::xmss::SecretKey;
 use silver_slashing::Selection;
 use silver_ssz::ssz_view::SingleAttestationPqView;
 
@@ -32,7 +31,7 @@ fn pq_spec() -> SpecConfig {
 fn xmss_validator(pubkey: &XMSSPubkey) -> Vec<u8> {
     let mut record = Vec::new();
     record.extend_from_slice(pubkey);
-    record.extend_from_slice(&[0; 32 + 32]);
+    record.extend_from_slice(&[0; VRF_NODE_SIZE + 32]);
     record.extend_from_slice(&MAX_EFFECTIVE_BALANCE.to_le_bytes());
     record.push(0);
     for epoch in [0, 0, u64::MAX, u64::MAX] {
