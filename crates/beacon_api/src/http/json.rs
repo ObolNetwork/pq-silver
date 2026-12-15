@@ -15,15 +15,16 @@ use silver_common::{
         AttestationView, BEACON_BLOCK_FIXED, BEACON_BLOCK_HEADER_SIZE, BYTES_PER_BLOB,
         BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF, BeaconBlockBodyPqView,
         BeaconBlockHeaderView, BuilderDepositRequestView, BuilderExitRequestView,
-        BuilderPreregistrationRequestView, ConsolidationRequestView, DEPOSIT_SIZE, DepositDataView,
-        DepositRequestView, DepositView, ETH1_DATA_SIZE, EXECUTION_PAYLOAD_ENVELOPE_MIN,
-        Eth1DataView, ExecutionPayloadBidView, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
+        BuilderPqRegistrationRequestView, BuilderPreregistrationRequestView,
+        ConsolidationRequestView, DepositRequestView, EXECUTION_PAYLOAD_ENVELOPE_MIN,
+        ExecutionPayloadBidView, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
         IndexedAttestationView, PAYLOAD_ATTESTATION_DATA_SIZE, PROPOSER_SLASHING_PQ_SIZE,
         PayloadAttestationDataView, ProposerPreferencesView, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
         SINGLE_ATT_PQ_SIZE, SignedBeaconBlockPqView, SignedExecutionPayloadBidPqView,
         SignedExecutionPayloadEnvelopePqView, SignedProposerPreferencesPqView,
-        SingleAttestationPqView, ValidatorPreregistrationRequestView, VoluntaryExitRequestView,
-        WITHDRAWAL_SIZE, WithdrawalRequestView, WithdrawalView, XMSSSignature, variable_list_items,
+        SingleAttestationPqView, ValidatorPqRegistrationRequestView,
+        ValidatorPreregistrationRequestView, VoluntaryExitRequestView, WITHDRAWAL_SIZE,
+        WithdrawalRequestView, WithdrawalView, XMSSSignature, variable_list_items,
     },
 };
 
@@ -856,8 +857,6 @@ impl Json<'_> {
         self.begin_object();
         self.key("randao_reveal");
         self.hex_items::<32>(BeaconBlockBodyPqView::randao_reveal(body));
-        self.key("eth1_data");
-        self.eth1_data(BeaconBlockBodyPqView::eth1_data(body));
         self.key("graffiti");
         self.hex(BeaconBlockBodyPqView::graffiti(body));
         self.key("proposer_slashings");
@@ -872,12 +871,6 @@ impl Json<'_> {
         self.key("attestations");
         self.begin_array();
         self.end_array();
-        self.key("deposits");
-        self.begin_array();
-        for deposit in BeaconBlockBodyPqView::deposits(body).as_chunks().0 {
-            self.deposit(deposit);
-        }
-        self.end_array();
         self.key("signed_execution_payload_bid");
         self.signed_execution_payload_bid_pq(BeaconBlockBodyPqView::signed_execution_payload_bid(
             body,
@@ -886,36 +879,6 @@ impl Json<'_> {
         self.execution_requests_pq(BeaconBlockBodyPqView::parent_execution_requests(body));
         self.key("proof");
         self.hex(BeaconBlockBodyPqView::proof(body));
-        self.end_object();
-    }
-
-    fn eth1_data(&mut self, ssz: &[u8; ETH1_DATA_SIZE]) {
-        self.begin_object();
-        self.key("deposit_root");
-        self.hex(Eth1DataView::deposit_root(ssz));
-        self.key("deposit_count");
-        self.quoted_u64(Eth1DataView::deposit_count(ssz));
-        self.key("block_hash");
-        self.hex(Eth1DataView::block_hash(ssz));
-        self.end_object();
-    }
-
-    fn deposit(&mut self, ssz: &[u8; DEPOSIT_SIZE]) {
-        let data = DepositView::data(ssz);
-        self.begin_object();
-        self.key("proof");
-        self.hex_items::<32>(DepositView::proof(ssz));
-        self.key("data");
-        self.begin_object();
-        self.key("pubkey");
-        self.hex(DepositDataView::pubkey(data));
-        self.key("withdrawal_credentials");
-        self.hex(DepositDataView::withdrawal_credentials(data));
-        self.key("amount");
-        self.quoted_u64(DepositDataView::amount(data));
-        self.key("signature");
-        self.hex(DepositDataView::signature(data));
-        self.end_object();
         self.end_object();
     }
 
@@ -1014,6 +977,8 @@ impl Json<'_> {
             consolidations,
             builder_deposits,
             builder_exits,
+            validator_registrations,
+            builder_registrations,
             validator_preregistrations,
             builder_preregistrations,
             voluntary_exits,
@@ -1060,6 +1025,30 @@ impl Json<'_> {
         self.objects(builder_exits, |json, request| {
             json.field_hex("source_address", BuilderExitRequestView::source_address(request));
             json.field_hex("pubkey", BuilderExitRequestView::pubkey(request));
+        });
+        self.key("validator_pq_registrations");
+        self.objects(validator_registrations, |json, request| {
+            json.field_hex(
+                "source_address",
+                ValidatorPqRegistrationRequestView::source_address(request),
+            );
+            json.field_hex(
+                "validator_pubkey",
+                ValidatorPqRegistrationRequestView::validator_pubkey(request),
+            );
+            json.field_hex("pq_data", ValidatorPqRegistrationRequestView::pq_data(request));
+        });
+        self.key("builder_pq_registrations");
+        self.objects(builder_registrations, |json, request| {
+            json.field_hex(
+                "source_address",
+                BuilderPqRegistrationRequestView::source_address(request),
+            );
+            json.field_hex(
+                "builder_pubkey",
+                BuilderPqRegistrationRequestView::builder_pubkey(request),
+            );
+            json.field_hex("pq_data", BuilderPqRegistrationRequestView::pq_data(request));
         });
         self.key("validator_preregistrations");
         self.objects(validator_preregistrations, |json, request| {
@@ -1661,12 +1650,10 @@ mod tests {
             keys(&data["block"]["body"]),
             sorted(&[
                 "randao_reveal",
-                "eth1_data",
                 "graffiti",
                 "proposer_slashings",
                 "attester_slashings",
                 "attestations",
-                "deposits",
                 "signed_execution_payload_bid",
                 "parent_execution_requests",
                 "proof",
@@ -1681,7 +1668,7 @@ mod tests {
         assert_eq!(payload["slot_number"], "9");
         assert_eq!(payload["base_fee_per_gas"], "0");
         assert_eq!(keys(payload).len(), 19);
-        assert_eq!(keys(&envelope["execution_requests"]).len(), 8);
+        assert_eq!(keys(&envelope["execution_requests"]).len(), 10);
         assert_eq!(envelope["beacon_block_root"], format!("0x{}", "03".repeat(32)));
         assert_eq!(data["kzg_proofs"].as_array().unwrap().len(), 128);
         assert_eq!(data["blobs"][0], format!("0x{}", "55".repeat(BYTES_PER_BLOB)));

@@ -72,14 +72,13 @@ pub enum ForkName {
     Fulu,
     Gloas,
     Heze,
-    Eip8483,
     Pq,
 }
 
 impl ForkName {
     /// Activation order: every cascade over the fork table walks it from the
     /// end, and the beacon-API fork schedule is served in this order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 10] = [
         Self::Phase0,
         Self::Altair,
         Self::Bellatrix,
@@ -89,7 +88,6 @@ impl ForkName {
         Self::Fulu,
         Self::Gloas,
         Self::Heze,
-        Self::Eip8483,
         Self::Pq,
     ];
 
@@ -107,7 +105,6 @@ impl ForkName {
             Self::Fulu => "fulu",
             Self::Gloas => "gloas",
             Self::Heze => "heze",
-            Self::Eip8483 => "eip8483",
             Self::Pq => "pq",
         }
     }
@@ -131,7 +128,7 @@ impl From<ForkName> for BodyFork {
         match fork {
             ForkName::Pq => Self::Pq,
             ForkName::Heze => Self::Heze,
-            ForkName::Gloas | ForkName::Eip8483 => Self::Gloas,
+            ForkName::Gloas => Self::Gloas,
             _ => Self::Fulu,
         }
     }
@@ -224,10 +221,6 @@ pub struct SpecConfig {
     pub heze_fork_version: [u8; 4],
     #[serde(default = "unscheduled")]
     pub heze_fork_epoch: u64,
-    #[serde(default = "default_fork_version::<0xe8483000>", with = "hex_0x")]
-    pub eip8483_fork_version: [u8; 4],
-    #[serde(default = "unscheduled")]
-    pub eip8483_fork_epoch: u64,
     #[serde(default = "default_fork_version::<0xe0000000>", with = "hex_0x")]
     pub pq_fork_version: [u8; 4],
     #[serde(default = "unscheduled")]
@@ -521,8 +514,6 @@ impl SpecConfig {
     pub fn fork_at(&self, epoch: u64) -> ForkName {
         if epoch >= self.pq_fork_epoch {
             ForkName::Pq
-        } else if epoch >= self.eip8483_fork_epoch {
-            ForkName::Eip8483
         } else if epoch >= self.heze_fork_epoch {
             ForkName::Heze
         } else if epoch >= self.gloas_fork_epoch {
@@ -565,7 +556,6 @@ impl SpecConfig {
             ForkName::Fulu => self.fulu_fork_version,
             ForkName::Gloas => self.gloas_fork_version,
             ForkName::Heze => self.heze_fork_version,
-            ForkName::Eip8483 => self.eip8483_fork_version,
             ForkName::Pq => self.pq_fork_version,
         }
     }
@@ -582,7 +572,6 @@ impl SpecConfig {
             ForkName::Fulu => self.fulu_fork_epoch,
             ForkName::Gloas => self.gloas_fork_epoch,
             ForkName::Heze => self.heze_fork_epoch,
-            ForkName::Eip8483 => self.eip8483_fork_epoch,
             ForkName::Pq => self.pq_fork_epoch,
         }
     }
@@ -653,14 +642,12 @@ impl SpecConfig {
     /// mean "this fork or later", which only holds when this is `None`. Earlier
     /// forks are not checked: silver runs from Fulu.
     ///
-    /// An unscheduled Heze or EIP-8483 is left out: a network may go from Gloas
+    /// An unscheduled Heze is left out: a network may go from Gloas
     /// to PQ directly, and an unscheduled Heze keeps Gloas' behaviour.
     pub fn misordered_forks(&self) -> Option<(ForkName, ForkName)> {
         let mut previous: Option<ForkName> = None;
         for &fork in ForkName::ALL.iter().filter(|&&fork| fork >= ForkName::Fulu) {
-            if matches!(fork, ForkName::Heze | ForkName::Eip8483) &&
-                self.fork_epoch(fork) == unscheduled()
-            {
+            if matches!(fork, ForkName::Heze) && self.fork_epoch(fork) == unscheduled() {
                 continue;
             }
             if let Some(previous) = previous &&
@@ -769,8 +756,6 @@ impl SpecConfig {
             gloas_fork_epoch: 143616,
             heze_fork_version: default_fork_version::<0x90000910>(),
             heze_fork_epoch: unscheduled(),
-            eip8483_fork_version: default_fork_version::<0xe8483000>(),
-            eip8483_fork_epoch: unscheduled(),
             pq_fork_version: default_fork_version::<0xe0000000>(),
             pq_fork_epoch: unscheduled(),
             x_max_committee_count_per_slot: 16,
@@ -849,8 +834,6 @@ impl SpecConfig {
             gloas_fork_epoch: 353024,
             heze_fork_version: default_fork_version::<0x90000077>(),
             heze_fork_epoch: unscheduled(),
-            eip8483_fork_version: default_fork_version::<0xe8483000>(),
-            eip8483_fork_epoch: unscheduled(),
             pq_fork_version: default_fork_version::<0xe0000000>(),
             pq_fork_epoch: unscheduled(),
             x_max_committee_count_per_slot: 16,
@@ -927,8 +910,6 @@ impl SpecConfig {
             gloas_fork_epoch: unscheduled(),
             heze_fork_version: default_fork_version::<0x08000000>(),
             heze_fork_epoch: unscheduled(),
-            eip8483_fork_version: default_fork_version::<0xe8483000>(),
-            eip8483_fork_epoch: unscheduled(),
             pq_fork_version: default_fork_version::<0xe0000000>(),
             pq_fork_epoch: unscheduled(),
             x_max_committee_count_per_slot: 16,
@@ -1008,8 +989,6 @@ impl SpecConfig {
             gloas_fork_epoch: unscheduled(),
             heze_fork_version: fork_version(0x08),
             heze_fork_epoch: unscheduled(),
-            eip8483_fork_version: [0xe8, 0x48, 0x30, 0x01],
-            eip8483_fork_epoch: unscheduled(),
             pq_fork_version: [0xe0, 0x00, 0x00, 0x01],
             pq_fork_epoch: unscheduled(),
             blob_schedule: Vec::new(),
@@ -1263,7 +1242,6 @@ mod tests {
             spec.fulu_fork_version,
             spec.gloas_fork_version,
             spec.heze_fork_version,
-            spec.eip8483_fork_version,
             spec.pq_fork_version,
         ]);
         assert_eq!(ForkName::ALL.map(|fork| spec.fork_epoch(fork)), [
@@ -1274,7 +1252,6 @@ mod tests {
             spec.deneb_fork_epoch,
             spec.electra_fork_epoch,
             spec.fulu_fork_epoch,
-            u64::MAX,
             u64::MAX,
             u64::MAX,
             u64::MAX,
@@ -1289,9 +1266,9 @@ mod tests {
         assert_eq!(pq_without_gloas.misordered_forks(), Some((ForkName::Gloas, ForkName::Pq)));
         let pq_from_gloas =
             SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..pq_without_gloas.clone() };
-        assert_eq!(pq_from_gloas.misordered_forks(), None, "EIP-8483 is not scheduled");
-        let eip8483_after_pq = SpecConfig { eip8483_fork_epoch: 1, ..pq_from_gloas };
-        assert_eq!(eip8483_after_pq.misordered_forks(), Some((ForkName::Eip8483, ForkName::Pq)));
+        assert_eq!(pq_from_gloas.misordered_forks(), None);
+        let heze_after_pq = SpecConfig { heze_fork_epoch: 1, ..pq_from_gloas };
+        assert_eq!(heze_after_pq.misordered_forks(), Some((ForkName::Heze, ForkName::Pq)));
         let fulu_without_deneb = SpecConfig { fulu_fork_epoch: 0, ..SpecConfig::mainnet() };
         assert_eq!(fulu_without_deneb.misordered_forks(), None);
     }
@@ -1344,19 +1321,19 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_eip8483_has_its_own_digest_before_pq() {
+    fn scheduled_heze_has_its_own_digest_before_pq() {
         let spec = SpecConfig {
             gloas_fork_epoch: 500_000,
-            eip8483_fork_epoch: 500_010,
+            heze_fork_epoch: 500_010,
             pq_fork_epoch: 500_020,
             ..SpecConfig::mainnet()
         };
         assert_eq!(spec.fork_at(500_009), ForkName::Gloas);
-        assert_eq!(spec.fork_at(500_010), ForkName::Eip8483);
-        assert_eq!(spec.body_fork_at_slot(500_010 * SLOTS_PER_EPOCH), BodyFork::Gloas);
+        assert_eq!(spec.fork_at(500_010), ForkName::Heze);
+        assert_eq!(spec.body_fork_at_slot(500_010 * SLOTS_PER_EPOCH), BodyFork::Heze);
         assert_eq!(spec.body_fork_at_slot(500_020 * SLOTS_PER_EPOCH), BodyFork::Pq);
         assert_eq!(spec.fork_at(500_020), ForkName::Pq);
-        assert_eq!(spec.next_fork(500_009), ([0xe8, 0x48, 0x30, 0], 500_010));
+        assert_eq!(spec.next_fork(500_009), (spec.heze_fork_version, 500_010));
         let digest = spec.fork_digest_at(500_010, &MAINNET_GVR);
         assert_ne!(digest, spec.fork_digest_at(500_009, &MAINNET_GVR));
         assert_ne!(digest, spec.fork_digest_at(500_020, &MAINNET_GVR));
@@ -1387,7 +1364,6 @@ mod tests {
             "fulu",
             "gloas",
             "heze",
-            "eip8483",
             "pq",
         ]);
     }

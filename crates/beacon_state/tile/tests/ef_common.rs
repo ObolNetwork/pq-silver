@@ -12,12 +12,22 @@ use silver_beacon_state_data::{
     B256, EPOCHS_PER_HISTORICAL_VECTOR, EPOCHS_PER_SLASHINGS_VECTOR, EpochGroup, EpochView,
     LongtailGroup, SpecConfig, StateId, StateWriterView,
 };
-use silver_common::{NodeId, TCacheId};
+use silver_common::{ForkName, NodeId, TCacheId};
 
 #[path = "support/loaded_state.rs"]
 mod loaded_state;
 #[allow(unused_imports)]
 pub use loaded_state::{LoadedState, load_state, load_state_gloas, loader_for, snappy_decode};
+
+/// The PQ EF config: mainnet preset with Gloas and PQ active from genesis.
+pub fn pq_config() -> SpecConfig {
+    SpecConfig {
+        gloas_fork_epoch: 0,
+        heze_fork_epoch: 0,
+        pq_fork_epoch: 0,
+        ..SpecConfig::reference()
+    }
+}
 
 impl LoadedState {
     /// The loaded state's working slot number (resolved through the slot
@@ -465,8 +475,13 @@ pub fn ef_tile(state: silver_beacon_state_data::BeaconState) -> BeaconStateTile 
     if state.is_finalized_post_gloas() {
         spec.gloas_fork_epoch = 0;
     }
-    if state.finalized_fork().since_heze() {
-        spec.heze_fork_epoch = 0;
+    match state.finalized_fork() {
+        ForkName::Pq => {
+            spec.heze_fork_epoch = 0;
+            spec.pq_fork_epoch = 0;
+        }
+        ForkName::Heze => spec.heze_fork_epoch = 0,
+        _ => {}
     }
     ef_tile_with_spec(state, spec)
 }

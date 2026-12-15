@@ -5,8 +5,8 @@ use std::{fs, path::Path};
 mod ef_common;
 
 use ef_common::{
-    LoadedState, compare_states, iter_test_cases, load_state, loader_for, preset_tests_dir,
-    snappy_decode,
+    LoadedState, compare_states, iter_test_cases, load_state, loader_for, pq_config,
+    preset_tests_dir, snappy_decode,
 };
 use silver_beacon_state::{
     error::ExecutionPayloadBidError,
@@ -46,6 +46,7 @@ fn fork_cfg(fork: &str) -> SpecConfig {
     match fork {
         "fulu" => {}
         "gloas" => cfg.gloas_fork_epoch = 0,
+        "pq" => return pq_config(),
         "heze" => {
             cfg.gloas_fork_epoch = 0;
             cfg.heze_fork_epoch = 0;
@@ -59,6 +60,7 @@ fn body_fork(fork: &str) -> BodyFork {
     match fork {
         "gloas" => BodyFork::Gloas,
         "heze" => BodyFork::Heze,
+        "pq" => BodyFork::Pq,
         _ => panic!("no body layout for {fork}"),
     }
 }
@@ -745,7 +747,13 @@ fn parent_execution_payload(fork: &str) {
         if body_off > op.len() {
             return false;
         }
-        let Ok(body) = BodyOffsets::new(&op[body_off..], body_fork(fork)) else {
+        let bytes = &op[body_off..];
+        let layout = body_fork(fork);
+        let body = match layout {
+            BodyFork::Pq => BodyOffsets::validated(bytes, layout),
+            _ => BodyOffsets::new(bytes, layout),
+        };
+        let Ok(body) = body else {
             return false;
         };
         s.with_view_and_epoch(|view, e| {
@@ -855,4 +863,137 @@ fn block_header(fork: &str, body_fork: BodyFork) {
             stf::process_block_header(view, e, &header, block_root).is_ok()
         })
     });
+}
+
+fn pq_handler(
+    handler_name: &str,
+    operation_file: &str,
+    detects_reject: bool,
+    run: impl Fn(&mut LoadedState, &[u8]) -> bool,
+) {
+    operations_handler_fork("pq", handler_name, operation_file, detects_reject, run);
+}
+
+#[test]
+fn pq_block_header() {
+    block_header("pq", BodyFork::Pq);
+}
+
+#[test]
+fn pq_builder_deposit_request() {
+    builder_deposit_request("pq");
+}
+
+#[test]
+fn pq_builder_exit_request() {
+    builder_exit_request("pq");
+}
+
+#[test]
+fn pq_consolidation_request() {
+    let cfg = pq_config();
+    pq_handler("consolidation_request", "consolidation_request", false, move |s, op| {
+        s.with_view(|view| stf::process_consolidation_requests(view, &cfg, op));
+        true
+    });
+}
+
+#[test]
+fn pq_deposit_request() {
+    pq_handler("deposit_request", "deposit_request", false, |s, op| {
+        s.with_view(|view| stf::process_deposit_requests(view, op));
+        true
+    });
+}
+
+#[test]
+fn pq_execution_payload_bid() {
+    let cfg = pq_config();
+    pq_handler("execution_payload_bid", "execution_payload_bid", true, move |s, op| {
+        s.with_view_and_epoch(|view, e| {
+            stf::process_execution_payload_bid(view, e, &cfg, op).is_ok()
+        })
+    });
+}
+
+#[test]
+fn pq_parent_execution_payload() {
+    parent_execution_payload("pq");
+}
+
+#[test]
+fn pq_proposer_slashing() {
+    let cfg = pq_config();
+    pq_handler("proposer_slashing", "proposer_slashing", true, move |s, op| {
+        let sid = s.state_id;
+        {
+            let (p, eg, _) = s.view();
+            let ev = eg.view_opt(sid.epoch_idx);
+            let validators = p.validators.reader();
+            if stf::verify_proposer_slashing_signatures_pq(p.imm, &ev, &validators, op).is_err() {
+                return false;
+            }
+        }
+        s.with_view_and_epoch(|view, e| stf::process_proposer_slashings(view, *e, &cfg, op).is_ok())
+    });
+}
+
+#[test]
+fn pq_randao() {
+    pq_handler("randao", "body", true, |s, body| {
+        let slot = s.slot();
+        s.with_view_and_epoch(|view, e| {
+            let proposer_index = e.proposer_at((slot % SLOTS_PER_EPOCH) as usize).unwrap() as u32;
+            stf::process_randao_pq(view, body, proposer_index, slot).is_ok()
+        })
+    });
+}
+
+#[test]
+fn pq_validator_preregistration_request() {
+    pq_handler(
+        "validator_preregistration_request",
+        "validator_preregistration_request",
+        false,
+        |s, op| {
+            s.with_view(|view| stf::process_validator_preregistration_requests(view, op));
+            true
+        },
+    );
+}
+
+#[test]
+fn pq_builder_preregistration_request() {
+    pq_handler(
+        "builder_preregistration_request",
+        "builder_preregistration_request",
+        false,
+        |s, op| {
+            s.with_view(|view| stf::process_builder_preregistration_requests(view, op));
+            true
+        },
+    );
+}
+
+#[test]
+fn pq_voluntary_exit_request() {
+    let cfg = pq_config();
+    pq_handler("voluntary_exit_request", "voluntary_exit_request", false, move |s, op| {
+        s.with_view(|view| stf::process_voluntary_exit_requests(view, &cfg, op));
+        true
+    });
+}
+
+#[test]
+fn pq_withdrawal_request() {
+    let cfg = pq_config();
+    pq_handler("withdrawal_request", "withdrawal_request", false, move |s, op| {
+        s.with_view(|view| stf::process_withdrawal_requests(view, &cfg, op));
+        true
+    });
+}
+
+#[test]
+fn pq_withdrawals() {
+    withdrawals("pq");
 }

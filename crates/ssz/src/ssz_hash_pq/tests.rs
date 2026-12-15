@@ -34,8 +34,7 @@ fn progressive_container_ref(width: usize, active: &[usize], roots: &[B256]) -> 
     hash_concat(&merkleize_progressive_ref(&chunks, 1), &mask)
 }
 
-/// `ByteList[2**20]` root with a 2**15-chunk tree.
-fn execution_requests(lists: [Vec<u8>; 8]) -> Vec<u8> {
+fn execution_requests<const N: usize>(lists: [Vec<u8>; N]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut offset = 4 * lists.len();
     for list in &lists {
@@ -54,17 +53,17 @@ fn active_fields_clear_gaps() {
 }
 
 #[test]
-fn execution_requests_skip_registration_slots() {
+fn execution_requests_include_registrations() {
     let exit_requests = pattern(64, 15);
     let validator_preregistrations = pattern(96, 16);
-    let mut lists: [Vec<u8>; 8] = Default::default();
-    lists[5] = validator_preregistrations.clone();
-    lists[7] = exit_requests.clone();
+    let mut lists: [Vec<u8>; 10] = Default::default();
+    lists[7] = validator_preregistrations.clone();
+    lists[9] = exit_requests.clone();
     let requests = execution_requests(lists);
 
     assert!(ExecutionRequestsPqView::check_canonical(&requests));
     assert_eq!(ExecutionRequestsPqView::check_counts(&requests), Ok(()));
-    assert_eq!(ExecutionRequestsPqView::sections(&requests)[7], exit_requests);
+    assert_eq!(ExecutionRequestsPqView::sections(&requests)[9], exit_requests);
 
     let empty_list = mix_in_length(&ZERO_HASH, 0);
     let exit_roots: Vec<B256> =
@@ -77,7 +76,9 @@ fn execution_requests_skip_registration_slots() {
         ],
         4,
     );
-    let expected = progressive_container_ref(10, &[0, 1, 2, 3, 4, 7, 8, 9], &[
+    let expected = progressive_container_ref(10, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], &[
+        empty_list,
+        empty_list,
         empty_list,
         empty_list,
         empty_list,
@@ -89,14 +90,30 @@ fn execution_requests_skip_registration_slots() {
     ]);
     assert_eq!(ExecutionRequestsPqView::hash_tree_root(&requests), expected);
 
-    let mut lists: [Vec<u8>; 8] = Default::default();
-    lists[6] = pattern(5 * 64, 17);
+    let mut lists: [Vec<u8>; 10] = Default::default();
+    lists[8] = pattern(5 * 64, 17);
     assert_eq!(
         ExecutionRequestsPqView::check_counts(&execution_requests(lists)),
         Err(RequestCountOutOfBounds { kind: "builder_preregistration", count: 5, max: 4 }),
     );
 
-    let mut lists: [Vec<u8>; 8] = Default::default();
-    lists[7] = pattern(33, 18);
+    let mut lists: [Vec<u8>; 10] = Default::default();
+    lists[9] = pattern(33, 18);
     assert!(!ExecutionRequestsPqView::check_canonical(&execution_requests(lists)));
+}
+
+#[test]
+fn pre_fork_root_commits_to_the_seven_heze_lists() {
+    use crate::{
+        ssz_hash_gloas::ExecutionRequestsView, ssz_view::VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
+    };
+    let mut lists: [Vec<u8>; 10] = Default::default();
+    lists[5] = pattern(VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, 11);
+    let heze = execution_requests::<7>(std::array::from_fn(|i| lists[i].clone()));
+    lists[9] = pattern(32, 12);
+    let pq = execution_requests(lists);
+    assert_eq!(
+        ExecutionRequestsPqView::compute_pre_fork_execution_requests_root(&pq),
+        ExecutionRequestsView::hash_tree_root(&heze)
+    );
 }

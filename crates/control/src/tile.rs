@@ -775,7 +775,7 @@ impl Tile<SilverSpine> for Controller {
                     self.slashing_protection.on_status(wall_slot, synced);
                     latest_status_event = Some((ssz, latest_block_slot, wall_slot));
                 }
-                BeaconStateEvent::LocalGossipVerdict { hash, result, block_root } => {
+                BeaconStateEvent::LocalGossipVerdict { hash, result, block_root, .. } => {
                     self.local_gossip.complete(hash, result, block_root, producers)
                 }
                 // PM keeps the reject for peer eviction (Status backing a

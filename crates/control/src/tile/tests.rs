@@ -7,7 +7,7 @@ use silver_common::{
     LocalGossipResult, MessageId, Nanos, NewGossipMsg, P2pStreamId, PayloadResolution,
     PeerConnectionId, PeerId, RpcOffence, RpcSeverity, SlashingKind, SszCache, StreamProtocol,
     TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer, TReadMode, TileId,
-    routes,
+    VerdictStanding, routes,
     ssz_view::{
         PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PAYLOAD_ATTESTATION_MESSAGE_SIZE,
         PROPOSER_SLASHING_SIZE, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
@@ -255,6 +255,7 @@ fn local_submission(
         capture.observer.produce(BeaconStateEvent::LocalGossipVerdict {
             hash: msg.msg_hash,
             result,
+            standing: VerdictStanding::Final,
             block_root: None,
         });
         capture.crank();
@@ -844,6 +845,7 @@ fn local_execution_envelope_is_copied_into_gossip_and_waits_for_validation() {
     capture.observer.produce(BeaconStateEvent::LocalGossipVerdict {
         hash: message.msg_hash,
         result: Ok(()),
+        standing: VerdictStanding::Final,
         block_root: None,
     });
     capture.crank();
