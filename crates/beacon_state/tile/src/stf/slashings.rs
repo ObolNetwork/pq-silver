@@ -7,10 +7,13 @@ use silver_beacon_state_data::{
     StateWriterView, ValidatorsView,
     bls::{self, SigBatch},
     hash_tree_root_block_header,
+    pq::xmss_pubkey,
+    xmss::SignatureCheck,
 };
 use silver_common::ssz_view::{
     ATTESTATION_DATA_SIZE, AttestationDataView, BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView,
-    PROPOSER_SLASHING_SIZE, ProposerSlashingView,
+    PROPOSER_SLASHING_PQ_SIZE, PROPOSER_SLASHING_SIZE, ProposerSlashingPqView,
+    ProposerSlashingView,
 };
 use silver_ssz::ssz_view::{IndexedAttestationView, MAX_ATTESTING_INDICES};
 
@@ -78,6 +81,39 @@ pub fn collect_sigs_proposer_slashings(
     Ok(())
 }
 
+/// Spec `process_proposer_slashing`'s signature checks under PQ: both headers
+/// sign at the proposer leaf of their shared slot.
+#[timed]
+pub fn verify_proposer_slashing_signatures_pq(
+    imm: &Immutable,
+    epoch: &EpochView,
+    validators: &ValidatorsView,
+    data: &[u8],
+) -> Result<(), ProposerSlashingError> {
+    let n = validators.count();
+    for s in data.as_chunks::<PROPOSER_SLASHING_PQ_SIZE>().0 {
+        let header = ProposerSlashingPqView::header_1(s);
+        let vi = BeaconBlockHeaderView::proposer_index(header) as usize;
+        if vi >= n {
+            return Err(ProposerSlashingError::ValidatorOutOfRange { vi, count: n });
+        }
+        let header_epoch = BeaconBlockHeaderView::slot(header) / SLOTS_PER_EPOCH;
+        let domain = bls::compute_domain(
+            bls::DOMAIN_BEACON_PROPOSER,
+            epoch.fork_version_at(header_epoch),
+            &imm.genesis_validators_root,
+        );
+        let checks =
+            SignatureCheck::proposer_slashing(s, xmss_pubkey(validators.pubkey(vi)), &domain);
+        let mut valid = [false; 2];
+        SignatureCheck::verify_batch(checks, &mut valid);
+        if valid != [true; 2] {
+            return Err(ProposerSlashingError::BadSignature { vi });
+        }
+    }
+    Ok(())
+}
+
 /// Requires verified BLS signatures. Rechecks slashability after earlier
 /// entries, so a second slashing of the same validator rejects the block.
 pub fn process_proposer_slashings(
@@ -86,17 +122,23 @@ pub fn process_proposer_slashings(
     cfg: &SpecConfig,
     data: &[u8],
 ) -> Result<u64, ProposerSlashingError> {
-    let is_gloas = epoch.since_gloas(view.imm);
-    let count = data.len() / PROPOSER_SLASHING_SIZE;
+    let since_gloas = epoch.since_gloas(view.imm);
+    let is_pq = epoch.is_pq(view.imm);
+    let size = if is_pq { PROPOSER_SLASHING_PQ_SIZE } else { PROPOSER_SLASHING_SIZE };
     let n = view.validators.count();
     let proposer_index = get_beacon_proposer_index(&view.slot, epoch);
     let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
     let mut proposer_reward = 0;
-    for i in 0..count {
-        let s: &[u8; PROPOSER_SLASHING_SIZE] =
-            data[i * PROPOSER_SLASHING_SIZE..(i + 1) * PROPOSER_SLASHING_SIZE].try_into().unwrap();
-        validate::validate_proposer_slashing(s)?;
-        let vi = ProposerSlashingView::h1_proposer_index(s);
+    for s in data.chunks_exact(size) {
+        let (h1, h2) = if is_pq {
+            let s = s.try_into().unwrap();
+            (ProposerSlashingPqView::header_1(s), ProposerSlashingPqView::header_2(s))
+        } else {
+            let s = s.try_into().unwrap();
+            (ProposerSlashingView::header_1(s), ProposerSlashingView::header_2(s))
+        };
+        validate::validate_proposer_slashing_headers(h1, h2)?;
+        let vi = BeaconBlockHeaderView::proposer_index(h1);
         if vi >= n as u64 {
             return Err(ProposerSlashingError::ValidatorOutOfRange { vi: vi as usize, count: n });
         }
@@ -108,7 +150,7 @@ pub fn process_proposer_slashings(
                 epoch: current_epoch,
             });
         }
-        proposer_reward += slash_validator(cfg, view, is_gloas, vi, proposer_index);
+        proposer_reward += slash_validator(cfg, view, since_gloas, vi, proposer_index);
     }
     Ok(proposer_reward)
 }
@@ -222,7 +264,7 @@ pub(crate) fn for_each_sorted_intersection(
 }
 
 fn index_values(indices: &[u8]) -> impl Iterator<Item = u64> + '_ {
-    indices.chunks_exact(8).map(|vi| u64::from_le_bytes(vi.try_into().unwrap()))
+    indices.as_chunks::<8>().0.iter().map(|vi| u64::from_le_bytes(*vi))
 }
 
 /// Pass 2 — validate data + state, slash the intersection. BLS verified.
@@ -236,7 +278,7 @@ pub fn process_attester_slashings(
     if data.is_empty() {
         return Ok(0);
     }
-    let is_gloas = epoch.since_gloas(view.imm);
+    let since_gloas = epoch.since_gloas(view.imm);
     let proposer_index = get_beacon_proposer_index(&view.slot, epoch);
     let n = view.validators.count();
     let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
@@ -259,8 +301,8 @@ pub fn process_attester_slashings(
             }
 
             for indices in [i1, i2] {
-                if let Some(last) = indices.chunks_exact(8).next_back() {
-                    let vi = u64::from_le_bytes(last.try_into().unwrap());
+                if let Some(last) = indices.as_chunks::<8>().0.last() {
+                    let vi = u64::from_le_bytes(*last);
                     if vi >= n as u64 {
                         return Err(AttesterSlashingError::ValidatorOutOfRange {
                             vi: vi as usize,
@@ -284,7 +326,7 @@ pub fn process_attester_slashings(
                 return Err(AttesterSlashingError::NoSlashedIntersection);
             }
             for &vi in &slashed_sink[start..] {
-                proposer_reward += slash_validator(cfg, view, is_gloas, vi, proposer_index);
+                proposer_reward += slash_validator(cfg, view, since_gloas, vi, proposer_index);
             }
             Ok(())
         },

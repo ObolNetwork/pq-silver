@@ -5,9 +5,10 @@ pub use builder_registry::{
 pub use builders::{BuildersGroup, BuildersId, BuildersView, BuildersWriteView, FinalizedBuilders};
 pub use checkpoint_state::CheckpointState;
 pub use committee::{
-    CommitteeSlot, ShufflingId, committee_at_position, committee_range, committees_per_slot,
+    CommitteeCount, CommitteeSlot, ShufflingId, committee_at_position, committee_range,
+    committees_per_slot,
 };
-pub use decompose::DecomposeError;
+pub use decompose::{DecomposeError, pq_validator_keys};
 pub use delta_view::{StateView, StateWriterView};
 pub use encode::{FULU_CHECKPOINT_SECTIONS, PubkeysDecodeError, decode_checkpoint_pubkeys};
 pub use epoch::{
@@ -32,6 +33,11 @@ pub use pq_registrations::{
     BuilderPqRegistration, BuilderPqRegistrationsId, PqRegistration, PqRegistrationsGroup,
     PqRegistrationsView, PqRegistrationsWriteView, PqRegistryView, PqRegistryWriteView,
     ValidatorPqRegistration, ValidatorPqRegistrationsId, XmssPubkey,
+};
+pub use preregistrations::{
+    BuilderPreregistration, FinalizedList, ListView, ListWriter, Preregistration, Preregistrations,
+    PreregistrationsGroup, PreregistrationsId, PreregistrationsView, PreregistrationsWriteView,
+    ValidatorPreregistration,
 };
 pub use silver_chain_spec::{BlobParameters, ForkName, ScheduledGasLimit, SpecConfig};
 pub use silver_ssz::body_offsets::{BlockBodyError, BodyFork, BodyOffsets, OperationKind, Payload};
@@ -69,7 +75,9 @@ pub mod gloas;
 mod longtail;
 mod parsed;
 mod pending;
+pub mod pq;
 mod pq_registrations;
+mod preregistrations;
 mod reanchor;
 pub mod ring;
 mod slot_state;
@@ -79,6 +87,7 @@ mod tree;
 pub mod types;
 mod validators;
 mod view;
+pub mod xmss;
 
 pub struct BeaconState {
     /// Chain constants fixed at genesis/fork boundaries (fork versions,
@@ -122,6 +131,8 @@ pub struct BeaconState {
     pub builders: BuildersGroup,
     /// Heze EIP-8483 registration lists — own rings, rolled every slot.
     pub pq_registrations: PqRegistrationsGroup,
+    /// Empty before PQ.
+    pub preregistrations: PreregistrationsGroup,
 }
 
 impl BeaconState {
@@ -131,6 +142,10 @@ impl BeaconState {
 
     pub fn is_finalized_post_gloas(&self) -> bool {
         self.finalized_fork().since_gloas()
+    }
+
+    pub fn is_finalized_pq(&self) -> bool {
+        self.finalized_fork() == ForkName::Pq
     }
 
     /// Anchor a fresh per-fork delta on every always-rolled tier (epoch/
@@ -157,6 +172,7 @@ impl BeaconState {
             validators: self.validators.roll_fresh(),
             builders: self.builders.roll_fresh(),
             pq_registrations: self.pq_registrations.roll_fresh(),
+            preregistrations: self.preregistrations.roll_fresh(),
         };
         (view, &mut self.epoch, &mut self.longtail)
     }
@@ -191,6 +207,7 @@ impl BeaconState {
                 parent.validator_pq_registrations_idx,
                 parent.builder_pq_registrations_idx,
             ),
+            preregistrations: self.preregistrations.roll_from(parent.preregistrations_idx),
         };
         (view, &mut self.epoch, &mut self.longtail)
     }
@@ -207,6 +224,7 @@ impl BeaconState {
                 state_id.validator_pq_registrations_idx,
                 state_id.builder_pq_registrations_idx,
             ),
+            preregistrations: self.preregistrations.view(state_id.preregistrations_idx),
         }
     }
 
@@ -288,6 +306,7 @@ impl BeaconState {
             longtail: LongtailGroup::new(LongtailState::default()),
             builders: BuildersGroup::new(FinalizedBuilders::default()),
             pq_registrations: PqRegistrationsGroup::default(),
+            preregistrations: PreregistrationsGroup::new(Preregistrations::default()),
         }
     }
 

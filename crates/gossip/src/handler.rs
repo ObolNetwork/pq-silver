@@ -8,12 +8,12 @@ use std::{
 use buffa::MessageView;
 use flux::spine::SpineAdapter;
 use silver_common::{
-    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn,
-    GossipMsgOut, GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
-    MAX_ROUTABLE_GOSSIP_DOMAINS, MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerConnectionId,
-    PeerControl, PeerEvent, RpcOffence, RpcSeverity, SelfBuiltGossip, SilverSpine, StreamProtocol,
-    TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer,
-    cell_store::PartialColumnsMode, msg_id_valid_snappy, routes, typed,
+    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipCategory, GossipDomain,
+    GossipMsgIn, GossipMsgOut, GossipPayloadCopies, GossipTopic, GossipTraffic, GossipTrafficBytes,
+    LOCAL_GOSSIP_STREAM_ID, MAX_ROUTABLE_GOSSIP_DOMAINS, MessageId, Nanos, NewGossipMsg,
+    P2pStreamId, PeerConnectionId, PeerControl, PeerEvent, RpcOffence, RpcSeverity,
+    SelfBuiltGossip, SilverSpine, StreamProtocol, TCacheError, TCacheProducer, TCacheRead,
+    TCacheTable, TProducer, cell_store::PartialColumnsMode, msg_id_valid_snappy, routes, typed,
 };
 
 use crate::{
@@ -171,7 +171,7 @@ impl GossipHandler {
             str::from_utf8(&encoded).expect("hex is ASCII")
         };
         let wire = topic.to_wire(digest);
-        if ssz.len() > topic.max_uncompressed_size() {
+        if ssz.len() > topic.max_uncompressed_size(domain.format()) {
             silver_log::error!(?topic, len = ssz.len(), "outgoing gossip payload too large");
             return None;
         }
@@ -222,7 +222,7 @@ impl GossipHandler {
             return Err(Error::TopicNotInFork);
         }
         let wire = topic.to_wire(&state.hex);
-        if ssz.len() > topic.max_uncompressed_size() {
+        if ssz.len() > topic.max_uncompressed_size(domain.format()) {
             return Err(Error::GossipPayloadTooLarge);
         }
 
@@ -613,6 +613,13 @@ impl GossipHandler {
                     }
                 };
                 for gossip_msg in publish {
+                    let parsed = self.domains.parse(gossip_msg.topic);
+                    if GossipPayloadCopies::enabled() {
+                        if let (Ok((topic, _)), Some(snappy_data)) = (&parsed, gossip_msg.data) {
+                            GossipPayloadCopies::Received
+                                .add(GossipCategory::of(*topic), snappy_data.len());
+                        }
+                    }
                     if gossip_msg.key.is_some() ||
                         gossip_msg.signature.is_some() ||
                         gossip_msg.seqno.is_some() ||
@@ -625,7 +632,6 @@ impl GossipHandler {
                         continue;
                     }
                     if let Some(snappy_data) = gossip_msg.data {
-                        let parsed = self.domains.parse(gossip_msg.topic);
                         if let Ok((topic, _)) = parsed {
                             GossipTrafficBytes::Recv
                                 .add(GossipTraffic::of(topic), snappy_data.len());
@@ -819,6 +825,33 @@ mod tests {
         domains.set(scheduled, None);
         domains.set(GossipDomain::new([3; 4], ForkName::Gloas), None);
         assert!(domains.parse_subscription(&wire).is_err());
+    }
+
+    #[test]
+    fn pq_overlap_routes_each_topic_on_its_own_digest() {
+        let gloas = GossipDomain::new([1; 4], ForkName::Gloas);
+        let pq = GossipDomain::new([2; 4], ForkName::Pq);
+        let mut domains = ActiveDomains::default();
+        for (current, other) in [(gloas, pq), (pq, gloas)] {
+            domains.set(current, Some(other));
+            for topic in [
+                GossipTopic::BeaconAttestation(16),
+                GossipTopic::VoluntaryExit,
+                GossipTopic::SyncCommittee(0),
+            ] {
+                assert_eq!(domains.parse(&topic.to_wire("01010101")).unwrap(), (topic, gloas));
+                let wire = topic.to_wire("02020202");
+                assert!(matches!(domains.parse(&wire), Err(Error::TopicNotInFork)));
+                assert!(matches!(domains.parse_subscription(&wire), Err(Error::TopicNotInFork)));
+            }
+            for shared in [GossipTopic::BeaconAttestation(15), GossipTopic::ExecutionPayloadBid] {
+                let wire = shared.to_wire("02020202");
+                assert_eq!(domains.parse(&wire).unwrap(), (shared, pq));
+                assert_eq!(domains.parse_subscription(&wire).unwrap(), (shared, pq));
+            }
+        }
+        domains.set(pq, None);
+        assert!(domains.parse(&GossipTopic::BeaconAttestation(15).to_wire("01010101")).is_err());
     }
 
     #[test]

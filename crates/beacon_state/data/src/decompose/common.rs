@@ -5,13 +5,14 @@ use super::heze;
 use crate::{
     BalancesGroup, BeaconState, BlockRootsGroup, BuildersGroup, CurrentParticipationGroup,
     EPOCHS_PER_HISTORICAL_VECTOR, EPOCHS_PER_SLASHINGS_VECTOR, EpochGroup, EpochStateFinalized,
-    Eth1Group, Eth1Votes, FinalizedBuilders, FinalizedValidators, InactivityScoresGroup,
-    LongtailGroup, LongtailState, PendingGroup, PqRegistrationsGroup, PreviousParticipationGroup,
-    QueueItem, RandaoMixesGroup, SLOTS_PER_HISTORICAL_ROOT, SlashingsGroup, SlotStateFinalized,
-    SlotStateGroup, SpecConfig, StateRootsGroup, TreeLenMismatch, ValidatorsDecodeError,
-    ValidatorsGroup,
+    Eth1Group, Eth1Votes, FinalizedBuilders, FinalizedValidators, ForkName, InactivityScoresGroup,
+    LongtailGroup, LongtailState, PendingGroup, PqRegistrationsGroup, Preregistrations,
+    PreregistrationsGroup, PreviousParticipationGroup, QueueItem, RandaoMixesGroup,
+    SLOTS_PER_HISTORICAL_ROOT, SlashingsGroup, SlotStateFinalized, SlotStateGroup, SpecConfig,
+    StateRootsGroup, TreeLenMismatch, ValidatorsDecodeError, ValidatorsGroup,
     gloas::BuilderPendingWithdrawal,
     merkle,
+    pq::KeyScheme,
     types::{
         self, B256, BLSPubkey, Checkpoint, HISTORICAL_ROOTS_LIMIT, HashFormat, Immutable,
         PROPOSER_LOOKAHEAD_SIZE, PendingConsolidation, PendingDeposit, PendingPartialWithdrawal,
@@ -169,6 +170,7 @@ pub(crate) enum StateLayout {
     Fulu,
     Gloas,
     Heze,
+    Pq,
 }
 
 impl StateLayout {
@@ -177,12 +179,27 @@ impl StateLayout {
         match self {
             Self::Fulu | Self::Gloas => gloas_pos,
             Self::Heze => heze::position(gloas_pos),
+            Self::Pq => pq_position(gloas_pos),
         }
     }
 
     pub(crate) const fn has_eth1(self) -> bool {
         !matches!(self, Self::Heze)
     }
+
+    pub(crate) const fn has_sync_committees(self) -> bool {
+        !matches!(self, Self::Pq)
+    }
+
+    pub(crate) const fn key_scheme(self) -> KeyScheme {
+        if matches!(self, Self::Pq) { KeyScheme::Xmss } else { KeyScheme::Bls }
+    }
+}
+
+/// PQ drops both sync committees; every later field moves down.
+const fn pq_position(gloas_pos: usize) -> usize {
+    assert!(gloas_pos < F22 || gloas_pos >= F24_OFF, "sync committees have no PQ position");
+    if gloas_pos < F22 { gloas_pos } else { gloas_pos - (F24_OFF - F22) }
 }
 
 /// Validated variable-field offsets, monotonic and within `ssz`.
@@ -253,19 +270,27 @@ impl BeaconState {
         slot: SlotStateFinalized,
         builders: FinalizedBuilders,
         pq_registrations: PqRegistrationsGroup,
+        preregistrations: Preregistrations,
         cfg: &SpecConfig,
     ) -> Result<Self, DecomposeError> {
         let mut immutable = Immutable::default();
         immutable.fill_from_ssz(ssz, cfg);
         immutable.fill_historical_roots_hash(ssz, offsets)?;
-        let is_gloas = immutable.fork_name(epoch.state().fork.current_version).since_gloas();
+
+        let fork = immutable.fork_name(epoch.state().fork.current_version);
+        let is_pq = fork == ForkName::Pq;
+        let is_gloas = fork.since_gloas();
         let format = if is_gloas { HashFormat::Progressive } else { HashFormat::Fixed };
 
         let eth1 = Eth1Group::new(Eth1Votes::from_ssz(ssz, offsets)?);
 
         let val_bytes = &ssz[offsets.validators..offsets.balances];
-        let validators =
-            ValidatorsGroup::new(FinalizedValidators::try_new(val_bytes, pubkeys)?, format);
+        let finalized_validators = if is_pq {
+            FinalizedValidators::try_new_xmss(val_bytes)?
+        } else {
+            FinalizedValidators::try_new(val_bytes, pubkeys)?
+        };
+        let validators = ValidatorsGroup::new(finalized_validators, format);
 
         // Per-validator columns size to the validators' capacity/count; each
         // constructor length-checks against the count (construction =
@@ -326,6 +351,7 @@ impl BeaconState {
             longtail,
             builders: BuildersGroup::new(builders),
             pq_registrations,
+            preregistrations: PreregistrationsGroup::new(preregistrations),
         };
         debug_assert_eq!(state.is_finalized_post_gloas(), is_gloas);
         Ok(state)
@@ -341,6 +367,10 @@ impl Immutable {
         self.capella_fork_version = cfg.capella_fork_version;
         self.gloas_fork_version = cfg.gloas_fork_version;
         self.heze_fork_version = cfg.heze_fork_version;
+        self.eip8483_fork_version = cfg.eip8483_fork_version;
+        self.pq_fork_version = cfg.pq_fork_version;
+        self.pq_fork_epoch = cfg.pq_fork_epoch;
+        self.x_max_committee_count_per_slot = cfg.x_max_committee_count_per_slot as usize;
     }
 
     #[timed]
@@ -422,4 +452,21 @@ fn validate_queue<Q: QueueItem>(
         return Err(many_err(n, Q::SSZ_LIMIT));
     }
     Ok(bytes)
+}
+
+/// List length / cap check shared by the Gloas variable-list readers.
+pub(crate) fn checked_count(
+    bytes: usize,
+    size: usize,
+    field: &'static str,
+    limit: usize,
+) -> Result<usize, DecomposeError> {
+    if !bytes.is_multiple_of(size) {
+        return Err(DecomposeError::GloasFieldLen { field, len: bytes, size });
+    }
+    let n = bytes / size;
+    if n > limit {
+        return Err(DecomposeError::GloasTooMany { field, n, max: limit });
+    }
+    Ok(n)
 }

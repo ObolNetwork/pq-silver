@@ -1,5 +1,6 @@
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    str::FromStr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -11,6 +12,7 @@ pub use genesis::Genesis;
 pub use network::Network;
 pub use pbs_config::PbsConfig;
 pub use peer_score_params::ScoreParams;
+pub use retention_config::RetentionConfig;
 use serde::{Deserialize, Serialize};
 pub use silver_common::cell_store::PartialColumnsMode;
 use silver_common::{
@@ -31,6 +33,7 @@ mod genesis;
 mod network;
 mod pbs_config;
 mod peer_score_params;
+mod retention_config;
 mod syncing_config;
 mod trusted_peer;
 
@@ -143,10 +146,51 @@ impl Default for MetricsConfig {
     }
 }
 
+/// Export of measurement events as OTLP logs, and of the bandwidth profile's
+/// metrics, over gRPC.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TelemetryConfig {
+    /// Empty: no export.
+    pub events: Vec<TelemetryEvents>,
+    /// `http://host:port` of the receiver. TLS is not supported.
+    pub endpoint: String,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self { events: Vec::new(), endpoint: "http://localhost:4317".into() }
+    }
+}
+
+/// An event family of the PQ measurement spec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TelemetryEvents {
+    Pq,
+    Cl,
+    Bandwidth,
+}
+
+impl FromStr for TelemetryEvents {
+    type Err = String;
+
+    fn from_str(selector: &str) -> Result<Self, String> {
+        match selector {
+            "pq" => Ok(Self::Pq),
+            "bandwidth" => Ok(Self::Bandwidth),
+            "cl" => Ok(Self::Cl),
+            _ => Err(format!("unknown event selector {selector:?}")),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub metrics: MetricsConfig,
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
     #[serde(default)]
     network: Network,
     #[serde(default)]
@@ -204,6 +248,8 @@ pub struct Config {
     peer_score_params: ScoreParams,
     #[serde(default)]
     syncing: SyncingConfig,
+    #[serde(default)]
+    retention: RetentionConfig,
     #[serde(default = "default_usize::<67108864>")] // 2 << 25
     incoming_gossip_tcache_size: usize,
     #[serde(default = "default_usize::<134217728>")] // 2 << 26
@@ -291,6 +337,12 @@ impl Config {
                 None => self.pbs = Some(PbsConfig::new(endpoint)),
             }
         }
+        if let Some(events) = overrides.telemetry_events {
+            self.telemetry.events = events;
+        }
+        if let Some(endpoint) = overrides.telemetry_endpoint {
+            self.telemetry.endpoint = endpoint;
+        }
         if let Some(bind) = overrides.beacon_api_bind {
             self.beacon_api_bind = bind;
         }
@@ -305,6 +357,8 @@ pub struct Overrides {
     pub jwt_secret: Option<String>,
     pub unsafe_no_el: bool,
     pub pbs_endpoint: Option<String>,
+    pub telemetry_events: Option<Vec<TelemetryEvents>>,
+    pub telemetry_endpoint: Option<String>,
     pub beacon_api_bind: Option<Vec<String>>,
 }
 
@@ -319,7 +373,7 @@ impl Config {
         Self::from_toml("", Overrides::default())
     }
 
-    fn from_toml(text: &str, overrides: Overrides) -> Result<Self, Error> {
+    pub fn from_toml(text: &str, overrides: Overrides) -> Result<Self, Error> {
         let mut config: Self = toml::from_str(text)?;
         if config.gossip_max_bytes_per_second == 0 {
             return Err(Error::ConfigError("gossip_max_bytes_per_second must be positive".into()));
@@ -382,6 +436,18 @@ impl Config {
                 network,
                 "CONFIG_NAME disagrees with the network GENESIS_FORK_VERSION names"
             );
+        }
+
+        if let Some((earlier, later)) = spec.misordered_forks() {
+            return Err(Error::ConfigError(format!(
+                "{} activates {} at epoch {} but {} at epoch {}; forks must not activate \
+                 before the one they build on",
+                spec.network_name(),
+                later.name(),
+                spec.fork_epoch(later),
+                earlier.name(),
+                spec.fork_epoch(earlier),
+            )));
         }
 
         let max_blobs = spec.max_scheduled_blobs_per_block();
@@ -503,6 +569,10 @@ impl Config {
 
     pub fn syncing_config(&self) -> SyncingConfig {
         self.syncing.clone()
+    }
+
+    pub fn retention(&self) -> RetentionConfig {
+        self.retention
     }
 
     pub fn discovery_bind_addr(&self) -> Option<SocketAddr> {
@@ -803,6 +873,30 @@ mod tests {
     }
 
     #[test]
+    fn retention_defaults_to_the_chain_minimums() {
+        let default = Config::from_toml("", Overrides::default()).unwrap().retention();
+        assert_eq!(default, RetentionConfig::default());
+        let toml = "[retention]\nblock_epochs = 64";
+        let short = Config::from_toml(toml, Overrides::default()).unwrap().retention();
+        assert_eq!(short, RetentionConfig { block_epochs: Some(64), column_epochs: None });
+    }
+
+    #[test]
+    fn telemetry_selects_the_exported_families() {
+        let selected = |events: &str| events.split(',').map(str::parse).collect::<Result<_, _>>();
+        let overrides = Overrides { telemetry_events: selected("pq").ok(), ..Default::default() };
+        let cfg = Config::from_toml("[telemetry]\nevents = [\"bandwidth\"]", overrides).unwrap();
+        assert_eq!(cfg.telemetry.events, [TelemetryEvents::Pq]);
+        assert_eq!(
+            selected("pq,bandwidth"),
+            Ok(vec![TelemetryEvents::Pq, TelemetryEvents::Bandwidth])
+        );
+        assert_eq!(selected("pq,cl"), Ok(vec![TelemetryEvents::Pq, TelemetryEvents::Cl]));
+        assert!(selected("pq,el").is_err_and(|error: String| error.contains("el")));
+        assert!(selected("").is_err());
+    }
+
+    #[test]
     fn beacon_api_bind_flag_overrides_the_file() {
         let toml = "beacon_api_bind = [\"127.0.0.1:6000\"]\n";
         let flag = Overrides {
@@ -968,6 +1062,40 @@ mod tests {
         let err = cfg.chain().unwrap().fork_digest(&genesis).unwrap_err();
         let text = format!("{err}");
         assert!(text.contains("FULU_FORK_EPOCH"), "error should name the key: {text}");
+    }
+
+    #[test]
+    fn mainnet_is_refused_as_not_pq_from_genesis() {
+        let chain = Config::mainnet().unwrap().chain().unwrap();
+        let err = chain.require_pq_from_genesis().unwrap_err();
+        let text = format!("{err}");
+        assert!(text.contains("PQ_FORK_EPOCH"), "error should name the key: {text}");
+    }
+
+    #[test]
+    fn committee_count_cap_must_fit_the_committee_bits() {
+        let mut chain = Config::mainnet().unwrap().chain().unwrap();
+        for (configured, accepted) in [(0, false), (1, true), (16, true), (17, false)] {
+            chain.spec.x_max_committee_count_per_slot = configured;
+            let checked = chain.require_committee_count_in_range();
+            assert_eq!(checked.is_ok(), accepted, "{configured}");
+            if let Err(err) = checked {
+                assert!(format!("{err}").contains("X_MAX_COMMITTEE_COUNT_PER_SLOT"));
+            }
+        }
+    }
+
+    #[test]
+    fn pq_subnet_count_must_be_a_power_of_two_within_the_attnets() {
+        let mut chain = Config::mainnet().unwrap().chain().unwrap();
+        for (configured, accepted) in [(0, false), (1, true), (2, true), (3, false), (32, false)] {
+            chain.spec.attestation_subnet_count_pq = configured;
+            let checked = chain.require_subnet_count_in_range();
+            assert_eq!(checked.is_ok(), accepted, "{configured}");
+            if let Err(err) = checked {
+                assert!(format!("{err}").contains("ATTESTATION_SUBNET_COUNT_PQ"));
+            }
+        }
     }
 
     #[test]

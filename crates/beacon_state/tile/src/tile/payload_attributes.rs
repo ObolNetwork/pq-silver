@@ -5,13 +5,13 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconStateEvent, PreparedPayloadAttributes, ProduceBlockFailure, TCacheProducer, TCacheRead,
-    TProducer, ssz_hash_gloas::ExecutionRequestsView, ssz_view::WITHDRAWAL_SIZE,
+    TProducer, ssz_view::WITHDRAWAL_SIZE,
 };
 
 use super::{BeaconStateTile, Producers, payload_execution_requests::requests_layout_at};
 use crate::{
     fork_choice::FcuExecutionHashes,
-    stf::{self, get_expected_withdrawals},
+    stf::{self, RequestsLayout, get_expected_withdrawals},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -171,11 +171,15 @@ impl BeaconStateTile {
         let withdrawals = match (context.fork.since_gloas(), context.full_parent) {
             (false, _) => get_expected_withdrawals(&fork.view).withdrawals,
             (true, true) => {
-                let parent_slot = fork.view.slot.state().latest_execution_payload_bid.slot;
-                let requests = self
-                    .payload_execution_requests
-                    .get(&head_root, requests_layout_at(&self.spec, parent_slot));
-                withdrawals_after_parent_payload(&mut fork, &self.spec, requests, slot)?
+                let layout = match context.fork {
+                    ForkName::Eip8483 | ForkName::Pq => RequestsLayout::for_fork(context.fork),
+                    _ => {
+                        let parent_slot = fork.view.slot.state().latest_execution_payload_bid.slot;
+                        requests_layout_at(&self.spec, parent_slot)
+                    }
+                };
+                let requests = self.payload_execution_requests.get(&head_root, layout);
+                withdrawals_after_parent_payload(&mut fork, &self.spec, requests, layout, slot)?
             }
             (true, false) => withdrawals_owed_by_empty_parent(&fork),
         };
@@ -276,10 +280,11 @@ fn withdrawals_after_parent_payload(
     fork: &mut ForkWriter<'_>,
     spec: &SpecConfig,
     requests: &[u8],
+    layout: RequestsLayout,
     slot: Slot,
 ) -> Result<PayloadWithdrawals, ProduceBlockFailure> {
     let parent = fork.view.slot.state();
-    if ExecutionRequestsView::hash_tree_root(requests) !=
+    if layout.hash_tree_root(requests) !=
         parent.latest_execution_payload_bid.execution_requests_root
     {
         silver_log::warn!(slot, "parent execution requests unavailable for payload preparation");

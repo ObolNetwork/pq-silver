@@ -5,8 +5,8 @@ use super::common::{
     F34_OFF, F35_OFF, F36_OFF, FULU_FIXED_PART, Offsets, StateLayout, u32_le, validate_offsets,
 };
 use crate::{
-    BeaconState, EpochStateFinalized, FinalizedBuilders, PqRegistrationsGroup, SlotStateFinalized,
-    SpecConfig,
+    BeaconState, EpochStateFinalized, FinalizedBuilders, PqRegistrationsGroup, Preregistrations,
+    SlotStateFinalized, SpecConfig,
 };
 
 impl Offsets {
@@ -75,6 +75,7 @@ impl BeaconState {
             slot,
             FinalizedBuilders::default(),
             PqRegistrationsGroup::default(),
+            Preregistrations::default(),
             cfg,
         )
     }

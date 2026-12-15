@@ -5,6 +5,7 @@ use silver_beacon_state_data::{
 };
 
 use crate::stf::{
+    EpochShuffling,
     block::{maybe_upgrade_fork, process_slot, process_slots},
     common::StfScratch,
     epoch::{
@@ -12,9 +13,9 @@ use crate::stf::{
         process_effective_balance_updates, process_eth1_data_reset,
         process_historical_summaries_update, process_justification_and_finalization,
         process_participation_flag_updates, process_pending_consolidations,
-        process_pending_deposits, process_proposer_lookahead, process_randao_mixes_reset,
-        process_slashings, process_slashings_reset, process_sync_committee_updates,
-        reseed_epoch_balances, sweep_validators,
+        process_pending_deposits, process_preregistration_expiry, process_proposer_lookahead,
+        process_randao_mixes_reset, process_slashings, process_slashings_reset,
+        process_sync_committee_updates, reseed_epoch_balances, sweep_validators,
     },
     process_builder_pending_payments, process_ptc_window,
 };
@@ -90,7 +91,12 @@ impl EpochTransition {
             Stage::Rotation => {
                 rotate(view, epoch, longtail, longtail_idx, current_epoch, scratch);
                 if epoch.reader().since_gloas(view.imm) {
-                    process_ptc_window(view, epoch, current_epoch);
+                    let lookahead =
+                        EpochShuffling::lookahead(view, current_epoch, &mut scratch.active);
+                    process_ptc_window(view, epoch, current_epoch, &lookahead);
+                    if epoch.reader().is_pq(view.imm) {
+                        process_preregistration_expiry(view);
+                    }
                 }
                 // Last: until this runs, `total_active_balance` still answers
                 // for `current_epoch`, which is what every pass above asks for.
@@ -231,7 +237,8 @@ fn rotate(
 ) {
     let next_epoch = current_epoch + 1;
     let rotates_summary = next_epoch.is_multiple_of(HISTORICAL_SUMMARY_PERIOD);
-    let rotates_sync_committee = next_epoch.is_multiple_of(EPOCHS_PER_SYNC_COMMITTEE_PERIOD);
+    let rotates_sync_committee = !epoch.reader().is_pq(view.imm) &&
+        next_epoch.is_multiple_of(EPOCHS_PER_SYNC_COMMITTEE_PERIOD);
     // Derived from the inherited entry: fresh off the base when no ancestor
     // rotated.
     let mut longtail_w = (rotates_summary || rotates_sync_committee)

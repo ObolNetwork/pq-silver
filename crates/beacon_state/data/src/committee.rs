@@ -1,7 +1,6 @@
 use std::ops::Range;
 
 use flux::type_hash_derive::TypeHash;
-use silver_ssz::ssz_view::MAX_COMMITTEES_PER_SLOT;
 
 use crate::{
     StateReadView,
@@ -15,6 +14,8 @@ use crate::{
 pub struct ShufflingId {
     pub epoch: Epoch,
     pub dependent_root: B256,
+    pub is_pq: bool,
+    pub committee_count: CommitteeCount,
 }
 
 impl ShufflingId {
@@ -28,7 +29,12 @@ impl ShufflingId {
             slot.latest_block_root,
             slot.slot,
         )?;
-        Some(Self { epoch, dependent_root })
+        Some(Self {
+            epoch,
+            dependent_root,
+            is_pq: epoch >= view.imm.pq_fork_epoch,
+            committee_count: view.imm.committee_count(epoch),
+        })
     }
 
     pub fn decision_slot(&self) -> Slot {
@@ -54,9 +60,34 @@ pub fn committee_range(
     start..end
 }
 
-pub fn committees_per_slot(active_validator_count: usize) -> usize {
+/// Spec `get_committee_count_per_slot` of one epoch, before its active set is
+/// counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
+#[repr(C, u8)]
+pub enum CommitteeCount {
+    /// As many as the active set fills to `TARGET_COMMITTEE_SIZE`, at most
+    /// this.
+    Capped(u64),
+}
+
+impl Default for CommitteeCount {
+    fn default() -> Self {
+        Self::Capped(0)
+    }
+}
+
+impl CommitteeCount {
+    pub fn per_slot(self, active_validator_count: usize) -> usize {
+        match self {
+            Self::Capped(max) => committees_per_slot(active_validator_count, max as usize),
+        }
+    }
+}
+
+/// Spec `get_committee_count_per_slot` with no rotation.
+pub fn committees_per_slot(active_validator_count: usize, max_committees_per_slot: usize) -> usize {
     let per_slot = active_validator_count / SLOTS_PER_EPOCH as usize / TARGET_COMMITTEE_SIZE;
-    per_slot.clamp(1, MAX_COMMITTEES_PER_SLOT)
+    per_slot.min(max_committees_per_slot).max(1)
 }
 
 /// Where one position of the shuffled active set attests.
@@ -81,5 +112,27 @@ pub fn committee_at_position(
         slot_in_epoch,
         committee_index,
         members: committee_range(shuffled_len, committees_per_slot, slot_in_epoch, committee_index),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The table under the spec's `X_MAX_COMMITTEE_COUNT_PER_SLOT`.
+    #[test]
+    fn a_lower_cap_gives_fewer_larger_committees() {
+        for (active, cap, per_slot, committee_len) in [
+            (4_096, 16, 1, 128),
+            (16_384, 16, 4, 128),
+            (16_384, 1, 1, 512),
+            (65_536, 16, 16, 128),
+            (65_536, 4, 4, 512),
+            (65_536, 1, 1, 2_048),
+        ] {
+            assert_eq!(committees_per_slot(active, cap), per_slot, "{active} under {cap}");
+            assert_eq!(committee_range(active, per_slot, 0, 0).len(), committee_len);
+        }
+        assert_eq!(committees_per_slot(0, 16), 1, "never none");
     }
 }

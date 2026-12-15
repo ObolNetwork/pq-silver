@@ -1,6 +1,32 @@
+#[cfg(any(test, feature = "test-util"))]
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use silver_chain_spec::SpecConfig;
+
+use crate::Nanos;
+
+/// The replay driver grants idle time; only the beacon ticker advances it.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Default)]
+pub struct ReplayClock {
+    until_ms: AtomicU64,
+    skipped_ms: AtomicU64,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl ReplayClock {
+    pub fn idle_until(&self, at: Nanos) {
+        self.until_ms.store(at.as_millis_u64(), Ordering::Relaxed);
+    }
+
+    pub fn skipped(&self) -> Nanos {
+        Nanos::from_millis(self.skipped_ms.load(Ordering::Relaxed))
+    }
+}
 
 type Slot = u64;
 
@@ -10,6 +36,8 @@ pub const MAXIMUM_GOSSIP_CLOCK_DISPARITY: Duration = Duration::from_millis(500);
 pub const BASIS_POINTS: u64 = 10_000;
 pub const ATTESTATION_DUE_BPS: u64 = 3333;
 pub const ATTESTATION_DUE_BPS_GLOAS: u64 = 2500;
+pub const AGGREGATE_DUE_BPS: u64 = 6667;
+pub const AGGREGATE_DUE_BPS_GLOAS: u64 = 5000;
 pub const PAYLOAD_ATTESTATION_DUE_BPS: u64 = 7500;
 
 pub fn attestation_due_bps(is_gloas: bool) -> u64 {
@@ -74,6 +102,8 @@ impl Phase {
 
 #[derive(Clone)]
 pub struct SlotTicker {
+    #[cfg(any(test, feature = "test-util"))]
+    replay: Option<Arc<ReplayClock>>,
     anchor: Instant,
     /// Negative while the anchor precedes genesis.
     anchor_genesis_ms: i64,
@@ -106,6 +136,8 @@ impl SlotTicker {
         };
 
         let ticker = Self {
+            #[cfg(any(test, feature = "test-util"))]
+            replay: None,
             anchor: Instant::now(),
             anchor_genesis_ms,
             frozen: false,
@@ -143,7 +175,14 @@ impl SlotTicker {
     }
 
     /// `None` before genesis.
-    fn since_genesis(&self, elapsed: Duration) -> Option<Duration> {
+    fn duration_since_genesis(&self, elapsed: Duration) -> Option<Duration> {
+        #[cfg(any(test, feature = "test-util"))]
+        let elapsed = match &self.replay {
+            Some(clock) => {
+                elapsed + Duration::from_millis(clock.skipped_ms.load(Ordering::Relaxed))
+            }
+            None => elapsed,
+        };
         let offset = Duration::from_millis(self.anchor_genesis_ms.unsigned_abs());
         if self.anchor_genesis_ms >= 0 {
             Some(offset + elapsed)
@@ -154,11 +193,15 @@ impl SlotTicker {
 
     /// Zero before genesis: every query then answers as at the start of slot 0.
     pub fn millis_since_genesis(&self) -> u64 {
-        self.since_genesis(self.elapsed()).map_or(0, |since| since.as_millis() as u64)
+        self.duration_since_genesis(self.elapsed()).map_or(0, |since| since.as_millis() as u64)
     }
 
     fn elapsed(&self) -> Duration {
         if self.frozen { Duration::ZERO } else { self.anchor.elapsed() }
+    }
+
+    pub fn since_genesis(&self) -> Nanos {
+        Nanos::from_millis(self.millis_since_genesis())
     }
 
     pub fn slot_time_elapsed(&self) -> Duration {
@@ -172,7 +215,8 @@ impl SlotTicker {
     /// Before genesis the start of slot 0, which lies in the future.
     pub fn current_slot_start(&self) -> (u64, Instant) {
         let now = Instant::now();
-        let Some(since_genesis) = self.since_genesis(now.duration_since(self.anchor)) else {
+        let Some(since_genesis) = self.duration_since_genesis(now.duration_since(self.anchor))
+        else {
             let until_genesis = Duration::from_millis(self.anchor_genesis_ms.unsigned_abs());
             return (0, self.anchor + until_genesis);
         };
@@ -223,6 +267,16 @@ impl SlotTicker {
         if self.is_current_slot_with_disparity(next, disparity) { next } else { wall }
     }
 
+    /// Time since genesis at which `slot` starts.
+    pub fn slot_start(&self, slot: Slot) -> Nanos {
+        Nanos::from_millis(slot * self.slot_ms)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_replay_clock(&mut self, clock: Arc<ReplayClock>) {
+        self.replay = Some(clock);
+    }
+
     /// Whether `slot` is current and its `StateAdvance` phase has not fired.
     pub fn is_before_state_advance(&self, slot: Slot) -> bool {
         let ms = self.millis_since_genesis();
@@ -256,6 +310,20 @@ impl SlotTicker {
         self.last = None;
     }
 
+    /// Time until [`Self::tick`] next has an event; zero when one is due.
+    pub fn until_next_tick(&self) -> Duration {
+        let ms = self.millis_since_genesis();
+        let (slot, into) = (ms / self.slot_ms, ms % self.slot_ms);
+        let next_offset = match self.last {
+            Some((last_slot, phase)) if last_slot == slot => {
+                PHASES.get(phase + 1).map_or(self.slot_ms, |&next| self.offset(next, slot))
+            }
+            Some((last_slot, _)) if last_slot > slot => self.slot_ms,
+            _ => 0,
+        };
+        Duration::from_millis(next_offset.saturating_sub(into))
+    }
+
     pub fn next_tick_at(&self) -> Instant {
         let next_ms = match self.last {
             Some((slot, phase)) => match PHASES.get(phase + 1) {
@@ -269,7 +337,18 @@ impl SlotTicker {
     }
 
     pub fn tick(&mut self) -> TickEvent {
-        let Some(since_genesis) = self.since_genesis(self.elapsed()) else {
+        // Stop at each normal tick so state advance, fork choice and slot
+        // transitions still run in order before the next replay input.
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(clock) = &self.replay {
+            let left =
+                clock.until_ms.load(Ordering::Relaxed).saturating_sub(self.millis_since_genesis());
+            if left > 0 {
+                let skip = left.min(self.until_next_tick().as_millis() as u64);
+                clock.skipped_ms.fetch_add(skip, Ordering::Relaxed);
+            }
+        }
+        let Some(since_genesis) = self.duration_since_genesis(self.elapsed()) else {
             return TickEvent::None;
         };
         let ms = since_genesis.as_millis() as u64;
@@ -322,6 +401,31 @@ mod tests {
     }
 
     #[test]
+    fn replay_idle_time_advances_each_tick_and_stops_at_the_next_input() {
+        let mut ticker = SlotTicker::new(0, &spec(12_000, 0), Duration::from_secs(4));
+        ticker.set_since_genesis_ms(12_000 + 7200);
+        let clock = Arc::new(ReplayClock::default());
+        ticker.set_replay_clock(clock.clone());
+        let observer = ticker.clone();
+        assert_eq!(ticker.tick(), TickEvent::SlotStart(1));
+        assert_eq!(ticker.tick(), TickEvent::None);
+
+        clock.idle_until(Nanos::from_millis(24_273));
+        for (event, ms) in [
+            (TickEvent::PreparePayload(1), 20_000),
+            (TickEvent::StateAdvance(1), 21_000),
+            (TickEvent::ForkChoiceLookahead(1), 23_500),
+            (TickEvent::SlotStart(2), 24_000),
+            (TickEvent::None, 24_273),
+        ] {
+            assert_eq!(ticker.tick(), event);
+            assert_eq!(observer.millis_since_genesis(), ms);
+        }
+        assert_eq!(ticker.tick(), TickEvent::None);
+        assert_eq!(clock.skipped(), Nanos::from_millis(5073));
+    }
+
+    #[test]
     fn before_genesis_reads_as_the_start_of_slot_zero_and_emits_nothing() {
         let genesis = genesis_secs_ago(0) + 30;
         let mut t = SlotTicker::new(genesis, &SpecConfig::mainnet(), Duration::from_secs(4));
@@ -350,6 +454,22 @@ mod tests {
         assert!(matches!(t.tick(), TickEvent::SlotStart(1)));
         // Next phase (AnnouncePayload at 4s) is in the future.
         assert!(t.tick() == TickEvent::None);
+    }
+
+    #[test]
+    fn until_next_tick_counts_down_to_each_phase_and_the_next_slot() {
+        let mut ticker =
+            SlotTicker::new(genesis_secs_ago(20), &spec(12_000, 2), Duration::from_secs(4));
+        let slot_start_ms = 70 * 12_000;
+        ticker.set_since_genesis_ms(slot_start_ms + 1_000);
+        assert_eq!(ticker.until_next_tick(), Duration::ZERO, "the slot's start is due");
+        assert_eq!(ticker.tick(), TickEvent::SlotStart(70));
+        // Gloas announces the payload at 25% of the slot.
+        assert_eq!(ticker.until_next_tick(), Duration::from_millis(2_000));
+
+        ticker.set_since_genesis_ms(slot_start_ms + 11_800);
+        while ticker.tick() != TickEvent::None {}
+        assert_eq!(ticker.until_next_tick(), Duration::from_millis(200), "the next slot");
     }
 
     #[test]

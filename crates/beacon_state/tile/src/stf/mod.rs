@@ -23,7 +23,7 @@ pub use attestation::{
 pub use block::apply_signed_block_debug;
 pub use block::{
     BlockInput, apply_block, collect_sigs_randao, post_state_root_unchecked, process_block_body,
-    process_block_header, process_slot, process_slots, randao_signing_root,
+    process_block_header, process_randao_pq, process_slot, process_slots, randao_signing_root,
 };
 pub use common::{BlockVote, BlockVotes, StfScratch, VoteBatch, VoteTarget};
 pub(crate) use common::{MIN_ACTIVATION_BALANCE, for_each_ssz_list_item};
@@ -38,7 +38,7 @@ pub use epoch_transition::{EpochTransition, process_epoch};
 pub use fork_transition::{upgrade_to_gloas, upgrade_to_heze};
 pub use gloas::*;
 pub(crate) use gloas::{
-    apply_parent_execution_payload, get_expected_withdrawals_gloas, get_ptc,
+    RequestsLayout, apply_parent_execution_payload, get_expected_withdrawals_gloas, get_ptc,
     hash_payload_attestation_data, payload_withdrawals_match_expected,
 };
 pub use heze::*;
@@ -46,13 +46,14 @@ pub(crate) use operations::process_execution_requests;
 pub use operations::{
     collect_sigs_bls_to_execution_changes, collect_sigs_voluntary_exits,
     process_bls_to_execution_changes, process_consolidation_requests, process_deposit_requests,
+    process_validator_preregistration_requests, process_voluntary_exit_requests,
     process_voluntary_exits, process_withdrawal_requests,
 };
 pub(crate) use slashings::signing_root_for_block_header;
 pub use slashings::{
     attester_slashing_names_unseen, collect_sigs_attester_slashings,
     collect_sigs_proposer_slashings, process_attester_slashings, process_proposer_slashings,
-    validate_attester_slashing_for_gossip,
+    validate_attester_slashing_for_gossip, verify_proposer_slashing_signatures_pq,
 };
 pub use sync_aggregate::{collect_sigs_sync_aggregate, process_sync_aggregate};
 pub(crate) use validator::{

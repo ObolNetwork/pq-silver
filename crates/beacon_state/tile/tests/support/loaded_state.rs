@@ -58,12 +58,21 @@ pub fn load_state_heze(path: &Path) -> LoadedState {
     )
 }
 
+/// Force the PQ decoder, for the same reason as [`load_state_gloas`].
+pub fn load_state_pq(path: &Path) -> LoadedState {
+    anchor(
+        BeaconState::decompose_pq(&snappy_decode(path), &SpecConfig::reference())
+            .unwrap_or_else(|e| panic!("{}: decompose_pq failed: {e}", path.display())),
+    )
+}
+
 /// The decoder for an EF fork directory's states.
 pub fn loader_for(fork: &str) -> fn(&Path) -> LoadedState {
     match fork {
         "fulu" => load_state,
         "gloas" => load_state_gloas,
         "heze" => load_state_heze,
+        "pq" => load_state_pq,
         _ => panic!("no state loader for {fork}"),
     }
 }

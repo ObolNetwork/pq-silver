@@ -14,7 +14,7 @@ use crate::{
     submission::Submission,
     validator::{
         aggregate_attestation::AggregateRequest, execution_payload_envelope::EnvelopeRequest,
-        produce_block::ProduceBlockRequest, sync_contribution::SyncCommitteeContributionRequest,
+        produce_block::ProduceBlockRequest,
     },
 };
 
@@ -49,7 +49,6 @@ pub(crate) enum Outcome {
     Download(DownloadBody),
     AwaitingBlock(BlockRequest),
     AwaitingAggregate(AggregateRequest),
-    AwaitingContribution(SyncCommitteeContributionRequest),
     AwaitingProducedBlock(ProduceBlockRequest),
     AwaitingEnvelope(EnvelopeRequest),
     AwaitingVerdicts(Submission),
@@ -75,12 +74,18 @@ pub(crate) struct Request<'a> {
     pub(crate) accept: Option<&'a str>,
     pub(crate) content_type: Option<&'a str>,
     pub(crate) eth_consensus_version: Option<ForkName>,
-    pub(crate) eth_builder_url: Option<&'a str>,
     pub(crate) eth_blob_data_included: Option<&'a str>,
     pub(crate) body: &'a [u8],
 }
 
 impl<'a> Request<'a> {
+    pub(crate) fn names_active_bls_fork(&self, ctx: &ApiCtx, first: ForkName) -> bool {
+        let wall = ctx.wall_fork();
+        wall <= ForkName::Heze &&
+            self.eth_consensus_version
+                .is_some_and(|fork| (first..=wall.max(first)).contains(&fork))
+    }
+
     pub(crate) fn query_value(&self, name: &str) -> Option<Cow<'a, str>> {
         Query::new(self.query).find_map(|(key, value)| (key == name).then_some(value))
     }
@@ -231,7 +236,6 @@ impl Router {
                 accept: req.accept,
                 content_type: req.content_type,
                 eth_consensus_version: req.eth_consensus_version.and_then(ForkName::from_name),
-                eth_builder_url: req.eth_builder_url,
                 eth_blob_data_included: req.eth_blob_data_included,
                 body: req.body,
             };
@@ -295,7 +299,6 @@ mod tests {
             accept: None,
             content_type: None,
             eth_consensus_version: None,
-            eth_builder_url: None,
             eth_blob_data_included: None,
             from_web_page: false,
             host: None,
@@ -361,7 +364,6 @@ mod tests {
             accept: None,
             content_type,
             eth_consensus_version: None,
-            eth_builder_url: None,
             eth_blob_data_included: None,
             from_web_page: false,
             host: None,

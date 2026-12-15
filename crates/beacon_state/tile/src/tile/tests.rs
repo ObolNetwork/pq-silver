@@ -11,12 +11,13 @@ use silver_beacon_state_data::{
     SyncCommittee, TreeGroup, TreeSpec, ValSeed, Withdrawals, hash_tree_root_block_header,
 };
 use silver_common::{
-    BeaconApiResponse, BidPolicy, BlockStage, EngineFcuResp, EngineGetPayloadResp,
-    EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipTopic, HeadChange,
-    LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult, MessageId, NodeId, P2pStreamId,
-    PayloadResolution, PayloadValidationStatus, PeerConnectionId, PeerEvent, Pending, PoolChange,
-    ProduceBlockFailure, ProposerPreparation, StreamProtocol, SyncNeed, TCache, TCacheId,
-    TCacheProducer, TCacheRead, TCacheTable, TProducer, block_root_fulu, routes,
+    BeaconApiResponse, BidPolicy, BlockStage, ClObjectKind, ClOutcome, EngineFcuResp,
+    EngineGetPayloadResp, EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipTopic,
+    HeadChange, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult, MessageId, NodeId,
+    P2pStreamId, PayloadResolution, PayloadValidationStatus, PeerConnectionId, PeerEvent, Pending,
+    PoolChange, PqMeasurement, ProduceBlockFailure, ProposerPreparation, SignedBlockLayout,
+    StfGate, StreamProtocol, SyncNeed, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable,
+    TProducer, block_root_fulu, routes,
     routes::BlockPin,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
@@ -67,6 +68,7 @@ const MAX_EFFECTIVE_BALANCE: u64 = 32_000_000_000;
 mod gloas_production;
 #[cfg(feature = "ef_tests")]
 mod payload_preparation;
+mod pq_gossip;
 
 const TEST_STREAM_ID: P2pStreamId =
     P2pStreamId::new(PeerConnectionId::new(0, 0), 0, StreamProtocol::Unset, false);
@@ -1792,11 +1794,13 @@ impl Tile<SilverSpine> for Sink {
     fn loop_body(&mut self, _: &mut SpineAdapter<SilverSpine>) {}
 }
 
-fn block_stages(sink: &mut SpineAdapter<SilverSpine>) -> Vec<(B256, BlockStage)> {
+/// Each announcement's root, stage and, on the one that ran the
+/// transition, its gate.
+fn block_stages(sink: &mut SpineAdapter<SilverSpine>) -> Vec<(B256, BlockStage, Option<StfGate>)> {
     let mut stages = Vec::new();
     sink.consume(|event: BeaconStateEvent, _| {
-        if let BeaconStateEvent::BlockReceived { block_root, stage, .. } = event {
-            stages.push((block_root, stage));
+        if let BeaconStateEvent::BlockReceived { block_root, stage, stf, .. } = event {
+            stages.push((block_root, stage, stf.map(|stf| stf.gate)));
         }
     });
     stages
@@ -1841,6 +1845,7 @@ fn heze_block_reports_empty_or_full_parent_from_its_bid() {
             [3; 32],
             BlockStage::Applied,
             BlockSource::Rpc,
+            None,
             &mut adapter.producers,
         );
         let mut result = None;
@@ -1887,7 +1892,7 @@ fn a_block_already_in_fork_choice_is_reported_already_known() {
         |_, _| panic!("a repeat is never relayed"),
     );
     assert_eq!(feedback, Feedback::BlockKnown(block_root));
-    assert_eq!(block_stages(&mut sink), [(block_root, BlockStage::AlreadyKnown)]);
+    assert_eq!(block_stages(&mut sink), [(block_root, BlockStage::AlreadyKnown, None)]);
 }
 
 /// The fixtures sign under Fulu from genesis; mainnet's fork schedule would
@@ -1964,7 +1969,7 @@ fn a_block_is_applied_once_and_already_known_on_repeat() {
         |_, _| {},
     );
     let Feedback::BlockImported(block_root) = feedback else { panic!("{feedback:?}") };
-    assert_eq!(block_stages(&mut sink), [(block_root, BlockStage::Applied)]);
+    assert_eq!(block_stages(&mut sink), [(block_root, BlockStage::Applied, Some(StfGate::Now))]);
 
     let (data, read) = publish_block_bytes(&mut gp, &block_ssz);
     let pinned = tile.reader.acquire_in::<routes::PersistCaches>(read);
@@ -1977,7 +1982,7 @@ fn a_block_is_applied_once_and_already_known_on_repeat() {
         |_, _| panic!("a repeat is never relayed"),
     );
     assert_eq!(feedback, Feedback::BlockKnown(block_root));
-    assert_eq!(block_stages(&mut sink), [(block_root, BlockStage::AlreadyKnown)]);
+    assert_eq!(block_stages(&mut sink), [(block_root, BlockStage::AlreadyKnown, None)]);
 }
 
 /// A timely block imported before its slot's tick still takes the proposer
@@ -2346,6 +2351,36 @@ fn block_relay_requires_the_expected_proposer() {
     }
 }
 
+/// The fixture block fails its state transition: the attempt still names it.
+#[test]
+fn a_measured_block_attempt_carries_its_identity_and_verdict() {
+    const PARENT_SLOT: u64 = 10;
+    let slot = PARENT_SLOT + 1;
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(slot);
+    seed_tile(&mut tile, 4, PARENT_SLOT);
+    adapter.subscribe_broadcast::<PqMeasurement>();
+    ClObjectKind::start_measuring();
+
+    let stamp = slot * SpecConfig::mainnet().seconds_per_slot();
+    let bytes = fulu_block_with_payload(slot, stamp, 0);
+    let msg = NewGossipMsg {
+        recv_ts: Nanos::now(),
+        ..gossip_msg(&mut gp, &bytes, GossipTopic::BeaconBlock)
+    };
+    assert!(tile.handle_gossip(msg.ssz, msg, true, &mut adapter.producers));
+
+    let mut measurements = Vec::new();
+    adapter.consume(|measurement: PqMeasurement, _| measurements.push(measurement));
+    let [PqMeasurement::Object(attempt)] = measurements[..] else {
+        panic!("one attempt: {measurements:?}")
+    };
+    assert_eq!((attempt.outcome, attempt.local), (ClOutcome::Rejected, false));
+    assert_eq!(attempt.message, msg.msg_hash);
+    assert!(attempt.started.real() <= attempt.finished.real());
+    let object = attempt.object.expect("the block decodes");
+    assert_eq!((object.kind, object.slot), (ClObjectKind::BeaconBlock, slot));
+    assert!(object.beacon_block_root.is_some());
+}
 // ── pending-block bounds ──
 
 #[test]
@@ -2850,9 +2885,6 @@ fn backfill_block_response_is_not_parked() {
     assert_eq!(tile.pending_blocks.orphan_parents(), 1, "live block parks on its missing parent");
 }
 
-/// Storage's historical envelopes ride the same response queue. Their block
-/// is long gone from fork choice, so handling one spends a signature check on
-/// traffic that is not ours.
 #[test]
 fn backfill_envelope_response_is_not_parked() {
     let (mut tile, _gp, mut rp, _spine, mut adapter) = tile_with_producers(200);
@@ -4804,7 +4836,7 @@ fn ptc_vote_records_every_matching_committee_position() {
 
     let prepared = tile.prepare_ptc(&msg).expect("valid PTC message");
     assert_eq!(
-        prepared.ptc_positions.iter().map(|word| word.count_ones()).sum::<u32>(),
+        prepared.vote.ptc_positions.iter().map(|word| word.count_ones()).sum::<u32>(),
         512,
         "the test PTC repeats validator 0 in every position",
     );
@@ -5983,7 +6015,10 @@ impl ThreeForks {
     }
 
     fn new() -> Self {
-        let mut tile = make_tile();
+        Self::on(make_tile())
+    }
+
+    fn on(mut tile: BeaconStateTile) -> Self {
         seed_tile(&mut tile, 4, 0);
         let anchor_id = tile.last_applied;
         let mut forks = Self { tile, f2_id: anchor_id, d_id: anchor_id };
@@ -6026,6 +6061,7 @@ impl ThreeForks {
         let id = self.roll(parent, slot, root);
         let Pending { read: ssz, .. } = gossip_pending(&mut self.tile, producer, slot);
         let parsed = ParsedBlock {
+            layout: SignedBlockLayout::Fulu,
             header: BeaconBlockHeader {
                 slot,
                 proposer_index: 0,
@@ -6202,6 +6238,35 @@ fn el_valid_is_kept_on_a_staged_block() {
     assert!(staged.el_valid);
 }
 
+/// Finality at or past a held block's slot leaves it beside the finalized
+/// block, even with its parent kept: it can no longer import.
+#[test]
+fn held_blocks_at_or_below_the_finalized_slot_are_dropped() {
+    const S_ROOT: B256 = [0x05; 32];
+    let mut forks = ThreeForks::new();
+    let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
+    forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
+
+    forks.tile.pending_blocks.drop_outdated(2, |_| true);
+    assert!(forks.tile.pending_blocks.is_staged(&S_ROOT));
+    forks.tile.pending_blocks.drop_outdated(3, |_| true);
+    assert!(!forks.tile.pending_blocks.is_staged(&S_ROOT));
+}
+
+/// A staged block is not in fork choice, yet a second proposal for its slot
+/// still equivocates against it.
+#[test]
+fn a_staged_block_counts_toward_equivocation() {
+    const S_ROOT: B256 = [0x05; 32];
+    let mut forks = ThreeForks::new();
+    let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
+    forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
+
+    assert!(forks.tile.equivocates(3, 0, &[0x06; 32]));
+    assert!(!forks.tile.equivocates(3, 0, &S_ROOT), "not against itself");
+    assert!(!forks.tile.equivocates(3, 1, &[0x06; 32]), "another proposer");
+}
+
 /// Once dropped, an EL-invalid staged block is nowhere: not in fork choice,
 /// not staged. Without a memory of the rejection its next child would chase
 /// it by root, the re-fetched copy would stage and fail the EL again, and
@@ -6232,6 +6297,19 @@ fn el_invalid_staged_block_is_remembered_as_rejected() {
         ..
     }));
     assert_eq!(err.feedback(), Feedback::Ignore, "spec: parent valid, its payload invalid");
+}
+
+/// A rejected block can never import, so its orphans drop with it.
+#[test]
+fn a_rejected_block_drops_its_orphans() {
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
+    seed_tile(&mut tile, 4, 10);
+    buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, 1);
+    let (parent, child) = (root_with(1, 0x00), root_with(1, 0xFF));
+    assert!(tile.pending_blocks.holds(&child));
+
+    tile.pending_blocks.reject(parent, tile.head_state_slot(), RejectReason::FailedTransition);
+    assert!(!tile.pending_blocks.holds(&child));
 }
 
 /// Spec `beacon_block` gossip: a parent that failed its state transition never
@@ -6422,6 +6500,7 @@ fn finalize_promotes_every_tier_into_checkpoint_encode() {
             builders_idx: a.builders_idx,
             validator_pq_registrations_idx: a.validator_pq_registrations_idx,
             builder_pq_registrations_idx: a.builder_pq_registrations_idx,
+            preregistrations_idx: a.preregistrations_idx,
         }
     };
 
@@ -7024,7 +7103,8 @@ fn unregistered_proposer_gets_no_payload_prepared() {
 /// Validator 0, the seeded proposer, signs with test key 0.
 /// Local only, so no sidecar bid is asked.
 fn proposal(tile: &BeaconStateTile, slot: Slot) -> Proposal {
-    let randao_reveal = test_signing::sign_randao_reveal(0, slot, &Immutable::default());
+    let randao_reveal =
+        Reveal::Bls(test_signing::sign_randao_reveal(0, slot, &Immutable::default()));
     Proposal {
         slot,
         parent_root: tile.head_block_root(),
@@ -7095,7 +7175,7 @@ fn block_for_a_slot_the_head_already_holds_is_refused() {
 fn block_with_a_foreign_randao_reveal_is_refused() {
     let (mut tile, _spine, mut adapter, mut sink) = production_rig();
     register_proposer(&mut tile, 0, [7; 20]);
-    let randao_reveal = test_signing::sign_randao_reveal(1, 11, &Immutable::default());
+    let randao_reveal = Reveal::Bls(test_signing::sign_randao_reveal(1, 11, &Immutable::default()));
 
     tile.produce_block(
         5,
@@ -7210,7 +7290,8 @@ fn request_waits_for_the_el_until_the_payload_deadline() {
 fn reveal_is_checked_when_the_el_builds_nothing() {
     let (mut tile, _spine, mut adapter, mut sink) = production_rig();
     let bid_policy = BidPolicy::default();
-    let proposal = Proposal { randao_reveal: [0; 96], bid_policy, ..proposal(&tile, 11) };
+    let proposal =
+        Proposal { randao_reveal: Reveal::Bls([0; 96]), bid_policy, ..proposal(&tile, 11) };
     tile.produce_block(5, proposal, &mut adapter.producers);
     assert_eq!(produced_blocks(&mut sink), [(5, Some(ProduceBlockFailure::InvalidRandaoReveal))]);
 }
@@ -7498,7 +7579,7 @@ fn answer_bid(
 #[test]
 fn a_gloas_block_commits_to_the_pooled_bid() {
     use silver_beacon_state_data::{BUILDER_INDEX_SELF_BUILD, BodyFork, BodyOffsets};
-    use silver_common::ssz_view::{BeaconBlockBodyGloasView, SignedExecutionPayloadBidView};
+    use silver_common::ssz_view::BeaconBlockBodyGloasView;
 
     let (pre_ssz, block_ssz, _) = sanity_fixture_of("gloas", "empty_block_transition");
     let spec = SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
@@ -7515,7 +7596,7 @@ fn a_gloas_block_commits_to_the_pooled_bid() {
     let proposal = |min_bid| Proposal {
         slot,
         parent_root,
-        randao_reveal: *BeaconBlockBodyGloasView::randao_reveal(body),
+        randao_reveal: Reveal::Bls(*BeaconBlockBodyGloasView::randao_reveal(body)),
         graffiti: *BeaconBlockBodyGloasView::graffiti(body),
         bid_policy: BidPolicy { min_bid, ..BidPolicy::default() },
         builder_config_hash: None,
@@ -7546,7 +7627,7 @@ fn a_gloas_block_commits_to_the_pooled_bid() {
     let empty = produce(&mut tile, unpooled).expect("built empty");
     assert!(is_empty_self_build(&produced_bid(&tile, empty)));
 
-    tile.payload_bids_pool.add(bid.clone(), *SignedExecutionPayloadBidView::signature(signed_bid));
+    tile.payload_bids_pool.add(bid.clone(), signed_bid);
     let block = produce(&mut tile, proposal(0)).expect("built on the pooled bid");
     assert!(block.payload.is_none());
     assert_eq!(produced_bid(&tile, block), signed_bid);
@@ -7566,7 +7647,7 @@ fn a_proposal_waits_on_its_builders_and_falls_back_to_the_pool() {
     use silver_beacon_state_data::{BodyFork, BodyOffsets};
     use silver_common::{
         BuilderBid, BuilderBidsRequest, BuilderBidsResponse, BuilderTerms,
-        ssz_view::{BeaconBlockBodyGloasView, SignedExecutionPayloadBidView},
+        ssz_view::BeaconBlockBodyGloasView,
     };
 
     use super::seen_proposer_preferences::ProposerPreferences;
@@ -7594,14 +7675,14 @@ fn a_proposal_waits_on_its_builders_and_falls_back_to_the_pool() {
         ProposerPreferences { fee_recipient: bid.fee_recipient, target_gas_limit: bid.gas_limit },
         false,
     );
-    tile.payload_bids_pool.add(bid.clone(), *SignedExecutionPayloadBidView::signature(signed_bid));
+    tile.payload_bids_pool.add(bid.clone(), signed_bid);
     let mut produce = |tile: &mut BeaconStateTile,
                        builder_config_hash,
                        builder_bid: Option<&[u8]>| {
         let proposal = Proposal {
             slot,
             parent_root,
-            randao_reveal: *BeaconBlockBodyGloasView::randao_reveal(body),
+            randao_reveal: Reveal::Bls(*BeaconBlockBodyGloasView::randao_reveal(body)),
             graffiti: *BeaconBlockBodyGloasView::graffiti(body),
             bid_policy: BidPolicy::default(),
             builder_config_hash: Some(builder_config_hash),
@@ -7711,7 +7792,7 @@ fn concurrent_builder_configs_report_their_winning_bids_total_payment() {
         let proposal = Proposal {
             slot,
             parent_root,
-            randao_reveal: *BeaconBlockBodyGloasView::randao_reveal(body),
+            randao_reveal: Reveal::Bls(*BeaconBlockBodyGloasView::randao_reveal(body)),
             graffiti: *BeaconBlockBodyGloasView::graffiti(body),
             bid_policy: BidPolicy::default(),
             builder_config_hash: Some([id; 32]),
@@ -7743,7 +7824,8 @@ fn concurrent_builder_configs_report_their_winning_bids_total_payment() {
             slot / SLOTS_PER_EPOCH,
         );
         let signature = test_signing::sign(0, &signing_root);
-        let checked = tile.check_bid_on_parent(&bid, &signature, |_, _| true);
+        let checked =
+            tile.check_bid_on_parent(&bid, gossip::BidSignature::Bls(&signature), |_, _| true);
         assert!(checked.is_ok(), "{checked:?}");
         let mut signed_bid = 100u32.to_le_bytes().to_vec();
         signed_bid.extend_from_slice(&signature);
@@ -7813,7 +7895,9 @@ fn blinded_block_on_a_bid_matches_the_full_block() {
     let signed_bid =
         signed_builder_bid(&header, frame.commitments, frame.execution_requests, [5; 32]);
     let proposal = fixture_proposal(&tile, &block_ssz);
-    let blinded = tile.produce_on_sidecar_bid(proposal, &signed_bid).expect("built on the bid");
+    let blinded = tile
+        .produce_on_sidecar_bid(proposal, &signed_bid, &mut adapter.producers)
+        .expect("built on the bid");
     assert!(blinded.payload.is_none());
     assert_eq!(blinded.execution_payload_value, [5; 32]);
 
@@ -8061,7 +8145,7 @@ fn fixture_proposal(tile: &BeaconStateTile, block_ssz: &[u8]) -> Proposal {
     Proposal {
         slot: SignedBeaconBlockView::slot(block_ssz),
         parent_root: tile.head_block_root(),
-        randao_reveal: *BeaconBlockBodyFuluView::randao_reveal(body),
+        randao_reveal: Reveal::Bls(*BeaconBlockBodyFuluView::randao_reveal(body)),
         graffiti: *BeaconBlockBodyFuluView::graffiti(body),
         bid_policy: BidPolicy::default(),
         builder_config_hash: None,
@@ -8495,7 +8579,10 @@ fn fulu_block_rejecting_an_exit_drops_every_operation() {
 }
 
 fn block_with_columns(tile: &BeaconStateTile, fork: BlockFork) -> ParsedBlock {
+    let layout =
+        if fork.since_gloas() { SignedBlockLayout::Gloas } else { SignedBlockLayout::Fulu };
     ParsedBlock {
+        layout,
         header: BeaconBlockHeader {
             slot: 11,
             proposer_index: 0,
@@ -8646,41 +8733,4 @@ fn attached_validators_raise_custody_at_the_epoch_boundary() {
     assert_eq!(custody_changes(&mut sink), [(16, 16, 64)]);
     tile.slot_tick(64, &mut adapter.producers);
     assert!(custody_changes(&mut sink).is_empty(), "announced once");
-}
-
-#[test]
-fn held_blocks_at_or_below_the_finalized_slot_are_dropped() {
-    const S_ROOT: B256 = [0x05; 32];
-    let mut forks = ThreeForks::new();
-    let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
-    forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
-
-    forks.tile.pending_blocks.drop_outdated(2, |_| true);
-    assert!(forks.tile.pending_blocks.is_staged(&S_ROOT));
-    forks.tile.pending_blocks.drop_outdated(3, |_| true);
-    assert!(!forks.tile.pending_blocks.is_staged(&S_ROOT));
-}
-
-#[test]
-fn a_staged_block_counts_toward_equivocation() {
-    const S_ROOT: B256 = [0x05; 32];
-    let mut forks = ThreeForks::new();
-    let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
-    forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
-
-    assert!(forks.tile.equivocates(3, 0, &[0x06; 32]));
-    assert!(!forks.tile.equivocates(3, 0, &S_ROOT), "not against itself");
-    assert!(!forks.tile.equivocates(3, 1, &[0x06; 32]), "another proposer");
-}
-
-#[test]
-fn a_rejected_block_drops_its_orphans() {
-    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
-    seed_tile(&mut tile, 4, 10);
-    buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, 1);
-    let (parent, child) = (root_with(1, 0x00), root_with(1, 0xFF));
-    assert!(tile.pending_blocks.holds(&child));
-
-    tile.pending_blocks.reject(parent, tile.head_state_slot(), RejectReason::FailedTransition);
-    assert!(!tile.pending_blocks.holds(&child));
 }

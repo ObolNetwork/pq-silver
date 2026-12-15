@@ -1,12 +1,8 @@
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
-    BlockSource, Pending, SyncNeed, Unblocked, Waiting, hex32,
-    routes::EnvelopePin,
-    ssz_view::{
-        ExecutionPayloadEnvelopeView as Envelope,
-        SignedExecutionPayloadEnvelopeView as SignedPayload,
-    },
+    BlockSource, Pending, SyncNeed, Unblocked, Waiting, hex32, routes::EnvelopePin,
+    ssz_view::ExecutionPayloadEnvelopeView as Envelope,
 };
 
 use super::Producers;
@@ -181,12 +177,15 @@ impl PendingEnvelopes {
     /// A signer publishes one envelope per slot, so a second root under the
     /// same signer and slot is the signer spamming, not a payload to keep.
     pub(super) fn admits_signed(&self, block_root: &B256, slot: Slot, builder_index: u64) -> bool {
-        let signer = |ssz: &[u8]| Envelope::builder_index(SignedPayload::message(ssz));
+        let signer = |ssz: &[u8]| {
+            let message = crate::stf::envelope_layout(ssz)?.envelope_message(ssz)?;
+            Some(Envelope::builder_index(message))
+        };
         let same_signer = |pending: &Pending<EnvelopeMeta, EnvelopePin>| {
             pending.meta.arrival.signed() &&
                 pending.meta.slot == slot &&
                 pending.read.is_live() &&
-                pending.read.buffer().is_ok_and(|(ssz, _)| signer(ssz) == builder_index)
+                pending.read.buffer().is_ok_and(|(ssz, _)| signer(ssz) == Some(builder_index))
         };
         !self.holds(block_root) &&
             !self.awaiting_block.iter().any(|(_, parked)| parked.iter().any(same_signer))

@@ -9,9 +9,11 @@ use silver_common::{
     ssz_hash_gloas::{
         EMPTY_EXECUTION_REQUESTS, EMPTY_EXECUTION_REQUESTS_ROOT, ExecutionRequestsView,
     },
+    ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ,
     ssz_view::{
-        BYTES_PER_BLOB, BeaconBlockBodyGloasView, EXECUTION_PAYLOAD_FIXED_GLOAS,
-        ExecutionPayloadEnvelopeView, ExecutionPayloadView, SignedExecutionPayloadBidView,
+        BYTES_PER_BLOB, BeaconBlockBodyGloasView, BeaconBlockBodyPqView,
+        EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
+        SignedExecutionPayloadBidView,
     },
 };
 
@@ -63,15 +65,30 @@ impl ProductionRig {
     }
 
     fn new(fixture: &str) -> Self {
-        let (pre, block, _) = sanity_fixture_of("gloas", fixture);
-        let spec = SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
+        Self::on(SignedBlockLayout::Gloas, fixture)
+    }
+
+    fn on(layout: SignedBlockLayout, fixture: &str) -> Self {
+        let pq = layout == SignedBlockLayout::Pq;
+        let (pre, block, _) = sanity_fixture_of(if pq { "pq" } else { "gloas" }, fixture);
+        let mut spec =
+            SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
+        if pq {
+            (spec.eip8483_fork_epoch, spec.pq_fork_epoch) = (0, 0);
+        }
         let state = BeaconState::from_checkpoint(&pre, &spec, &[]).unwrap();
-        let slot = SignedBeaconBlockView::slot(&block);
-        let body = SignedBeaconBlockView::body(&block);
-        let offsets = BodyOffsets::new(body, BodyFork::Gloas).unwrap();
+        let slot = layout.slot(&block);
+        let body = layout.body(&block);
+        let offsets = BodyOffsets::new(body, layout.body_fork()).unwrap();
         let signed = offsets.signed_bid().unwrap();
-        let bid = stf::decode_bid(signed).unwrap();
-        let signature = *SignedExecutionPayloadBidView::signature(signed);
+        let bid = signed_bid_message(signed);
+        let signature =
+            if pq { [0; 96] } else { *SignedExecutionPayloadBidView::signature(signed) };
+        let randao_reveal = if pq {
+            Reveal::Vrf(*BeaconBlockBodyPqView::randao_reveal(body))
+        } else {
+            Reveal::Bls(*BeaconBlockBodyGloasView::randao_reveal(body))
+        };
         let (mut tile, boundary, gossip, mut spine, adapter) =
             tile_for_production(slot, state, spec);
         let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
@@ -82,7 +99,7 @@ impl ProductionRig {
         let proposal = Proposal {
             slot,
             parent_root: tile.head_block_root(),
-            randao_reveal: *BeaconBlockBodyGloasView::randao_reveal(body),
+            randao_reveal,
             graffiti: [0; 32],
             bid_policy: BidPolicy::default(),
             builder_config_hash: None,
@@ -92,7 +109,9 @@ impl ProductionRig {
     }
 
     fn pool_bid(&mut self) {
-        self.tile.payload_bids_pool.add(self.bid.clone(), self.signature);
+        let mut signed = Vec::new();
+        self.bid.write_signed_ssz(&self.signature, &mut signed);
+        self.tile.payload_bids_pool.add(self.bid.clone(), &signed);
     }
 
     fn start(&mut self, id: u64) -> EnginePreparePayloadReq {
@@ -105,7 +124,7 @@ impl ProductionRig {
         let [EngineReq::GetPayload(fetch)] = engine_requests(&mut self.sink)[..] else {
             panic!("one payload fetch");
         };
-        assert!(fetch.fork.since_gloas());
+        assert_eq!(fetch.fork, self.tile.spec.fork_at_slot(self.proposal.slot));
         request
     }
 
@@ -135,20 +154,25 @@ impl ProductionRig {
         }
         let end = payload.len() as u32;
         payload[528..532].copy_from_slice(&end.to_le_bytes());
-        let block_hash = mock_block_hash(&payload, &attrs);
+        let requests: &[u8] = if self.tile.spec.is_pq_at_slot(self.proposal.slot) {
+            &EMPTY_EXECUTION_REQUESTS_PQ
+        } else {
+            &EMPTY_EXECUTION_REQUESTS
+        };
+        let block_hash = mock_block_hash(&payload, &attrs, requests);
         payload[472..504].copy_from_slice(&block_hash);
         let mut frame = vec![0; PayloadFrame::HEADER_LEN];
         PayloadFrame::write_header(
             &mut frame,
             payload.len(),
-            EMPTY_EXECUTION_REQUESTS.len(),
+            requests.len(),
             blobs,
             override_builder,
             &wei_le(value),
         );
         frame.extend_from_slice(&payload);
         frame.extend(vec![0x33; usize::from(blobs) * 48]);
-        frame.extend_from_slice(&EMPTY_EXECUTION_REQUESTS);
+        frame.extend_from_slice(requests);
         frame.extend(vec![0x44; usize::from(blobs) * PayloadFrame::CELL_PROOFS_PER_BLOB_LEN]);
         frame.extend(vec![0x55; usize::from(blobs) * BYTES_PER_BLOB]);
         frame
@@ -180,19 +204,21 @@ impl ProductionRig {
 
     fn bid_of(&self, block: ProducedBlock) -> ExecutionPayloadBid {
         let bytes = self.tile.events_producer.read_buffer(block.header).unwrap();
-        let body = BodyOffsets::validated(&bytes[84..], BodyFork::Gloas).unwrap();
-        stf::decode_bid(body.signed_bid().unwrap()).unwrap()
+        let fork = SignedBlockLayout::at_slot(&self.tile.spec, self.proposal.slot).body_fork();
+        let body = BodyOffsets::validated(&bytes[84..], fork).unwrap();
+        signed_bid_message(body.signed_bid().unwrap())
     }
 }
 
-fn mock_block_hash(payload: &[u8], attrs: &EnginePreparePayloadReq) -> [u8; 32] {
-    ExecutionBlockHeader::gloas(
-        payload,
-        &attrs.attrs_parent_beacon_block_root,
-        &EMPTY_EXECUTION_REQUESTS,
-    )
-    .unwrap()
-    .hash()
+fn mock_block_hash(payload: &[u8], attrs: &EnginePreparePayloadReq, requests: &[u8]) -> [u8; 32] {
+    ExecutionBlockHeader::gloas(payload, &attrs.attrs_parent_beacon_block_root, requests)
+        .unwrap()
+        .hash()
+}
+
+fn signed_bid_message(signed: &[u8]) -> ExecutionPayloadBid {
+    let message_at = u32::from_le_bytes(signed[..4].try_into().unwrap()) as usize;
+    ExecutionPayloadBid::from_ssz(&signed[message_at..]).unwrap()
 }
 
 #[test]

@@ -33,13 +33,13 @@ thread_park = ["flux/park"]
 test_util = ["silver_common/test-util"]
 
 [dev-dependencies]
-silver_common = { workspace = true, features = ["test-util"] }
 criterion.workspace = true
 hdrhistogram.workspace = true
 ipnet-trie = "0.3.0"
 pprof.workspace = true
 rand.workspace = true
 rand_core.workspace = true
+silver_common = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 
 [lints]

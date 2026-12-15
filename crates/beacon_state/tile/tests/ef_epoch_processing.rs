@@ -432,7 +432,9 @@ fn ptc_window(fork: &str) {
         let (view, epoch, _) = s.view();
         let current_epoch = view.slot.reader().current_epoch();
         let mut epoch_w = epoch.roll_inheriting(sid.epoch_idx);
-        stf::process_ptc_window(&view, &mut epoch_w, current_epoch);
+        let mut buf = Vec::new();
+        let lookahead = stf::EpochShuffling::lookahead(&view, current_epoch, &mut buf);
+        stf::process_ptc_window(&view, &mut epoch_w, current_epoch, &lookahead);
         s.state_id = view.commit(Some(epoch_w.commit()), sid.longtail_idx);
     });
 }

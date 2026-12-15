@@ -7,8 +7,7 @@ use silver_common::ssz_view::{
 };
 
 pub fn process_validator_pq_registration_requests(view: &mut StateWriterView, data: &[u8]) {
-    for request in data.chunks_exact(VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE) {
-        let request = request.try_into().expect("VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE bytes");
+    for request in data.as_chunks::<VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE>().0 {
         process_validator_pq_registration_request(view, request);
     }
 }
@@ -41,8 +40,7 @@ fn process_validator_pq_registration_request(
 }
 
 pub fn process_builder_pq_registration_requests(view: &mut StateWriterView, data: &[u8]) {
-    for request in data.chunks_exact(BUILDER_PQ_REGISTRATION_REQUEST_SIZE) {
-        let request = request.try_into().expect("BUILDER_PQ_REGISTRATION_REQUEST_SIZE bytes");
+    for request in data.as_chunks::<BUILDER_PQ_REGISTRATION_REQUEST_SIZE>().0 {
         process_builder_pq_registration_request(view, request);
     }
 }

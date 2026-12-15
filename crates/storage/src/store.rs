@@ -25,6 +25,7 @@ use silver_common::{
     },
     typed,
 };
+use silver_config::RetentionConfig;
 
 use crate::{StorageCounters, tile::IoEvent};
 
@@ -107,13 +108,16 @@ impl Payload {
         }
     }
 
-    fn slots_retained(self, spec: &SpecConfig, epoch: u64) -> u64 {
-        match self {
+    fn slots_retained(self, retention: &RetentionConfig, spec: &SpecConfig, epoch: u64) -> u64 {
+        let epochs = match self {
             Payload::Block | Payload::Envelope => {
-                spec.min_epochs_for_block_requests(epoch) * SLOTS_PER_EPOCH
+                retention.block_epochs.unwrap_or_else(|| spec.min_epochs_for_block_requests(epoch))
             }
-            Payload::Column => spec.min_epochs_for_data_column_sidecars_requests * SLOTS_PER_EPOCH,
-        }
+            Payload::Column => {
+                retention.column_epochs.unwrap_or(spec.min_epochs_for_data_column_sidecars_requests)
+            }
+        };
+        epochs.saturating_mul(SLOTS_PER_EPOCH)
     }
 
     fn record_written(self) {
@@ -546,6 +550,7 @@ pub(super) struct Head {
 /// Unified blocks and data columns disk store.
 pub(super) struct Store {
     spec: Arc<SpecConfig>,
+    retention: RetentionConfig,
     store_dir: String,
     finalized: Finalized,
 
@@ -576,6 +581,11 @@ pub(super) struct Store {
 }
 
 impl Store {
+    pub(super) fn set_retention(&mut self, retention: RetentionConfig) {
+        self.retention = retention;
+        self.history.retention = retention;
+    }
+
     pub(super) fn grow_custody(&mut self, from_slot: u64, columns: u128) {
         self.finalized.grow_custody(from_slot, columns);
     }
@@ -610,6 +620,7 @@ impl Store {
         Ok(Self {
             history: History::new(spec.clone()),
             spec,
+            retention: RetentionConfig::default(),
             store_dir,
             finalized,
             unfinalized,
@@ -914,8 +925,11 @@ impl Store {
                     let end = start.saturating_add(count);
                     let mut columns: Vec<u64> =
                         DataColumnSidecarsByRangeRequestView::columns(&ssz[..len])
-                            .chunks_exact(8)
-                            .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+                            .as_chunks()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(u64::from_le_bytes)
                             .collect();
                     // Each slot serves its columns in ascending index order, once
                     // each, whatever order and repeats the request lists.
@@ -958,8 +972,11 @@ impl Store {
                             let id = DataColumnsByRootRequestView::identifier(buf, i);
                             let root = DataColumnsByRootIdentifierView::block_root(id);
                             let request_columns = DataColumnsByRootIdentifierView::columns(id)
-                                .chunks_exact(8)
-                                .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()));
+                                .as_chunks()
+                                .0
+                                .iter()
+                                .copied()
+                                .map(u64::from_le_bytes);
 
                             // Serve a specific block's columns regardless of
                             // canonicity: unfinalized (by block_root) first,

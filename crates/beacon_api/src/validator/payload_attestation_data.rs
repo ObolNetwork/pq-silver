@@ -62,6 +62,7 @@ mod tests {
         let owner = BeaconStateOwner::published_empty_test(SLOT);
         let mut spec = SpecConfig::mainnet();
         spec.gloas_fork_epoch = 0;
+        spec.pq_fork_epoch = 0;
         let mut ctx = test_ctx(&spec, owner.reader());
         ctx.node_status.target = Some(SyncUpdate::Following);
         ctx.node_status.wall_slot = SLOT;
@@ -83,9 +84,9 @@ mod tests {
     fn the_head_block_slot_answers_with_its_observation() {
         let ctx = ctx();
         let response = get(&ctx, "slot=9000", None);
-        assert!(std::str::from_utf8(&response).unwrap().contains("Eth-Consensus-Version: gloas"));
+        assert!(std::str::from_utf8(&response).unwrap().contains("Eth-Consensus-Version: pq"));
         let body = json(&response);
-        assert_eq!(body["version"], "gloas");
+        assert_eq!(body["version"], "pq");
         assert_eq!(body["data"]["beacon_block_root"], format!("0x{}", hex::encode(ROOT)));
         assert_eq!(body["data"]["slot"], "9000");
         assert_eq!(body["data"]["payload_present"], true);
@@ -118,6 +119,7 @@ mod tests {
         for query in ["", "slot=x", "slot=9001"] {
             assert_eq!(status_code(&get(&ctx, query, None)), "400", "{query:?}");
         }
+        ctx.spec.pq_fork_epoch = u64::MAX;
         ctx.spec.gloas_fork_epoch = u64::MAX;
         assert_eq!(status_code(&get(&ctx, "slot=9000", None)), "400");
     }

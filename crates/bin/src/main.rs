@@ -23,6 +23,7 @@ use silver_common::{
     cell_store::{CellStoreConfig, GOSSIP_DELIVERY_RETENTION},
     column_util::data_column_sidecar_len,
     profiler::enable_profiler,
+    set_attestation_subnets_pq,
     ssz_view::NUMBER_OF_COLUMNS,
     tracing::initialise_tracing_log_in_background,
     typed,
@@ -125,18 +126,26 @@ fn main() -> Result<(), Box<dyn Error>> {
     // `#[timed]` is inert until a process opts in.
     enable_profiler(APP_NAME);
 
+    silver_log::info!("loaded config: {config:#?}");
     #[cfg(not(feature = "metrics"))]
     if config.metrics.enabled {
         return Err("metrics.enabled requires building silver with --features metrics".into());
     }
     let chain_config = config.chain()?;
+    chain_config.require_pq_from_genesis()?;
+    chain_config.require_committee_count_in_range()?;
+    chain_config.require_subnet_count_in_range()?;
+    set_attestation_subnets_pq(chain_config.spec.attestation_subnet_count_pq as usize);
     chain_config.claim_data_dir_preset()?;
+    if config.pbs().is_some() {
+        return Err("PQ has no PBS: remove the [pbs] table and --pbs-endpoint".into());
+    }
     let io_worker_cores: &'static [usize] = Box::leak(Box::new([background.core]));
 
     let boot_checkpoint = BootCheckpoint::load(&chain_config)
         .inspect_err(|e| silver_log::error!(%e, "no boot checkpoint"))?;
     let booting_from_local_checkpoint = !boot_checkpoint.is_empty();
-    silver_log::info!("booting from local checkpoint: {booting_from_local_checkpoint}");
+    silver_log::info!("boot state loaded: {booting_from_local_checkpoint}");
 
     let genesis = Genesis::from_state(boot_checkpoint.ssz())?;
 
@@ -195,9 +204,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let boot_wall_slot = ticker.current_slot();
     let boot_epoch = boot_wall_slot / SLOTS_PER_EPOCH;
     let attnet_count = config.attestation_subnet_count();
-    let subnets = local_enr.node_id().attestation_subnets(boot_epoch, attnet_count);
+    let subnets =
+        local_enr.node_id().attestation_subnets(spec.fork_at(boot_epoch), boot_epoch, attnet_count);
+    let boot_format = spec.fork_at(boot_epoch);
     let mut gossip_topics = config.gossip_topics()?;
-    let mut configured_attnets = 0;
+    let mut configured_attnets = 0u64;
     let mut long_lived_syncnets = config.sync_committee_subnets().long_lived();
     // Configured subnet topics subscribe at boot, so duties never leave them.
     for topic in &gossip_topics {
@@ -208,8 +219,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let long_lived_attnets = u64::from_le_bytes(subnets) | configured_attnets;
-    local_enr.set_attnets(long_lived_attnets.to_le_bytes(), keypair.secret_key())?;
-    local_enr.set_syncnets(long_lived_syncnets, keypair.secret_key())?;
+    let advertised = long_lived_attnets & silver_common::attestation_subnet_mask(boot_format);
+    local_enr.set_attnets(advertised.to_le_bytes(), keypair.secret_key())?;
+    local_enr.set_syncnets(
+        if boot_format == silver_common::ForkName::Pq { 0 } else { long_lived_syncnets },
+        keypair.secret_key(),
+    )?;
     silver_log::info!(enr = local_enr.to_base64(), "local ENR on startup");
 
     // Cluster configuration
@@ -392,7 +407,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         chain_config.data_dir.clone(),
         booting_from_local_checkpoint,
         io_worker_cores,
-    )?;
+    )?
+    .with_retention(config.retention());
 
     let state_reader = beacon_state_tile.reader();
     let data_columns_tile = DataColumnsTile::new(

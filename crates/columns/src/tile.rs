@@ -16,16 +16,17 @@ use silver_common::TCacheRead;
 use silver_common::{
     BeaconStateEvent, BlockStage, ColumnOrigin, DataColumnsEvent, DataKind, EngineResp, ForkName,
     GossipTopic, LockedProposal, Nanos, NewGossipMsg, Origin, P2pStreamId, PeerEvent, Pending,
-    RequestId, RpcInbound, RpcOffence, RpcSeverity, SilverSpine, SilverSpineProducers, SszCache,
-    SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheTable, TILE_IDLE_WAIT, TProducer,
-    Unblocked, block_root,
+    RequestId, RpcInbound, RpcOffence, RpcSeverity, SignedBlockLayout, SilverSpine,
+    SilverSpineProducers, SszCache, SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheTable,
+    TILE_IDLE_WAIT, TProducer, Unblocked, block_root,
+    body_offsets::BodyOffsets,
     cell_store::{
         CellStoreConfig, CellStoreEvent, CellValidationOutcome, CommitmentContext, ContextData,
         RetentionEvent, StoreError,
     },
     column_util::{self as util, KzgScratch},
     routes,
-    ssz_view::{BYTES_PER_KZG_COMMITMENT, SignedBeaconBlockView, StatusView},
+    ssz_view::{BYTES_PER_KZG_COMMITMENT, StatusView},
     ticker::SlotTicker,
     typed,
 };
@@ -159,16 +160,20 @@ impl DataColumnsTile {
             }
         };
 
-        if !SignedBeaconBlockView::check_size(buffer) {
-            silver_log::debug!(?stream_id, "malformed block");
+        let Some(layout) = SignedBlockLayout::of(&self.spec, buffer) else {
+            silver_log::debug!(?stream_id, len = buffer.len(), "malformed block");
             return None;
-        }
-        let slot = SignedBeaconBlockView::slot(buffer);
+        };
+        let slot = layout.slot(buffer);
         if slot <= self.sync_state.data_availability_floor() {
             return None;
         }
+
         let fork = self.spec.body_fork_at_slot(slot);
-        let Some(commitments) = SignedBeaconBlockView::blob_kzg_commitments(buffer, fork) else {
+        let Some(commitments) = BodyOffsets::new(layout.body(buffer), fork)
+            .ok()
+            .and_then(|body| body.blob_commitments())
+        else {
             silver_log::debug!(slot, ?stream_id, "malformed commitment list");
             return None;
         };
@@ -414,7 +419,7 @@ impl DataColumnsTile {
             &mut self.tracker,
             producers,
         ) else {
-            return
+            return;
         };
         let Some(cells) = &mut self.cells else { return };
         if cells.store().context(&root).is_some() {
@@ -492,7 +497,7 @@ impl DataColumnsTile {
         producers: &mut SilverSpineProducers,
     ) {
         match t_read.buffer() {
-            Ok((buf, _)) if SignedBeaconBlockView::check_size(buf) => {}
+            Ok((buf, _)) if SignedBlockLayout::of(&self.spec, buf).is_some() => {}
             Ok((buf, _)) => {
                 silver_log::warn!(?stream_id, len = buf.len(), "malformed beacon block");
                 return;
@@ -710,13 +715,17 @@ impl DataColumnsTile {
     /// would have delivered it.
     pub fn ef_block(&mut self, ssz: TCacheRead, producers: &mut SilverSpineProducers) {
         let block: BlockPin = self.reader.acquire_in::<routes::PayloadCaches>(ssz).into();
-        if let Ok((buf, _)) = block.buffer() {
-            let slot = SignedBeaconBlockView::slot(buf);
+        if let Ok((buf, _)) = block.buffer() &&
+            let Some(layout) = SignedBlockLayout::of(&self.spec, buf)
+        {
+            let slot = layout.slot(buf);
             let fork = self.spec.body_fork_at_slot(slot);
             let root = block_root(buf, fork);
             self.validator.note_validated(root, slot);
             if fork.since_gloas() &&
-                let Some(commitments) = SignedBeaconBlockView::blob_kzg_commitments(buf, fork)
+                let Some(commitments) = BodyOffsets::new(layout.body(buf), fork)
+                    .ok()
+                    .and_then(|body| body.blob_commitments())
             {
                 self.validator.cache_gloas_commitments(root, slot, commitments);
             }
@@ -821,9 +830,14 @@ impl DataColumnsTile {
 
                 match t_read.buffer() {
                     Ok((buf, _)) => {
+                        let Some(layout) = SignedBlockLayout::of(&self.spec, buf) else {
+                            silver_log::error!(len = buf.len(), "persisted block is malformed");
+                            return latest_status_event;
+                        };
                         let fork = self.spec.body_fork_at_slot(slot);
-                        let Some(commitments) =
-                            SignedBeaconBlockView::blob_kzg_commitments(buf, fork)
+                        let Some(commitments) = BodyOffsets::new(layout.body(buf), fork)
+                            .ok()
+                            .and_then(|body| body.blob_commitments())
                         else {
                             silver_log::error!(slot, "malformed persisted commitment list");
                             return latest_status_event;
@@ -1031,6 +1045,7 @@ mod tests {
         ssz_view::{
             BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_PROOF, DATA_COLUMN_SIDECAR_MIN,
             DataColumnSidecarFuluView, NUMBER_OF_COLUMNS, SIGNED_BEACON_BLOCK_MIN,
+            SignedBeaconBlockView,
         },
         test_util::{ShmemDir, SynthBlock},
     };
@@ -1355,6 +1370,7 @@ mod tests {
             source: BlockSource::Rpc,
             parent_slot: None,
             parent_empty: false,
+            stf: None,
         }
     }
 

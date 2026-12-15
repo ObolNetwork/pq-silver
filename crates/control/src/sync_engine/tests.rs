@@ -1854,6 +1854,7 @@ fn empty_parent_owes_no_envelope() {
         source: BlockSource::Rpc,
         parent_slot: Some(1),
         parent_empty: true,
+        stf: None,
     });
 
     let issued = drive_all(&mut e, now);
@@ -1879,6 +1880,7 @@ fn empty_parent_owes_no_columns() {
         source: BlockSource::Rpc,
         parent_slot: Some(1),
         parent_empty: true,
+        stf: None,
     });
 
     let issued = drive_all(&mut e, now);
@@ -2169,6 +2171,7 @@ fn waiting_report_for_another_root_than_the_seen_block_is_ignored() {
         source: BlockSource::Rpc,
         parent_slot: Some(1),
         parent_empty: false,
+        stf: None,
     });
 
     e.on_sync_need(SyncNeed::columns_waiting([9; 32], 2, 0b111), Instant::now());

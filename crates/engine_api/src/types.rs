@@ -7,7 +7,8 @@ use silver_common::{
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BYTES_PER_BLOB, BeaconBlockBodyFuluView,
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, NUMBER_OF_COLUMNS,
-        SIGNED_BEACON_BLOCK_MIN, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView,
+        SIGNED_BEACON_BLOCK_MIN, SignedBeaconBlockView, SignedExecutionPayloadEnvelopePqView,
+        SignedExecutionPayloadEnvelopeView,
     },
 };
 use simd_json::{
@@ -358,7 +359,7 @@ pub(crate) fn write_new_payload_params_fulu(
     append_hex(SignedBeaconBlockView::parent_root(data), out);
     out.push(b'"');
 
-    write_execution_requests_json::<3>(&body[execution_requests_offset..], out)?;
+    write_execution_requests_json(&body[execution_requests_offset..], &FULU_REQUEST_TYPES, out)?;
 
     out.push(b']');
 
@@ -375,10 +376,15 @@ pub(crate) fn write_new_payload_params_gloas(
     versioned_hashes: &[[u8; 32]],
     out: &mut Vec<u8>,
 ) -> Result<(), crate::EngineError> {
-    if !SignedExecutionPayloadEnvelopeView::check_size(data) {
+    // The first offset tells the signature schemes apart.
+    let pq = SignedExecutionPayloadEnvelopePqView::check_size(data);
+    let envelope = if pq {
+        SignedExecutionPayloadEnvelopePqView::message(data)
+    } else if SignedExecutionPayloadEnvelopeView::check_size(data) {
+        SignedExecutionPayloadEnvelopeView::message(data)
+    } else {
         return Err(crate::EngineError::Ssz("execution payload envelope malformed".into()));
-    }
-    let envelope = SignedExecutionPayloadEnvelopeView::message(data);
+    };
     if !ExecutionPayloadEnvelopeView::check_size(envelope) {
         return Err(crate::EngineError::Ssz("execution payload envelope malformed".into()));
     }
@@ -394,15 +400,16 @@ pub(crate) fn write_new_payload_params_gloas(
     out.push(b'"');
 
     let requests = ExecutionPayloadEnvelopeView::execution_requests(envelope);
-    match RequestsLayout::of(requests) {
-        Some(RequestsLayout::Gloas) => {
-            write_execution_requests_json::<{ RequestsLayout::Gloas.list_count() }>(requests, out)?
+    let types = if pq {
+        &PQ_REQUEST_TYPES[..]
+    } else {
+        match RequestsLayout::of(requests) {
+            Some(RequestsLayout::Gloas) => &GLOAS_REQUEST_TYPES[..],
+            Some(RequestsLayout::Heze) => &HEZE_REQUEST_TYPES[..],
+            None => return Err(crate::EngineError::Ssz("execution_requests has no layout".into())),
         }
-        Some(RequestsLayout::Heze) => {
-            write_execution_requests_json::<{ RequestsLayout::Heze.list_count() }>(requests, out)?
-        }
-        None => return Err(crate::EngineError::Ssz("execution_requests has no layout".into())),
-    }
+    };
+    write_execution_requests_json(requests, types, out)?;
 
     out.push(b']');
 
@@ -489,34 +496,42 @@ fn write_execution_payload_obj(
     Ok(())
 }
 
-/// The EIP-7685 `executionRequests` JSON array (per EIP-7685: only non-empty
-/// request types included, type byte prepended). Shared by the block and
-/// envelope newPayload encoders. `N` is the request-list count — the type
-/// byte is the list's position: fulu has 3 (deposits 0x00, withdrawals 0x01,
-/// consolidations 0x02), gloas 5 (EIP-8282 adds builder_deposits 0x03 and
-/// builder_exits 0x04), heze 7 (EIP-8483 adds validator_pq_registrations 0x05
-/// and builder_pq_registrations 0x06).
-fn write_execution_requests_json<const N: usize>(
+/// EIP-7685 request types, one per `ExecutionRequests` list in serialization
+/// order.
+const FULU_REQUEST_TYPES: [u8; 3] = [0, 1, 2];
+const GLOAS_REQUEST_TYPES: [u8; RequestsLayout::Gloas.list_count()] = [0, 1, 2, 3, 4];
+const HEZE_REQUEST_TYPES: [u8; RequestsLayout::Heze.list_count()] = [0, 1, 2, 3, 4, 5, 6];
+/// PQ removed the 0x05 and 0x06 registrations.
+const PQ_REQUEST_TYPES: [u8; 8] = [0, 1, 2, 3, 4, 7, 8, 9];
+
+fn request_types(fork: ForkName) -> &'static [u8] {
+    match fork {
+        ForkName::Pq => &PQ_REQUEST_TYPES,
+        ForkName::Heze => &HEZE_REQUEST_TYPES,
+        ForkName::Gloas | ForkName::Eip8483 => &GLOAS_REQUEST_TYPES,
+        _ => &FULU_REQUEST_TYPES,
+    }
+}
+
+fn write_execution_requests_json(
     er: &[u8],
+    request_types: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<(), crate::EngineError> {
-    if er.len() < 4 * N {
+    let n = request_types.len();
+    if er.len() < 4 * n {
         return Err(crate::EngineError::Ssz("execution_requests too short".into()));
     }
-    let mut offs = [0usize; N];
-    for (i, off) in offs.iter_mut().enumerate() {
-        *off = u32::from_le_bytes(er[4 * i..4 * i + 4].try_into().unwrap()) as usize;
-    }
-    let in_order = offs.windows(2).all(|w| w[0] <= w[1]);
-    if offs[0] < 4 * N || !in_order || offs[N - 1] > er.len() {
+    let offset = |i: usize| u32::from_le_bytes(er[4 * i..4 * i + 4].try_into().unwrap()) as usize;
+    let end = |i: usize| if i + 1 < n { offset(i + 1) } else { er.len() };
+    if offset(0) < 4 * n || (0..n).any(|i| offset(i) > end(i)) {
         return Err(crate::EngineError::Ssz("invalid execution_requests offsets".into()));
     }
 
     out.extend_from_slice(b",[");
     let mut first = true;
-    for i in 0..N {
-        let type_byte = i as u8;
-        let data = &er[offs[i]..offs.get(i + 1).copied().unwrap_or(er.len())];
+    for (i, &type_byte) in request_types.iter().enumerate() {
+        let data = &er[offset(i)..end(i)];
         if data.is_empty() {
             continue;
         }
@@ -769,13 +784,7 @@ pub(crate) fn json_get_payload_to_tcache(
     }
 
     let requests_at = out.len();
-    if fork.since_heze() {
-        encode_execution_requests::<{ RequestsLayout::Heze.list_count() }>(exec_requests, out)?;
-    } else if is_gloas {
-        encode_execution_requests::<{ RequestsLayout::Gloas.list_count() }>(exec_requests, out)?;
-    } else {
-        encode_execution_requests::<3>(exec_requests, out)?;
-    }
+    encode_execution_requests(exec_requests, request_types(fork), out)?;
     let requests_len = out.len() - requests_at;
 
     for proof in array_items(proofs) {
@@ -800,13 +809,17 @@ pub(crate) fn json_get_payload_to_tcache(
     Ok(())
 }
 
-fn encode_execution_requests<const N: usize>(
+/// Spec `get_execution_requests`, into `ExecutionRequests` SSZ with a list
+/// per type in `request_types`.
+fn encode_execution_requests(
     requests: Option<TapeArray<'_, '_>>,
+    request_types: &[u8],
     out: &mut FrameOut<'_>,
 ) -> Result<(), crate::EngineError> {
     let invalid = |why: &str| crate::EngineError::Ssz(format!("executionRequests: {why}"));
 
-    let mut data = [""; N];
+    let mut data = [""; PQ_REQUEST_TYPES.len()];
+    let data = &mut data[..request_types.len()];
     let mut previous_type = None;
     for request in array_items(requests) {
         let hex = request
@@ -818,18 +831,18 @@ fn encode_execution_requests<const N: usize>(
         }
         let request_type =
             u8::from_str_radix(&hex[..2], 16).map_err(|_| invalid("bad request type"))?;
-        if request_type as usize >= N {
+        let Some(list) = request_types.iter().position(|&known| known == request_type) else {
             return Err(invalid("unknown request type"));
-        }
+        };
         if previous_type.is_some_and(|previous| request_type <= previous) {
             return Err(invalid("request types out of order"));
         }
         previous_type = Some(request_type);
-        data[request_type as usize] = &hex[2..];
+        data[list] = &hex[2..];
     }
 
     let container = out.len();
-    out.zeroed(4 * N);
+    out.zeroed(4 * data.len());
     for (i, hex) in data.iter().enumerate() {
         let offset = (out.len() - container) as u32;
         out[container + 4 * i..container + 4 * i + 4].copy_from_slice(&offset.to_le_bytes());
@@ -898,7 +911,9 @@ pub(crate) fn json_get_blobs_to_tcache(
 
 #[cfg(test)]
 mod tests {
-    use silver_common::{TCache, TCacheId, TCacheProducer, TProducer, TapeScratch};
+    use silver_common::{
+        TCache, TCacheId, TCacheProducer, TProducer, TapeScratch, ssz_view::XMSS_SIGNATURE_SIZE,
+    };
     use simd_json::{
         owned::to_value,
         prelude::{ValueAsArray, ValueAsMutObject, ValueAsScalar, ValueObjectAccess},
@@ -989,14 +1004,20 @@ mod tests {
         out
     }
 
-    // Wraps a payload + 5-list gloas ExecutionRequests in a
+    // Wraps a payload + BLS fork ExecutionRequests in a
     // SignedExecutionPayloadEnvelope (zeroed signature and roots).
     fn make_signed_envelope<const LISTS: usize>(
         payload: &[u8],
         requests: [&[u8]; LISTS],
     ) -> Vec<u8> {
-        let mut out = vec![0u8; 100];
-        out[0..4].copy_from_slice(&100u32.to_le_bytes());
+        signed_envelope(96, payload, &requests)
+    }
+
+    /// The fixed part is the message offset, then a `signature_len` signature.
+    fn signed_envelope(signature_len: usize, payload: &[u8], requests: &[&[u8]]) -> Vec<u8> {
+        let fixed = 4 + signature_len;
+        let mut out = vec![0u8; fixed];
+        out[0..4].copy_from_slice(&(fixed as u32).to_le_bytes());
 
         let msg = out.len();
         out.resize(msg + 80, 0);
@@ -1005,12 +1026,12 @@ mod tests {
         out[msg + 4..msg + 8].copy_from_slice(&requests_off.to_le_bytes());
         out.extend_from_slice(payload);
 
-        let mut off = 4 * LISTS as u32;
-        for r in &requests {
+        let mut off = 4 * requests.len() as u32;
+        for r in requests {
             out.extend_from_slice(&off.to_le_bytes());
             off += r.len() as u32;
         }
-        for r in &requests {
+        for r in requests {
             out.extend_from_slice(r);
         }
         out
@@ -1488,6 +1509,22 @@ mod tests {
         assert_eq!(reqs[4].as_str(), Some("0x0455"));
     }
 
+    /// PQ's eight lists skip the removed 0x05 and 0x06 registrations.
+    #[test]
+    fn write_new_payload_params_pq_request_types() {
+        let payload = make_gloas_payload(&[], &[], 1);
+        let requests: [&[u8]; 8] = [&[0x11], &[], &[], &[], &[0x55], &[0x77], &[], &[0x99]];
+        let envelope = signed_envelope(XMSS_SIGNATURE_SIZE, &payload, &requests);
+
+        let mut out = Vec::new();
+        write_new_payload_params_gloas(&envelope, &[], &mut out).unwrap();
+
+        let val = simd_json::to_borrowed_value(&mut out).unwrap();
+        let reqs: Vec<_> =
+            val.as_array().unwrap()[3].as_array().unwrap().iter().map(|r| r.as_str()).collect();
+        assert_eq!(reqs, [Some("0x0011"), Some("0x0455"), Some("0x0777"), Some("0x0999")]);
+    }
+
     #[test]
     fn write_new_payload_params_heze_seven_request_types() {
         let payload = make_gloas_payload(&[], &[], 1);
@@ -1590,28 +1627,16 @@ mod tests {
     }
 
     fn payload_frame(json: &mut [u8]) -> Result<Vec<u8>, crate::EngineError> {
-        payload_frame_for_fork(json, false)
+        payload_frame_for_fork(json, ForkName::Fulu)
     }
 
     fn payload_frame_for_fork(
         json: &mut [u8],
-        is_gloas: bool,
+        fork: ForkName,
     ) -> Result<Vec<u8>, crate::EngineError> {
         let (mut scratch, mut producer) = (TapeScratch::new(FRAME_SLACK), frames());
         encode(&mut scratch, &mut producer, json, |root, out| {
-            json_get_payload_to_tcache(
-                root,
-                out,
-                if is_gloas { ForkName::Gloas } else { ForkName::Fulu },
-            )
-        })
-        .map(|((), f)| f)
-    }
-
-    fn heze_payload_frame(json: &mut [u8]) -> Result<Vec<u8>, crate::EngineError> {
-        let (mut scratch, mut producer) = (TapeScratch::new(FRAME_SLACK), frames());
-        encode(&mut scratch, &mut producer, json, |root, out| {
-            json_get_payload_to_tcache(root, out, ForkName::Heze)
+            json_get_payload_to_tcache(root, out, fork)
         })
         .map(|((), f)| f)
     }
@@ -1699,7 +1724,7 @@ mod tests {
         ]);
         let mut json = simd_json::to_vec(&root).unwrap();
 
-        let bytes = heze_payload_frame(&mut json.clone()).unwrap();
+        let bytes = payload_frame_for_fork(&mut json.clone(), ForkName::Heze).unwrap();
         let frame = PayloadFrame::parse(&bytes).unwrap();
         let mut requests = [28u32, 28, 28, 28, 28, 96, 228]
             .into_iter()
@@ -1710,13 +1735,13 @@ mod tests {
         }
         assert_eq!(frame.execution_requests, requests);
 
-        // Gloas has no PQ registration lists.
-        assert!(payload_frame_for_fork(&mut json, true).is_err());
+        assert!(payload_frame_for_fork(&mut json.clone(), ForkName::Eip8483).is_err());
+        assert!(payload_frame_for_fork(&mut json, ForkName::Gloas).is_err());
     }
 
     #[test]
     fn get_payload_v6_preserves_gloas_fields_and_builder_requests() {
-        let bytes = payload_frame_for_fork(&mut gloas_payload_json(), true).unwrap();
+        let bytes = payload_frame_for_fork(&mut gloas_payload_json(), ForkName::Gloas).unwrap();
         let frame = PayloadFrame::parse(&bytes).unwrap();
 
         // Shift the independent Fulu fixture's variable section by the new fields'
@@ -1753,10 +1778,11 @@ mod tests {
             let mut json = gloas_payload_json();
             let mut root = simd_json::to_owned_value(&mut json).unwrap();
             root["result"]["executionPayload"][field] = simd_json::OwnedValue::from(());
-            let result = payload_frame_for_fork(&mut simd_json::to_vec(&root).unwrap(), true);
+            let result =
+                payload_frame_for_fork(&mut simd_json::to_vec(&root).unwrap(), ForkName::Gloas);
             assert!(result.is_err(), "{field} cannot be null");
         }
-        assert!(payload_frame_for_fork(&mut get_payload_json(), true).is_err());
+        assert!(payload_frame_for_fork(&mut get_payload_json(), ForkName::Gloas).is_err());
     }
 
     #[test]
@@ -1764,9 +1790,29 @@ mod tests {
         let mut json = gloas_payload_json();
         let mut root = simd_json::to_owned_value(&mut json).unwrap();
         root["result"]["executionRequests"] = simd_json::json!([]);
-        let bytes = payload_frame_for_fork(&mut simd_json::to_vec(&root).unwrap(), true).unwrap();
+        let bytes = payload_frame_for_fork(&mut simd_json::to_vec(&root).unwrap(), ForkName::Gloas)
+            .unwrap();
         let frame = PayloadFrame::parse(&bytes).unwrap();
         assert_eq!(frame.execution_requests, [20u32.to_le_bytes(); 5].as_flattened());
+    }
+
+    /// PQ's eight lists skip the removed 0x05 and 0x06 registrations.
+    #[test]
+    fn get_payload_pq_places_each_request_type_in_its_list() {
+        let pq_requests = |requests| {
+            let mut json = gloas_payload_json();
+            let mut root = simd_json::to_owned_value(&mut json).unwrap();
+            root["result"]["executionRequests"] = requests;
+            payload_frame_for_fork(&mut simd_json::to_vec(&root).unwrap(), ForkName::Pq)
+        };
+
+        let bytes = pq_requests(simd_json::json!(["0x0011", "0x0722", "0x0933"])).unwrap();
+        let frame = PayloadFrame::parse(&bytes).unwrap();
+        let offsets = [32u32, 33, 33, 33, 33, 33, 34, 34];
+        let mut expected: Vec<u8> = offsets.into_iter().flat_map(u32::to_le_bytes).collect();
+        expected.extend([0x11, 0x22, 0x33]);
+        assert_eq!(frame.execution_requests, expected);
+        assert!(pq_requests(simd_json::json!(["0x0500"])).is_err(), "removed in PQ");
     }
 
     #[test]
@@ -1781,7 +1827,10 @@ mod tests {
             let mut json = gloas_payload_json();
             let mut root = simd_json::to_owned_value(&mut json).unwrap();
             root["result"]["executionRequests"] = requests;
-            assert!(payload_frame_for_fork(&mut simd_json::to_vec(&root).unwrap(), true).is_err());
+            assert!(
+                payload_frame_for_fork(&mut simd_json::to_vec(&root).unwrap(), ForkName::Gloas)
+                    .is_err()
+            );
         }
     }
 

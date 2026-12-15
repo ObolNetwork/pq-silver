@@ -1,11 +1,11 @@
 use flux::spine::SpineProducers;
-use silver_beacon_state_data::{B256, SLOTS_PER_EPOCH, Slot};
+use silver_beacon_state_data::{B256, BodyOffsets, SLOTS_PER_EPOCH, Slot};
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, P2pStreamId, PeerEvent, Pending, RpcOffence,
-    RpcSeverity, SyncNeed, Unblocked, hex32,
+    RpcSeverity, StfStamp, SyncNeed, Unblocked, hex32,
     metrics::timed,
     routes::BlockPin,
-    ssz_view::{ExecutionPayloadBidView, SignedBeaconBlockView},
+    ssz_view::{ExecutionPayloadBidView, SignedBeaconBlockPqView, SignedBeaconBlockView},
 };
 
 use super::{
@@ -186,8 +186,9 @@ impl BeaconStateTile {
             debug_assert!(false, "park_block: unexpected feedback {feedback:?}");
             return;
         };
-        let slot = SignedBeaconBlockView::slot(data);
-        let proposer_index = SignedBeaconBlockView::proposer_index(data);
+        let layout = self.block_layout(data).expect("a parked block passed precheck");
+        let slot = layout.slot(data);
+        let proposer_index = layout.proposer_index(data);
         if matches!(block.meta, BlockArrival::Gossip(_)) &&
             self.pending_blocks.holds_other_proposal(slot, proposer_index, &block_root)
         {
@@ -214,6 +215,7 @@ impl BeaconStateTile {
                 block_root,
                 BlockStage::AwaitParent,
                 block_source,
+                None,
                 producers,
             );
         }
@@ -225,19 +227,27 @@ impl BeaconStateTile {
         block_root: B256,
         stage: BlockStage,
         source: BlockSource,
+        stf: Option<StfStamp>,
         producers: &mut Producers,
     ) {
-        let parent_root = *SignedBeaconBlockView::parent_root(data);
-        let slot = SignedBeaconBlockView::slot(data);
+        let Ok(layout) = self.block_layout(data) else {
+            debug_assert!(false, "emit_block_received: block without a layout");
+            return;
+        };
+        let parent_root = layout.parent_root(data);
+        let slot = layout.slot(data);
         let parent =
             self.fork_choice.find_node_idx(&parent_root).map(|idx| self.fork_choice.node(idx));
-        let fork = self.spec.body_fork_at_slot(slot);
         let parent_empty = parent.is_some_and(|parent| {
+            let fork = self.spec.body_fork_at_slot(slot);
             fork.since_gloas() &&
-                SignedBeaconBlockView::gloas_bid(data, fork).is_some_and(|bid| {
-                    *ExecutionPayloadBidView::parent_block_hash(bid) !=
-                        parent.payload.bid_block_hash
-                })
+                BodyOffsets::new(layout.body(data), fork)
+                    .ok()
+                    .and_then(|body| body.bid())
+                    .is_some_and(|bid| {
+                        *ExecutionPayloadBidView::parent_block_hash(bid) !=
+                            parent.payload.bid_block_hash
+                    })
         });
         producers.produce(BeaconStateEvent::BlockReceived {
             slot,
@@ -246,6 +256,7 @@ impl BeaconStateTile {
             source,
             parent_slot: parent.map(|parent| parent.slot),
             parent_empty,
+            stf,
         });
     }
 
@@ -261,7 +272,7 @@ impl BeaconStateTile {
             return false;
         };
 
-        if !SignedBeaconBlockView::check_size(data) {
+        if !SignedBeaconBlockView::check_size(data) && !SignedBeaconBlockPqView::check_size(data) {
             producers.produce(PeerEvent::RpcMisbehaviour {
                 p2p_peer: sender.peer(),
                 severity: RpcSeverity::LowTolerance,

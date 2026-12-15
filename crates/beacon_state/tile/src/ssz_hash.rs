@@ -1,12 +1,12 @@
 use flux_profiler::timed;
 use silver_beacon_state_data::{
     Checkpoint, EPOCHS_PER_HISTORICAL_VECTOR, EPOCHS_PER_SLASHINGS_VECTOR, ExecutionPayloadHeader,
-    Fork, SLOTS_PER_HISTORICAL_ROOT, StateView, hash_tree_root_block_header,
+    Fork, ForkName, SLOTS_PER_HISTORICAL_ROOT, StateView, hash_tree_root_block_header,
 };
 pub use silver_common::ssz_hash::*;
 use silver_common::{merkle::*, ssz_view::SYNC_SUBCOMMITTEE_BITS_SIZE};
 
-use crate::ssz_hash_gloas::BeaconStateGloas;
+use crate::{ssz_hash_gloas::BeaconStateGloas, ssz_hash_pq::BeaconStatePq};
 
 pub fn hash_tree_root_sync_contribution(
     slot: u64,
@@ -49,7 +49,9 @@ pub fn hash_checkpoint(cp: &Checkpoint) -> B256 {
 #[inline]
 #[timed]
 pub fn hash_tree_root_state(rv: &StateView) -> B256 {
-    if rv.since_gloas() {
+    if rv.is_pq() {
+        BeaconStatePq::hash_tree_root(rv)
+    } else if rv.since_gloas() {
         BeaconStateGloas::hash_tree_root(rv)
     } else {
         hash_tree_root_state_fulu(rv)
@@ -70,7 +72,7 @@ pub(crate) fn hash_common_fields(rv: &StateView, execution_field: B256) -> [B256
     let lt = rv.longtail.state();
     // Heze (EIP-8015) leaves these as inactive zero fields.
     let [eth1_data, eth1_data_votes, eth1_deposit_index, deposit_requests_start_index] =
-        if rv.since_heze() {
+        if rv.epoch.fork_name(rv.imm) == ForkName::Heze {
             [ZERO_HASH; 4]
         } else {
             [

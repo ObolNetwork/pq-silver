@@ -1,15 +1,20 @@
 use silver_beacon_state_data::{
-    BodyOffsets, BuilderPendingWithdrawal, EpochView, SLOTS_PER_EPOCH, Slot, SpecConfig,
-    StateWriterView,
+    B256, BodyOffsets, BuilderPendingWithdrawal, EpochView, ForkName, SLOTS_PER_EPOCH, Slot,
+    SpecConfig, StateWriterView,
 };
 use silver_common::{
-    ssz_hash_gloas::{ExecutionRequestsView, RequestsLayout},
+    ssz_hash_gloas::{
+        ExecutionRequestsView, RequestCountOutOfBounds, RequestsLayout as BlsRequestsLayout,
+    },
+    ssz_hash_pq::{
+        EMPTY_EXECUTION_REQUESTS_PQ, EMPTY_EXECUTION_REQUESTS_PQ_ROOT, ExecutionRequestsPqView,
+    },
     ssz_view::ExecutionPayloadBidView,
 };
 
 use super::builders::{
     BUILDER_DEPOSIT_SSZ, BUILDER_EXIT_SSZ, process_builder_deposit_request,
-    process_builder_exit_request, settle_builder_payment,
+    process_builder_exit_request, process_builder_preregistration_requests, settle_builder_payment,
 };
 use crate::{
     error::ParentExecutionPayloadError as E,
@@ -17,7 +22,9 @@ use crate::{
         heze::{
             process_builder_pq_registration_requests, process_validator_pq_registration_requests,
         },
-        process_consolidation_requests, process_deposit_requests, process_withdrawal_requests,
+        process_consolidation_requests, process_deposit_requests,
+        process_validator_preregistration_requests, process_voluntary_exit_requests,
+        process_withdrawal_requests,
     },
 };
 
@@ -39,10 +46,8 @@ pub fn process_parent_execution_payload(
     let bid_parent_block_hash = *ExecutionPayloadBidView::parent_block_hash(bid);
     let parent_bid = &view.slot.state().latest_execution_payload_bid;
 
-    let layout = RequestsLayout::for_fork(epoch.since_heze(view.imm));
-    if RequestsLayout::of(requests) != Some(layout) ||
-        !ExecutionRequestsView::check_canonical(requests)
-    {
+    let layout = RequestsLayout::for_fork(epoch.fork_name(view.imm));
+    if !layout.check_canonical(requests) {
         return Err(E::Malformed);
     }
 
@@ -57,24 +62,105 @@ pub fn process_parent_execution_payload(
     // Parent was FULL: the carried requests must match the parent bid's
     // commitment. A bid from before Heze committed to the Gloas container,
     // which the upgrade cannot recompute.
-    let committed_as = if parent_bid.slot / SLOTS_PER_EPOCH < cfg.heze_fork_epoch {
+    let got = if layout == RequestsLayout::Heze &&
+        parent_bid.slot / SLOTS_PER_EPOCH < cfg.heze_fork_epoch
+    {
         let [.., validator_pq_registrations, builder_pq_registrations] =
             ExecutionRequestsView::sections(requests);
         if !validator_pq_registrations.is_empty() || !builder_pq_registrations.is_empty() {
             return Err(E::PqRegistrationsBeforeHeze);
         }
-        RequestsLayout::Gloas
+        ExecutionRequestsView::hash_tree_root_as(requests, BlsRequestsLayout::Gloas)
     } else {
-        layout
+        layout.hash_tree_root(requests)
     };
     let expected = parent_bid.execution_requests_root;
-    let got = ExecutionRequestsView::hash_tree_root_as(requests, committed_as);
     if got != expected {
         return Err(E::RequestsRootMismatch { expected, got });
     }
-    ExecutionRequestsView::check_counts(requests)?;
+    layout.check_counts(requests)?;
     apply_parent_execution_payload(view, epoch, cfg, requests, parent_slot);
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestsLayout {
+    Gloas,
+    Heze,
+    Pq,
+}
+
+impl RequestsLayout {
+    pub(crate) fn for_fork(fork: ForkName) -> Self {
+        match fork {
+            ForkName::Pq => Self::Pq,
+            ForkName::Eip8483 => Self::Gloas,
+            ForkName::Heze => Self::Heze,
+            _ => Self::Gloas,
+        }
+    }
+
+    pub(crate) fn to_layout(self, requests: &[u8]) -> Box<[u8]> {
+        match self {
+            Self::Pq => requests.into(),
+            Self::Gloas | Self::Heze => ExecutionRequestsView::to_layout(
+                requests,
+                BlsRequestsLayout::for_fork(self == Self::Heze),
+            ),
+        }
+    }
+
+    pub(crate) fn hash_tree_root(self, requests: &[u8]) -> B256 {
+        match self {
+            Self::Gloas | Self::Heze => ExecutionRequestsView::hash_tree_root(requests),
+            Self::Pq => ExecutionRequestsPqView::hash_tree_root(requests),
+        }
+    }
+
+    pub(crate) fn empty(self) -> &'static [u8] {
+        match self {
+            Self::Gloas => BlsRequestsLayout::Gloas.empty(),
+            Self::Heze => BlsRequestsLayout::Heze.empty(),
+            Self::Pq => &EMPTY_EXECUTION_REQUESTS_PQ,
+        }
+    }
+
+    pub(crate) fn empty_root(self) -> B256 {
+        match self {
+            Self::Gloas => BlsRequestsLayout::Gloas.empty_root(),
+            Self::Heze => BlsRequestsLayout::Heze.empty_root(),
+            Self::Pq => *EMPTY_EXECUTION_REQUESTS_PQ_ROOT,
+        }
+    }
+
+    pub(crate) fn check_canonical(self, requests: &[u8]) -> bool {
+        match self {
+            Self::Gloas | Self::Heze => {
+                BlsRequestsLayout::of(requests) ==
+                    Some(BlsRequestsLayout::for_fork(self == Self::Heze)) &&
+                    ExecutionRequestsView::check_canonical(requests)
+            }
+            Self::Pq => ExecutionRequestsPqView::check_canonical(requests),
+        }
+    }
+
+    pub(crate) fn check_counts(self, requests: &[u8]) -> Result<(), RequestCountOutOfBounds> {
+        match self {
+            Self::Gloas | Self::Heze => ExecutionRequestsView::check_counts(requests),
+            Self::Pq => ExecutionRequestsPqView::check_counts(requests),
+        }
+    }
+
+    pub(crate) fn sections(self, requests: &[u8]) -> [&[u8]; 8] {
+        match self {
+            Self::Gloas | Self::Heze => {
+                let mut sections: [&[u8]; 8] = [&[]; 8];
+                sections[..7].copy_from_slice(&ExecutionRequestsView::sections(requests));
+                sections
+            }
+            Self::Pq => ExecutionRequestsPqView::sections(requests),
+        }
+    }
 }
 
 pub(crate) fn apply_parent_execution_payload(
@@ -107,15 +193,17 @@ pub(crate) fn apply_parent_execution_payload(
     }
 
     // The parent's deferred execution requests apply at this (child) slot.
+    let layout = RequestsLayout::for_fork(epoch.fork_name(view.imm));
     let [
         deposits,
         withdrawals,
         consolidations,
         builder_deposits,
         builder_exits,
-        validator_pq_registrations,
-        builder_pq_registrations,
-    ] = ExecutionRequestsView::sections(requests);
+        validator_requests,
+        builder_requests,
+        voluntary_exits,
+    ] = layout.sections(requests);
     process_deposit_requests(view, deposits);
     process_withdrawal_requests(view, cfg, withdrawals);
     process_consolidation_requests(view, cfg, consolidations);
@@ -134,8 +222,18 @@ pub(crate) fn apply_parent_execution_payload(
             &builder_exits[i * BUILDER_EXIT_SSZ..][..BUILDER_EXIT_SSZ],
         );
     }
-    process_validator_pq_registration_requests(view, validator_pq_registrations);
-    process_builder_pq_registration_requests(view, builder_pq_registrations);
+    match layout {
+        RequestsLayout::Pq => {
+            process_validator_preregistration_requests(view, validator_requests);
+            process_builder_preregistration_requests(view, builder_requests);
+            process_voluntary_exit_requests(view, cfg, voluntary_exits);
+        }
+        RequestsLayout::Heze => {
+            process_validator_pq_registration_requests(view, validator_requests);
+            process_builder_pq_registration_requests(view, builder_requests);
+        }
+        RequestsLayout::Gloas => {}
+    }
 
     let slot = view.slot.state_mut();
     slot.set_payload_available(parent_slot, true);

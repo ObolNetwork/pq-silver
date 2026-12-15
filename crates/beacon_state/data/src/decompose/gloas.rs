@@ -6,7 +6,7 @@ use super::common::{
 };
 use crate::{
     BeaconState, EpochStateFinalized, FinalizedBuilders, PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE,
-    PqRegistrationsGroup, SlotStateFinalized, SpecConfig,
+    PqRegistrationsGroup, Preregistrations, SlotStateFinalized, SpecConfig,
     gloas::{
         BUILDER_PENDING_PAYMENT_SSZ, BUILDER_PENDING_PAYMENTS_LEN,
         EXECUTION_PAYLOAD_AVAILABILITY_BYTES, PTC_WINDOW_LEN,
@@ -44,18 +44,19 @@ pub(crate) const GLOAS_FIXED_PART: usize =
     G_PTC_WINDOW + PTC_WINDOW_LEN * PTC_SIZE * size_of::<u64>();
 
 /// Heze (EIP-8483) appends the offsets of its two registration lists after
-/// `ptc_window`.
+/// `ptc_window` and PQ does the same.
 pub(crate) const fn fixed_part_len(layout: StateLayout) -> usize {
     match layout {
         StateLayout::Fulu | StateLayout::Gloas => layout.at(GLOAS_FIXED_PART),
         StateLayout::Heze => layout.at(GLOAS_FIXED_PART) + 2 * OFFSET,
+        StateLayout::Pq => layout.at(GLOAS_FIXED_PART) + 2 * OFFSET,
     }
 }
 
 /// Validated Gloas variable-field offsets: the Fulu-shaped `shared` set (with
 /// `eph` repurposed as the inactivity/historical_summaries boundary) plus the
-/// four Gloas-only var bodies and Heze's two, which sit empty at the end of a
-/// Gloas state.
+/// four Gloas-only var bodies, then Heze's two or PQ's three. Fields a layout
+/// lacks sit empty at the end of the SSZ.
 pub(crate) struct GloasOffsets {
     pub(crate) shared: Offsets,
     pub(crate) builders: usize,
@@ -64,6 +65,17 @@ pub(crate) struct GloasOffsets {
     pub(crate) payload_expected_withdrawals: usize,
     pub(crate) validator_pq_registrations: usize,
     pub(crate) builder_pq_registrations: usize,
+    pub(crate) validator_preregistrations: usize,
+    builder_preregistrations: usize,
+}
+
+impl GloasOffsets {
+    fn preregistrations(&self, ssz: &[u8]) -> Result<Preregistrations, DecomposeError> {
+        Preregistrations::from_ssz(
+            &ssz[self.validator_preregistrations..self.builder_preregistrations],
+            &ssz[self.builder_preregistrations..],
+        )
+    }
 }
 
 /// Decodes a state laid out as Gloas, or as a later fork that only drops
@@ -82,8 +94,10 @@ pub(super) fn decompose(
     let off = read_offsets(ssz, layout)?;
     let epoch = EpochStateFinalized::from_ssz_gloas(ssz, layout);
     let slot = SlotStateFinalized::from_ssz_gloas(ssz, &off)?;
-    let builders =
-        FinalizedBuilders::from_ssz(&ssz[off.builders..off.builder_pending_withdrawals])?;
+    let builders = FinalizedBuilders::from_ssz(
+        &ssz[off.builders..off.builder_pending_withdrawals],
+        layout.key_scheme(),
+    )?;
 
     // The shared tiers (eth1, validators, columns, longtail, pending) are
     // identical to Fulu given the offsets; `builders` bounds the
@@ -102,6 +116,7 @@ pub(super) fn decompose(
             &ssz[off.validator_pq_registrations..off.builder_pq_registrations],
             &ssz[off.builder_pq_registrations..],
         )?,
+        off.preregistrations(ssz)?,
         cfg,
     )
 }
@@ -128,7 +143,14 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
             let at = layout.at(GLOAS_FIXED_PART);
             (u32_le(ssz, at) as usize, u32_le(ssz, at + OFFSET) as usize)
         }
-        StateLayout::Fulu | StateLayout::Gloas => (ssz.len(), ssz.len()),
+        StateLayout::Fulu | StateLayout::Gloas | StateLayout::Pq => (ssz.len(), ssz.len()),
+    };
+    let [validator_preregistrations, builder_preregistrations] = match layout {
+        StateLayout::Pq => {
+            let at = layout.at(GLOAS_FIXED_PART);
+            [at, at + OFFSET].map(|at| u32_le(ssz, at) as usize)
+        }
+        StateLayout::Fulu | StateLayout::Gloas | StateLayout::Heze => [ssz.len(); 2],
     };
 
     let in_order = [historical_roots].into_iter().chain(eth1_votes).chain([
@@ -145,10 +167,13 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
         builder_pending_withdrawals,
         latest_execution_payload_bid,
         payload_expected_withdrawals,
-        validator_pq_registrations,
-        builder_pq_registrations,
     ]);
-    validate_offsets(in_order, fixed_part_len(layout), ssz.len())?;
+    let fork_tail: &[usize] = match layout {
+        StateLayout::Heze => &[validator_pq_registrations, builder_pq_registrations],
+        StateLayout::Pq => &[validator_preregistrations, builder_preregistrations],
+        StateLayout::Fulu | StateLayout::Gloas => &[],
+    };
+    validate_offsets(in_order.chain(fork_tail.iter().copied()), fixed_part_len(layout), ssz.len())?;
 
     Ok(GloasOffsets {
         // `eph` (Fulu's EPH offset) is unused in Gloas; set to `hist_summaries`
@@ -175,5 +200,7 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
         payload_expected_withdrawals,
         validator_pq_registrations,
         builder_pq_registrations,
+        validator_preregistrations,
+        builder_preregistrations,
     })
 }

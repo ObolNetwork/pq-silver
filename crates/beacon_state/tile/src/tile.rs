@@ -20,10 +20,10 @@ use silver_beacon_state_data::{
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
     DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange, HeadRoots, NewGossipMsg,
-    Origin, PayloadResolution, PayloadValidationStatus, PtcObservation, ReplayBlock, RequestId,
-    RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine, SyncNeed,
-    SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
-    hex32, routes,
+    Origin, PayloadResolution, PayloadValidationStatus, ProduceBlockFailure, PtcObservation,
+    ReplayBlock, RequestId, RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse,
+    SilverSpine, SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable,
+    TProducer, hex32, routes,
     ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
     typed,
@@ -36,10 +36,11 @@ use crate::{
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
     ssz_hash, stf,
     tile::{
-        attestation_pool::{AttestationPool, UnknownRootVotes},
+        arrival_timers::ArrivalTimers,
+        attestation_pool::{AttestationPool, UnknownRootPqVotes, UnknownRootVotes},
         attestation_root_memo::AttestationRootMemo,
         bid_pool::BidPool,
-        block_production::{BlockProduction, Proposal},
+        block_production::{BlockProduction, Proposal, Reveal, answer},
         bls_change_pool::BlsChangePool,
         envelope_arrivals::EnvelopeArrivals,
         epoch_boundary_precompute::{EpochBoundaryPrecompute, EpochTransitionJob},
@@ -62,6 +63,7 @@ use crate::{
     weak_subjectivity::{weak_subjectivity_period_fulu, weak_subjectivity_period_gloas},
 };
 
+mod arrival_timers;
 mod attestation_pool;
 mod precomputed_epochs;
 // `pub` for the crate's `attestation_root_memo` criterion bench.
@@ -94,6 +96,10 @@ mod sync_contribution_pool;
 mod validator_custody;
 
 pub use validator_custody::ValidatorCustody;
+
+/// Longest idle park. Payload, bid and aggregation deadlines are not slot
+/// phases, so the ticker does not bound them.
+const IDLE_WAKE: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Feedback {
@@ -195,6 +201,9 @@ struct Votes {
     checker: SignatureChecker,
     checked: Vec<Option<CheckedSignature>>,
     pending: Vec<(NewGossipMsg, gossip::PreparedVote, CheckedSignature)>,
+    pq_batch: Vec<BatchedVote>,
+    pq_prepared: Vec<(NewGossipMsg, gossip::PreparedPqVote)>,
+    pq_valid: Vec<bool>,
 }
 
 impl Votes {
@@ -205,6 +214,9 @@ impl Votes {
             checker: SignatureChecker::with_capacity(gossip::VOTE_BATCH_CAP),
             checked: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
             pending: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
+            pq_batch: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
+            pq_prepared: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
+            pq_valid: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
         }
     }
 }
@@ -240,6 +252,7 @@ pub struct BeaconStateTile {
     seen_aggregates: SeenAggregates,
     attestation_pool: AttestationPool,
     unknown_root_votes: UnknownRootVotes,
+    unknown_root_pq_votes: UnknownRootPqVotes,
     attestation_root_memo: AttestationRootMemo,
     votes: Votes,
     aggregates: AggregateBatch,
@@ -285,6 +298,7 @@ pub struct BeaconStateTile {
 
     initial_status_emitted: bool,
     cached_fork_digest: Option<(Epoch, [u8; 4])>,
+    pq_rpc_digests: Vec<[u8; 4]>,
 
     stf_scratch: stf::StfScratch,
     /// Every BLS verification the tile runs, for blocks and for gossip alike.
@@ -299,12 +313,13 @@ pub struct BeaconStateTile {
     /// Gloas: payload envelopes seen before their block entered fork choice.
     pending_envelopes: PendingEnvelopes,
     /// Signature → block root.
-    el_rejected_envelopes: FxHashMap<[u8; 96], B256>,
+    el_rejected_envelopes: FxHashMap<B256, B256>,
     envelope_arrivals: EnvelopeArrivals,
     /// Gload: payload bids for the current slot
     payload_bids_pool: BidPool,
     payload_execution_requests: PayloadExecutionRequests,
     payload_attestation_pool: PayloadAttestationPool,
+    arrival_timers: ArrivalTimers,
     seen_proposer_preferences: SeenProposerPreferences,
     /// Resolved pending-buffer admission / eviction / fallback bounds.
     pending_bounds: PendingBounds,
@@ -354,6 +369,14 @@ impl BeaconStateTile {
             );
         }
         let (anchor, anchor_header) = Self::roll_anchor(&mut owner, expected_root);
+        let pq_rpc_digests = spec
+            .digest_transition_epochs()
+            .into_iter()
+            .filter(|epoch| spec.fork_at(*epoch) == silver_common::ForkName::Pq)
+            .map(|epoch| {
+                spec.fork_digest_at(epoch, &owner.state().immutable.genesis_validators_root)
+            })
+            .collect();
         let mut tile = Self {
             sync_target: SyncUpdate::default(),
             ticker,
@@ -367,6 +390,7 @@ impl BeaconStateTile {
             seen_aggregates: SeenAggregates::new(),
             attestation_pool: AttestationPool::new(),
             unknown_root_votes: UnknownRootVotes::new(),
+            unknown_root_pq_votes: UnknownRootPqVotes::new(),
             votes: Votes::new(),
             aggregates: AggregateBatch::new(),
             seen_sync_msgs: std::array::from_fn(|_| SeenValidators::new(val_cap)),
@@ -401,6 +425,7 @@ impl BeaconStateTile {
             sent_fcu: None,
             initial_status_emitted: false,
             cached_fork_digest: None,
+            pq_rpc_digests,
             stf_scratch: stf::StfScratch::new(val_cap),
             sig_batch: bls::SigBatch::new(),
             pending_blocks: PendingBlocks::new(&syncing.pending),
@@ -410,6 +435,7 @@ impl BeaconStateTile {
             payload_bids_pool: BidPool::default(),
             payload_execution_requests: PayloadExecutionRequests::default(),
             payload_attestation_pool: PayloadAttestationPool::default(),
+            arrival_timers: ArrivalTimers::new(),
             seen_proposer_preferences: SeenProposerPreferences::default(),
             pending_bounds: syncing.pending,
             verify_weak_subjectivity,
@@ -756,8 +782,16 @@ impl BeaconStateTile {
         beacon_block_root: B256,
         producers: &mut Producers,
     ) {
-        let contribution =
-            self.sync_contribution_pool.contribution(slot, subcommittee_index, beacon_block_root);
+        // PQ has no sync committee.
+        let contribution = (!self.spec.is_pq_at_slot(slot))
+            .then(|| {
+                self.sync_contribution_pool.contribution(
+                    slot,
+                    subcommittee_index,
+                    beacon_block_root,
+                )
+            })
+            .flatten();
         let ssz = contribution.and_then(|contribution| {
             let written =
                 self.events_producer.write_with(SYNC_COMMITTEE_CONTRIBUTION_SIZE, |buffer| {
@@ -943,6 +977,7 @@ impl BeaconStateTile {
         // only as their committee's sum.
         self.attestation_pool.collapse_before(floor);
         self.unknown_root_votes.on_slot(slot);
+        self.unknown_root_pq_votes.on_slot(slot);
         self.sync_contribution_pool.prune_before(floor);
         self.payload_attestation_pool.prune_before(floor);
         self.seen_aggregates.prune_before(floor);
@@ -1025,6 +1060,12 @@ impl BeaconStateTile {
         self.consume_shared(adapter);
 
         adapter.consume(|m: NewGossipMsg, producers| {
+            if m.topic == GossipTopic::BeaconBlock &&
+                m.domain.format() == silver_common::ForkName::Pq
+            {
+                self.handle_gossip(m.ssz, m, true, producers);
+                return;
+            }
             silver_log::trace!(
                 topic = ?m.topic,
                 p2p_peer = ?m.stream_id.peer(),
@@ -1082,6 +1123,7 @@ impl BeaconStateTile {
             BeaconApiRequest::PublishBlock { ssz, hashed_body: Some(body), .. } => {
                 self.hold_submitted_body(ssz, body)
             }
+            BeaconApiRequest::AttestationDataServed { .. } => {}
             BeaconApiRequest::AggregateAttestation {
                 request_id,
                 slot,
@@ -1103,6 +1145,7 @@ impl BeaconStateTile {
             BeaconApiRequest::ProposerPreparations { preparations } => {
                 self.record_proposer_preparations(preparations, producers)
             }
+            BeaconApiRequest::BeaconCommitteeSubscriptions { .. } => {}
             BeaconApiRequest::PayloadAttributesWanted(wanted) => {
                 self.set_payload_attributes_wanted(wanted, producers)
             }
@@ -1119,6 +1162,9 @@ impl BeaconStateTile {
                 bid_policy,
                 builder_config_hash,
             } => {
+                let Some(randao_reveal) = Reveal::read(randao_reveal, &mut self.reader) else {
+                    return answer(producers, request_id, Err(ProduceBlockFailure::Internal));
+                };
                 let parent_root = self.head_block_root();
                 let proposal = Proposal {
                     slot,
@@ -1214,6 +1260,51 @@ impl BeaconStateTile {
         };
 
         let id = RequestId::from(application_id);
+
+        let pq = match response {
+            RpcResponse::BeaconBlock { fork_digest, ssz }
+                if id.is(DataKind::Block, Origin::Live) &&
+                    self.pq_rpc_digests.contains(&fork_digest) =>
+            {
+                Some((GossipTopic::BeaconBlock, ssz))
+            }
+            RpcResponse::ExecutionPayloadEnvelope { fork_digest, ssz }
+                if id.is(DataKind::Envelope, Origin::Live) &&
+                    self.pq_rpc_digests.contains(&fork_digest) =>
+            {
+                Some((GossipTopic::ExecutionPayload, ssz))
+            }
+            _ => None,
+        };
+        if let Some((topic, ssz)) = pq {
+            let acquired = self.reader.acquire(ssz);
+            let Ok((data, _)) = acquired.buffer() else { return };
+            if topic.check_pq_signed_message(data).is_err() {
+                producers.produce(silver_common::PeerEvent::RpcMisbehaviour {
+                    p2p_peer: stream_id.peer(),
+                    severity: silver_common::RpcSeverity::LowTolerance,
+                    offence: silver_common::RpcOffence::ChunkFraming,
+                });
+                return;
+            }
+            if topic == GossipTopic::BeaconBlock {
+                silver_log::debug!(?stream_id, "received PQ beacon block over rpc");
+                self.handle_rpc_block(
+                    stream_id,
+                    typed::Pin::<routes::PayloadCaches, _>::from(acquired).into(),
+                    false,
+                    producers,
+                );
+            } else {
+                self.handle_execution_payload_envelope(
+                    typed::Pin::<routes::PayloadCaches, _>::from(acquired.clone()).into(),
+                    data,
+                    BlockSource::Rpc,
+                    producers,
+                );
+            }
+            return;
+        }
 
         match response {
             RpcResponse::BeaconBlock { fork_digest: _, ssz }
@@ -1321,6 +1412,29 @@ impl BeaconStateTile {
     }
 
     pub fn ef_apply_payload_attestation(&mut self, ssz: &[u8]) -> bool {
+        use silver_beacon_state_data::xmss::SignatureCheck;
+        use silver_common::ssz_view::{
+            PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PayloadAttestationMessagePqView as Message,
+        };
+
+        if let Ok(message) = <&[u8; PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE]>::try_from(ssz) {
+            let resolved =
+                self.resolve_ptc_vote(Message::validator_index(message), Message::data(message));
+            let Ok((vote, state_id)) = resolved else { return false };
+            let rv = self.state.read_view(state_id);
+            let Some(pubkey) = rv.validator_xmss_pubkey(vote.validator as usize) else {
+                return false;
+            };
+            let domain = Self::ptc_domain(&mut self.fork_data_roots, &rv, vote.slot);
+            if !SignatureCheck::payload_attestation_message(message, pubkey, &domain).verify() {
+                return false;
+            }
+            if !self.record_pq_ptc_vote(&vote) {
+                return false;
+            }
+            self.recompute_head(|_| {});
+            return true;
+        }
         match self.prepare_ptc(ssz) {
             Ok(p) => {
                 let Some(signature) = CheckedSignature::parse(&p.signature) else {
@@ -1485,7 +1599,7 @@ impl Tile<SilverSpine> for BeaconStateTile {
     }
 
     fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
-        let idle = Instant::now() + TILE_IDLE_WAIT;
+        let idle = Instant::now() + IDLE_WAKE;
         // Only `following_loop` ticks the ticker; while syncing its next tick
         // stays in the past.
         if self.sync_target.is_syncing() {
@@ -1497,8 +1611,6 @@ impl Tile<SilverSpine> for BeaconStateTile {
 
     fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {
         self.open_tcaches().expect("tcache wiring");
-        self.bls_change_pool.with_producer(&adapter.producers);
-        self.exit_pool.with_producer(&adapter.producers);
         self.slashing_pool.with_producer(adapter.producers.beacon_events);
         true
     }
@@ -1516,7 +1628,6 @@ impl Tile<SilverSpine> for BeaconStateTile {
         } else {
             self.syncing_loop(adapter)
         }
-
         if self.fork_choice.take_head_moved() {
             self.announce_head_change(&mut adapter.producers);
         }

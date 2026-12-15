@@ -1,6 +1,7 @@
 use silver_beacon_state_data::{
-    BLSPubkey, Epoch, SLOTS_PER_EPOCH, ShufflingId, Slot, StateReadView, committee_at_position,
+    Epoch, SLOTS_PER_EPOCH, ShufflingId, Slot, StateReadView, committee_at_position,
 };
+use silver_common::{SlotSubnets, SubnetsBySlot};
 
 use crate::{
     ctx::ApiCtx,
@@ -8,6 +9,7 @@ use crate::{
     validator::{
         duties::{epoch_param, head_state_lags_boundary, requested_indices},
         shufflings::Shuffling,
+        subnet_subscriptions::submit_committee_subscriptions,
     },
 };
 
@@ -18,9 +20,13 @@ pub(crate) fn post_attester_duties(req: &Request<'_>, ctx: &ApiCtx, resp: &mut R
     let Some(indices) = requested_indices(req, resp) else {
         return;
     };
+    let window = SubnetsBySlot::window(ctx.node_status.wall_slot);
+    let is_pq = ctx.spec.is_pq_at(epoch);
+    let mut by_slot = SubnetsBySlot::default();
     let result = resp.try_json_body(|json| {
         ctx.read_state(|view| {
             json.restart();
+            by_slot = SubnetsBySlot::default();
             if head_state_lags_boundary(&view, epoch) {
                 return Err((503, "the head state has not crossed the epoch boundary yet"));
             }
@@ -40,36 +46,50 @@ pub(crate) fn post_attester_duties(req: &Request<'_>, ctx: &ApiCtx, resp: &mut R
             let Some(shuffling) = ctx.shufflings.get(id) else {
                 return Err((503, "the head state's shuffling for this epoch has not been posted"));
             };
-            json.attester_duties(
-                id.dependent_root,
-                ctx.node_status.execution_optimistic(),
-                indices.iter().filter_map(|&validator_index| {
+            let duties = indices
+                .iter()
+                .filter_map(|&validator_index| {
                     AttesterDuty::read(&view, shuffling, epoch, validator_index)
-                }),
-            );
+                })
+                .inspect(|duty| {
+                    if is_pq &&
+                        window.contains(&duty.slot) &&
+                        let Some(position) = duty.aggregator_position
+                    {
+                        by_slot.insert(SlotSubnets::pq_aggregator(
+                            duty.slot,
+                            duty.committees_at_slot,
+                            duty.committee_index,
+                            position,
+                        ));
+                    }
+                });
+            json.attester_duties(id.dependent_root, ctx.node_status.execution_optimistic(), duties);
             Ok(())
         })
     });
-    if let Err((code, message)) = result {
-        resp.error(code, message);
+    match result {
+        Ok(()) => submit_committee_subscriptions(&by_slot, resp),
+        Err((code, message)) => resp.error(code, message),
     }
 }
 
-pub(crate) struct AttesterDuty {
-    pub(crate) pubkey: BLSPubkey,
+pub(crate) struct AttesterDuty<'a> {
+    pub(crate) pubkey: &'a [u8],
     pub(crate) validator_index: u64,
     pub(crate) committee_index: u64,
     pub(crate) committee_length: u64,
     pub(crate) committees_at_slot: u64,
     pub(crate) validator_committee_index: u64,
     pub(crate) slot: Slot,
+    pub(crate) aggregator_position: Option<u64>,
 }
 
-impl AttesterDuty {
+impl<'a> AttesterDuty<'a> {
     /// `None` for an index the epoch's shuffling does not place, which is
     /// every index naming no active validator.
     fn read(
-        view: &StateReadView<'_>,
+        view: &'a StateReadView<'_>,
         shuffling: &Shuffling,
         epoch: Epoch,
         validator_index: u64,
@@ -80,14 +100,16 @@ impl AttesterDuty {
             usize::try_from(validator_index).ok().filter(|&ix| ix < view.validators.count())?;
         let committee =
             committee_at_position(shuffling.shuffled_len(), committees_at_slot, position);
+        let slot = epoch * SLOTS_PER_EPOCH + committee.slot_in_epoch;
         Some(Self {
-            pubkey: *view.validators.pubkey(index),
+            pubkey: view.validators.scheme().public_key(view.validators.pubkey(index)),
             validator_index,
             committee_index: committee.committee_index as u64,
             committee_length: committee.members.len() as u64,
             committees_at_slot: committees_at_slot as u64,
             validator_committee_index: (position - committee.members.start) as u64,
-            slot: epoch * SLOTS_PER_EPOCH + committee.slot_in_epoch,
+            slot,
+            aggregator_position: None,
         })
     }
 }
@@ -99,7 +121,7 @@ mod tests {
         SlotStateFinalized, SlotStateGroup, SpecConfig, StateId, ValSeed, committee_range,
         committees_per_slot,
     };
-    use silver_common::SyncUpdate;
+    use silver_common::{SyncUpdate, ssz_view::MAX_COMMITTEES_PER_SLOT};
 
     use super::*;
     use crate::{
@@ -128,18 +150,19 @@ mod tests {
     /// `ACTIVE` validators plus one the request may name that no committee
     /// holds, with the shufflings of the state's epoch and the next posted.
     fn ctx() -> ApiCtx {
-        ctx_with_owner().0
+        ctx_with_owner(&SpecConfig::mainnet()).0
     }
 
-    fn ctx_with_owner() -> (ApiCtx, BeaconStateOwner, StateId) {
-        ctx_at(STATE_SLOT)
+    fn ctx_with_owner(spec: &SpecConfig) -> (ApiCtx, BeaconStateOwner, StateId) {
+        ctx_at(spec, STATE_SLOT)
     }
 
-    fn ctx_at(state_slot: Slot) -> (ApiCtx, BeaconStateOwner, StateId) {
+    fn ctx_at(spec: &SpecConfig, state_slot: Slot) -> (ApiCtx, BeaconStateOwner, StateId) {
         let state_epoch = state_slot / SLOTS_PER_EPOCH;
         let seeds: Vec<_> =
             (0..=ACTIVE).map(|i| ValSeed { pubkey: pubkey(i), ..ValSeed::default() }).collect();
         let mut state = BeaconState::for_test(EpochStateFinalized::default(), &seeds, state_slot);
+        state.immutable.pq_fork_epoch = spec.pq_fork_epoch;
         state.slot_states = SlotStateGroup::new(SlotStateFinalized::new(SlotState {
             slot: state_slot,
             latest_block_header: BeaconBlockHeader { slot: state_slot - 2, ..Default::default() },
@@ -150,7 +173,7 @@ mod tests {
         let mut owner = BeaconStateOwner::new(state);
         let anchor = owner.roll_fresh();
         owner.publish_state_id(anchor);
-        let mut ctx = test_ctx(&SpecConfig::mainnet(), owner.reader());
+        let mut ctx = test_ctx(spec, owner.reader());
         ctx.node_status.target = Some(SyncUpdate::Following);
         for epoch in [state_epoch, state_epoch + 1] {
             let id = ctx.read_state(|view| ShufflingId::from_state(&view, epoch).unwrap());
@@ -174,7 +197,7 @@ mod tests {
             assert_eq!(duties.len(), ACTIVE as usize);
 
             let order = posted_order(epoch);
-            let per_slot = committees_per_slot(order.len());
+            let per_slot = committees_per_slot(order.len(), MAX_COMMITTEES_PER_SLOT);
             let mut seen = vec![false; ACTIVE as usize];
             for duty in duties {
                 let index = field(duty, "validator_index");
@@ -235,7 +258,7 @@ mod tests {
 
     #[test]
     fn epoch_after_next_is_503_while_the_head_state_ends_its_epoch() {
-        let (ctx, ..) = ctx_at((STATE_EPOCH + 1) * SLOTS_PER_EPOCH - 1);
+        let (ctx, ..) = ctx_at(&SpecConfig::mainnet(), (STATE_EPOCH + 1) * SLOTS_PER_EPOCH - 1);
         let after_next = (STATE_EPOCH + 2).to_string();
         assert_eq!(status_code(&post(&ctx, &after_next, "[\"0\"]")), "503");
         assert_eq!(status_code(&post(&ctx, &(STATE_EPOCH + 3).to_string(), "[\"0\"]")), "400");
@@ -250,7 +273,7 @@ mod tests {
 
     #[test]
     fn duties_wait_for_the_selected_branch_shuffling() {
-        let (mut ctx, mut owner, anchor) = ctx_with_owner();
+        let (mut ctx, mut owner, anchor) = ctx_with_owner(&SpecConfig::mainnet());
         let epoch = STATE_EPOCH.to_string();
         assert_eq!(status_code(&post(&ctx, &epoch, "[\"0\"]")), "200");
 

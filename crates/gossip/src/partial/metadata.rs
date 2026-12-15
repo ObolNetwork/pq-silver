@@ -90,7 +90,9 @@ mod tests {
 
     #[test]
     fn decodes_both_group_formats_and_rejects_wrong_domains_versions_and_lengths() {
-        for format in [ForkName::Fulu, ForkName::Gloas] {
+        for format in
+            [ForkName::Fulu, ForkName::Gloas, ForkName::Heze, ForkName::Eip8483, ForkName::Pq]
+        {
             let domain = GossipDomain::new([1, 2, 3, 4], format);
             let domains = ActiveDomains::new(Some(domain));
             let mut metadata = [0; parts_metadata_len(4)];
@@ -116,7 +118,7 @@ mod tests {
             assert_eq!(decoded.group.column, 7);
             assert_eq!(decoded.group.block_root, root);
             assert_eq!(decoded.metadata, PartsMetadata { available: 5, requests: 14, n_rows: 4 });
-            assert_eq!(decoded.slot, (format == ForkName::Gloas).then_some(123));
+            assert_eq!(decoded.slot, format.since_gloas().then_some(123));
             partial.topic_id = Some(b"/eth2/00000000/data_column_sidecar_7/ssz_snappy");
             assert!(PartialMetadataReceived::decode(&partial, stream, &domains).is_none());
             partial.topic_id = Some(b"/eth2/01020304/data_column_sidecar_7/ssz_snappy");

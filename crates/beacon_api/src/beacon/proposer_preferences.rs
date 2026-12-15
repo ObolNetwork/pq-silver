@@ -5,7 +5,8 @@ use silver_common::{
     ForkName,
     json_fields::parse_uint64,
     ssz_view::{
-        ProposerPreferencesView, SIGNED_PROPOSER_PREFERENCES_SIZE, SignedProposerPreferencesView,
+        PROPOSER_PREFERENCES_SIZE, ProposerPreferencesView, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
+        SIGNED_PROPOSER_PREFERENCES_SIZE, SignedProposerPreferencesView,
     },
 };
 use silver_httpcore::Query;
@@ -14,6 +15,7 @@ use crate::{
     ctx::ApiCtx,
     http::{
         ids::parse_root,
+        json::Json,
         response::Response,
         router::{Request, SSZ_MEDIA_TYPE},
     },
@@ -21,23 +23,19 @@ use crate::{
 
 #[derive(Default)]
 pub(crate) struct ProposerPreferences {
-    signed: BTreeMap<(u64, B256), [u8; SIGNED_PROPOSER_PREFERENCES_SIZE]>,
+    signed: BTreeMap<(u64, B256), Box<[u8]>>,
 }
 
 impl ProposerPreferences {
-    pub(crate) fn record(
-        &mut self,
-        signed: &[u8; SIGNED_PROPOSER_PREFERENCES_SIZE],
-        current_slot: u64,
-    ) -> bool {
-        let message = SignedProposerPreferencesView::message(signed);
+    pub(crate) fn record(&mut self, signed: &[u8], current_slot: u64) -> bool {
+        let Some(message) = preference_message(signed) else { return false };
         let slot = ProposerPreferencesView::proposal_slot(message);
         if slot < current_slot {
             return false;
         }
         let root = *ProposerPreferencesView::dependent_root(message);
         let Entry::Vacant(entry) = self.signed.entry((slot, root)) else { return false };
-        entry.insert(*signed);
+        entry.insert(signed.into());
         true
     }
 
@@ -50,11 +48,54 @@ impl ProposerPreferences {
         current_slot: u64,
         slot: Option<u64>,
         dependent_root: Option<B256>,
-    ) -> impl Iterator<Item = &[u8; SIGNED_PROPOSER_PREFERENCES_SIZE]> {
+        pq: bool,
+    ) -> impl Iterator<Item = &[u8]> {
         self.signed.range((current_slot, [0; 32])..).filter_map(move |(&(s, root), signed)| {
-            (slot.is_none_or(|slot| slot == s) && dependent_root.is_none_or(|r| r == root))
-                .then_some(signed)
+            ((signed.len() == SIGNED_PROPOSER_PREFERENCES_PQ_SIZE) == pq &&
+                slot.is_none_or(|slot| slot == s) &&
+                dependent_root.is_none_or(|r| r == root))
+            .then_some(signed.as_ref())
         })
+    }
+}
+
+pub(crate) fn preference_message(signed: &[u8]) -> Option<&[u8; PROPOSER_PREFERENCES_SIZE]> {
+    match signed.len() {
+        SIGNED_PROPOSER_PREFERENCES_SIZE | SIGNED_PROPOSER_PREFERENCES_PQ_SIZE => {
+            signed.first_chunk()
+        }
+        _ => None,
+    }
+}
+
+impl Json<'_> {
+    pub(crate) fn proposer_preferences_entry(&mut self, signed: &[u8]) {
+        if let Ok(pq) = signed.try_into() {
+            self.signed_proposer_preferences(pq);
+        } else {
+            self.bls_proposer_preferences(signed.try_into().expect("validated preferences"));
+        }
+    }
+
+    fn bls_proposer_preferences(&mut self, ssz: &[u8; SIGNED_PROPOSER_PREFERENCES_SIZE]) {
+        let message = SignedProposerPreferencesView::message(ssz);
+        self.begin_object();
+        self.key("message");
+        self.begin_object();
+        self.key("dependent_root");
+        self.hex(ProposerPreferencesView::dependent_root(message));
+        self.key("proposal_slot");
+        self.quoted_u64(ProposerPreferencesView::proposal_slot(message));
+        self.key("validator_index");
+        self.quoted_u64(ProposerPreferencesView::validator_index(message));
+        self.key("fee_recipient");
+        self.hex(ProposerPreferencesView::fee_recipient(message));
+        self.key("target_gas_limit");
+        self.quoted_u64(ProposerPreferencesView::target_gas_limit(message));
+        self.end_object();
+        self.key("signature");
+        self.hex(SignedProposerPreferencesView::signature(ssz));
+        self.end_object();
     }
 }
 
@@ -80,17 +121,24 @@ pub(crate) fn get_proposer_preferences(req: &Request<'_>, ctx: &ApiCtx, resp: &m
             _ => {}
         }
     }
-    let preferences =
-        ctx.proposer_preferences.matching(ctx.node_status.wall_slot, slot, dependent_root);
-    let version = ctx.wall_fork().max(ForkName::Gloas).name();
+    let fork = match ctx.wall_fork() {
+        ForkName::Eip8483 | ForkName::Pq => ForkName::Pq,
+        fork => fork.max(ForkName::Gloas),
+    };
+    let preferences = ctx.proposer_preferences.matching(
+        ctx.node_status.wall_slot,
+        slot,
+        dependent_root,
+        fork == ForkName::Pq,
+    );
     if req.accepts_ssz() {
-        let parts: Vec<_> = preferences.map(|signed| signed.as_slice()).collect();
-        resp.send(200, Some(SSZ_MEDIA_TYPE), &[("Eth-Consensus-Version", version)], &parts);
+        let parts: Vec<_> = preferences.collect();
+        resp.send(200, Some(SSZ_MEDIA_TYPE), &[("Eth-Consensus-Version", fork.name())], &parts);
     } else {
-        resp.versioned_json(version, |json| {
+        resp.versioned_json(fork.name(), |json| {
             json.begin_array();
             for signed in preferences {
-                json.signed_proposer_preferences(signed);
+                json.proposer_preferences_entry(signed);
             }
             json.end_array();
         });
@@ -100,6 +148,7 @@ pub(crate) fn get_proposer_preferences(req: &Request<'_>, ctx: &ApiCtx, resp: &m
 #[cfg(test)]
 pub(crate) mod tests {
     use serde_json::{Value, json as value};
+    use silver_common::ssz_view::XMSS_SIGNATURE_SIZE;
     use silver_httpcore::ParsedRequest;
 
     use super::*;
@@ -113,8 +162,8 @@ pub(crate) mod tests {
     pub(crate) fn signed_preferences(
         slot: u64,
         root: u8,
-    ) -> [u8; SIGNED_PROPOSER_PREFERENCES_SIZE] {
-        let mut signed = [0x44; SIGNED_PROPOSER_PREFERENCES_SIZE];
+    ) -> [u8; SIGNED_PROPOSER_PREFERENCES_PQ_SIZE] {
+        let mut signed = [0x44; SIGNED_PROPOSER_PREFERENCES_PQ_SIZE];
         signed[..32].fill(root);
         signed[32..40].copy_from_slice(&slot.to_le_bytes());
         signed[40..48].copy_from_slice(&9u64.to_le_bytes());
@@ -132,14 +181,15 @@ pub(crate) mod tests {
                 "fee_recipient": format!("0x{}", "22".repeat(20)),
                 "target_gas_limit": "60000000",
             },
-            "signature": format!("0x{}", "44".repeat(96)),
+            "signature": format!("0x{}", "44".repeat(XMSS_SIGNATURE_SIZE)),
         })
     }
 
     #[test]
-    fn get_filters_complete_signed_preferences_before_the_fork() {
+    fn get_filters_complete_signed_preferences() {
         let mut ctx = anchor_ctx();
-        ctx.spec.gloas_fork_epoch = 1;
+        ctx.spec.pq_fork_epoch = 0;
+        ctx.spec.gloas_fork_epoch = 0;
         ctx.node_status.wall_slot = 31;
         for (slot, root) in [(33, 0x11), (32, 0x22), (32, 0x11)] {
             assert!(ctx.proposer_preferences.record(&signed_preferences(slot, root), 31));
@@ -156,18 +206,24 @@ pub(crate) mod tests {
         ] {
             let response = answer(&ctx, &ParsedRequest { query, ..request("GET", PATH) });
             assert!(
-                std::str::from_utf8(&response)
-                    .unwrap()
-                    .contains("Eth-Consensus-Version: gloas\r\n")
+                std::str::from_utf8(&response).unwrap().contains("Eth-Consensus-Version: pq\r\n")
             );
             let expected: Vec<_> =
                 expected.into_iter().map(|(s, r)| preferences_json(s, r)).collect();
-            assert_eq!(
-                json(&response),
-                value!({ "version": "gloas", "data": expected }),
-                "{query}"
-            );
+            assert_eq!(json(&response), value!({ "version": "pq", "data": expected }), "{query}");
         }
+    }
+
+    #[test]
+    fn heze_preferences_retain_the_bls_signature() {
+        let mut ctx = anchor_ctx();
+        ctx.spec.gloas_fork_epoch = 0;
+        ctx.spec.heze_fork_epoch = 0;
+        let signed = signed_preferences(32, 0x11);
+        assert!(ctx.proposer_preferences.record(&signed[..SIGNED_PROPOSER_PREFERENCES_SIZE], 0));
+        let response = json(&answer(&ctx, &request("GET", PATH)));
+        assert_eq!(response["version"], "heze");
+        assert_eq!(response["data"][0]["signature"], format!("0x{}", "44".repeat(96)));
     }
 
     #[test]
@@ -193,6 +249,7 @@ pub(crate) mod tests {
     #[test]
     fn ssz_is_a_list_of_fixed_signed_preferences() {
         let mut ctx = anchor_ctx();
+        ctx.spec.pq_fork_epoch = 0;
         let first = signed_preferences(32, 0x11);
         let second = signed_preferences(33, 0x22);
         ctx.proposer_preferences.record(&second, 0);
@@ -209,7 +266,7 @@ pub(crate) mod tests {
             let headers = std::str::from_utf8(&response[..split]).unwrap();
             assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
             assert!(headers.contains("Content-Type: application/octet-stream\r\n"));
-            assert!(headers.contains("Eth-Consensus-Version: gloas\r\n"));
+            assert!(headers.contains("Eth-Consensus-Version: pq\r\n"));
             assert!(headers.contains(&format!("Content-Length: {}\r\n", expected.len())));
             assert_eq!(response[split..], expected, "{query}");
         }
@@ -218,6 +275,7 @@ pub(crate) mod tests {
     #[test]
     fn first_preferences_survive_until_their_slot_has_passed() {
         let mut ctx = anchor_ctx();
+        ctx.spec.pq_fork_epoch = 0;
         let first = signed_preferences(32, 0x11);
         assert!(ctx.proposer_preferences.record(&first, 31));
         assert!(!ctx.proposer_preferences.record(&first, 31));
@@ -248,7 +306,7 @@ pub(crate) mod tests {
         assert!(ctx.proposer_preferences.signed.is_empty());
         assert_eq!(
             json(&answer(&ctx, &request("GET", PATH))),
-            value!({ "version": "gloas", "data": [] })
+            value!({ "version": "pq", "data": [] })
         );
     }
 }

@@ -7,8 +7,9 @@ use super::{
 use crate::{
     ForkName,
     gloas::{PTC_WINDOW_LEN, PtcCommittee},
+    pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ,
     ring::{Reset, Slot as RingSlot},
-    types::{Epoch, EpochState, Fork, Immutable, Version},
+    types::{Epoch, EpochState, Fork, Immutable, MIN_ATTESTATION_INCLUSION_DELAY, Slot, Version},
 };
 
 #[derive(Clone, Default)]
@@ -22,7 +23,7 @@ pub(crate) struct EpochStateDelta {
 impl Reset for EpochStateDelta {
     fn reset(&mut self) {
         self.state = Default::default();
-        // `ptc_window` and `increments` are left as-is: every roll overwrites
+        // The windows and `increments` are left as-is: every roll overwrites
         // them (`fresh` copies the base's, `reset_from` the parent's), so
         // zeroing their buffers here would be redundant work.
     }
@@ -103,8 +104,27 @@ impl<'a> EpochReadView<'a> {
     }
 
     #[inline]
+    pub fn post_gloas_fork(&self, imm: &Immutable) -> bool {
+        self.since_gloas(imm)
+    }
+
+    #[inline]
     pub fn since_heze(&self, imm: &Immutable) -> bool {
-        self.fork_name(imm) >= ForkName::Heze
+        self.fork_name(imm) == ForkName::Heze
+    }
+
+    #[inline]
+    pub fn is_pq(&self, imm: &Immutable) -> bool {
+        self.fork_name(imm) == ForkName::Pq
+    }
+
+    #[inline]
+    pub fn min_attestation_inclusion_delay(&self, imm: &Immutable) -> Slot {
+        if self.is_pq(imm) {
+            MIN_ATTESTATION_INCLUSION_DELAY_PQ
+        } else {
+            MIN_ATTESTATION_INCLUSION_DELAY
+        }
     }
 
     #[inline]

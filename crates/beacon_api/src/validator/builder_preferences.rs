@@ -8,9 +8,11 @@ use crate::{
 };
 
 pub(crate) fn post_builder_preferences(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
-    let active = ForkName::Gloas..=ctx.wall_fork().max(ForkName::Gloas);
-    if req.eth_consensus_version.is_none_or(|fork| !active.contains(&fork)) {
-        return resp.error(400, "Eth-Consensus-Version must name an active fork from gloas on");
+    if req.eth_consensus_version != Some(ForkName::Pq) &&
+        !req.names_active_bls_fork(ctx, ForkName::Gloas)
+    {
+        return resp
+            .error(400, "Eth-Consensus-Version must name pq or an active fork from gloas on");
     }
     let is_json = !req.body_is_ssz();
     if is_json && !req.body_is_json() {

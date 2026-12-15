@@ -319,12 +319,13 @@ impl<'a> BlockAttestations<'a> {
     ) -> Result<u64, AttestationError> {
         let current_slot = view.slot.state().slot;
         let is_gloas = self.epoch.since_gloas(view.imm);
-        validate::validate_attestation_data(
-            att,
+        validate::validate_attestation_data_view(
+            AttestationView::data(att),
             current_slot,
             self.current_epoch,
             self.previous_epoch,
             is_gloas,
+            self.epoch.min_attestation_inclusion_delay(view.imm),
         )?;
 
         let parsed = ParsedAttestationData::parse(AttestationView::data(att));

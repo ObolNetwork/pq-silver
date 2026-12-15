@@ -6,39 +6,49 @@ use std::{
 
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::{
-    B256, BidBuilderError, Builder, BuilderRegistry, Epoch, ExecutionPayloadBid,
+    B256, BidBuilderError, Builder, BuilderRegistry, Epoch, ExecutionPayloadBid, ForkName,
     MIN_SEED_LOOKAHEAD, ParsedAggregateAndProof, SLOTS_PER_EPOCH, SYNC_SUBCOMMITTEE_MASK_WORDS,
-    SYNC_SUBCOMMITTEE_SIZE, ShufflingId, Slot, StateId, SyncSubcommittee,
+    SYNC_SUBCOMMITTEE_SIZE, ShufflingId, Slot, SpecConfig, StateId, StateReadView,
+    SyncSubcommittee,
     bls::{self, CheckedSignature, PublicKey, Signature, VerifiedSingleAttestation},
+    pq::xmss_pubkey,
+    xmss::SignatureCheck,
 };
 use silver_common::{
-    BeaconStateEvent, BlockSource, BroadcastValidation, EngineNewPayloadEnvelopeReq, EngineReq,
-    ExecutionBlockHeader, GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure,
-    MAX_BLOBS_PER_BLOCK, NewGossipMsg, PayloadValidationStatus, PeerEvent, Pending, SyncNeed,
+    BeaconStateEvent, BlockSource, BroadcastValidation, ClAttempt, ClObject, ClObjectKind,
+    ClOutcome, EngineNewPayloadEnvelopeReq, EngineReq, ExecutionBlockHeader, GossipTopic,
+    IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, NewGossipMsg,
+    PayloadValidationStatus, PeerEvent, Pending, PqMeasurement, SignedBlockLayout, SyncNeed,
     TCacheRead, compute_subnet_for_attestation, hex32,
     metrics::timed,
     routes::{BeaconState, BlockPin, ControlSlot, EnvelopePin, PayloadCaches, PersistCaches},
     ssz_view::{
-        AttestationDataView, AttesterSlashingView, BuilderExitRequestView,
+        AttestationDataView, AttesterSlashingView, BeaconBlockHeaderView, BuilderExitRequestView,
         ExecutionPayloadEnvelopeView as Envelope, ExecutionPayloadView,
-        PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_SLASHING_SIZE, PayloadAttestationDataView,
-        PayloadAttestationMessageView, ProposerPreferencesView as Prefs, ProposerSlashingView,
+        PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_PREFERENCES_SIZE, PROPOSER_SLASHING_PQ_SIZE,
+        PROPOSER_SLASHING_SIZE, PayloadAttestationDataView, PayloadAttestationMessageView,
+        ProposerPreferencesView as Prefs, ProposerSlashingPqView, ProposerSlashingView,
         SIGNED_BLS_CHANGE_SIZE, SIGNED_CONTRIBUTION_AND_PROOF_SIZE,
-        SIGNED_PROPOSER_PREFERENCES_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE, SINGLE_ATT_SIZE,
-        SYNC_COMMITTEE_MSG_SIZE, SignedBeaconBlockView, SignedBlsToExecutionChangeView,
-        SignedExecutionPayloadEnvelopeView as SignedPayload, SignedProposerPreferencesView,
-        SignedSyncCommitteeProofView, SignedVoluntaryExitView, SingleAttestationView,
-        SyncCommitteeView,
+        SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SIGNED_PROPOSER_PREFERENCES_SIZE,
+        SIGNED_VOLUNTARY_EXIT_SIZE, SINGLE_ATT_SIZE, SYNC_COMMITTEE_MSG_SIZE,
+        SignedBlsToExecutionChangeView, SignedProposerPreferencesPqView,
+        SignedProposerPreferencesView, SignedSyncCommitteeProofView, SignedVoluntaryExitView,
+        SingleAttestationView, SyncCommitteeView,
     },
     typed::{Pin, Read},
 };
 use silver_slashing::Offence;
-use silver_ssz::ssz_view::SignedExecutionPayloadBidView;
+use silver_ssz::ssz_view::{
+    PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, SINGLE_ATT_PQ_SIZE, SignedExecutionPayloadBidPqView,
+    SignedExecutionPayloadBidView, SingleAttestationPqView, XMSSPubkey,
+};
 
 use super::{
     BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers,
     attestation_pool::{InsertOutcome, Participants},
     block::lookahead_proposer,
+    fork_data_roots::ForkDataRoots,
+    payload_execution_requests::requests_layout_at,
     pending_blocks::{BlockArrival, BlockBlocker},
     pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     seen_aggregates::Coverage,
@@ -54,7 +64,7 @@ use crate::{
     },
     merkle, ssz_hash,
     stf::{
-        self, decode_bid, is_gas_limit_target_compatible, max_gas_limit_after,
+        self, decode_bid_message, is_gas_limit_target_compatible, max_gas_limit_after,
         verify_execution_payload_bid_signature,
     },
     validate,
@@ -68,6 +78,34 @@ pub(super) const AGGREGATE_BATCH_CAP: usize = 256;
 /// Spec config: a lower bound on any transaction's gas, so a gas limit
 /// bounds a payload's transaction count.
 const MIN_TRANSACTION_GAS: u64 = 4096;
+
+#[derive(Clone, Copy)]
+pub(super) enum BidSignature<'a> {
+    Bls(&'a [u8; 96]),
+    Xmss { signed_bid: &'a [u8] },
+}
+
+enum SignedPreferences<'a> {
+    Bls(&'a [u8; SIGNED_PROPOSER_PREFERENCES_SIZE]),
+    Xmss(&'a [u8; SIGNED_PROPOSER_PREFERENCES_PQ_SIZE]),
+}
+
+impl<'a> SignedPreferences<'a> {
+    fn parse(data: &'a [u8], format: ForkName) -> Option<Self> {
+        if format == ForkName::Pq {
+            data.try_into().ok().map(Self::Xmss)
+        } else {
+            data.try_into().ok().map(Self::Bls)
+        }
+    }
+
+    fn message(&self) -> &'a [u8; PROPOSER_PREFERENCES_SIZE] {
+        match self {
+            Self::Bls(signed) => SignedProposerPreferencesView::message(signed),
+            Self::Xmss(signed) => SignedProposerPreferencesPqView::message(signed),
+        }
+    }
+}
 
 pub(super) struct PreparedAttestation {
     buf: [u8; SINGLE_ATT_SIZE],
@@ -100,16 +138,82 @@ pub(super) struct PreparedSyncMessage {
     signature: [u8; 96],
 }
 
-pub(crate) struct PreparedPtc {
+pub(crate) struct PtcVote {
     pub block_root: B256,
     pub slot: Slot,
     pub validator: u64,
     pub ptc_positions: [u64; PTC_MASK_WORDS],
     pub present: bool,
     pub da: bool,
+}
+
+pub(crate) struct PreparedPtc {
+    pub vote: PtcVote,
     pub pubkey: PublicKey,
     pub signing_root: B256,
     pub signature: [u8; 96],
+}
+
+pub(crate) struct PreparedPqPtc {
+    pub message: [u8; PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE],
+    pub pubkey: XMSSPubkey,
+    pub domain: B256,
+    pub vote: PtcVote,
+}
+
+#[derive(Clone, Copy)]
+struct CheckedAttestation {
+    committee_position: usize,
+    committee_len: usize,
+    attester: u32,
+    target: stf::VoteTarget,
+    attested: AttestedBlock,
+    shuffling: ShufflingId,
+    committee_state: StateId,
+}
+
+pub(crate) struct PreparedPqAttestation {
+    buf: [u8; SINGLE_ATT_PQ_SIZE],
+    pubkey: XMSSPubkey,
+    signing_root: B256,
+    data_root: B256,
+    subnet: u64,
+    checked: CheckedAttestation,
+}
+
+#[allow(clippy::large_enum_variant)]
+pub(super) enum PreparedPqVote {
+    Attestation(PreparedPqAttestation),
+    Ptc(PreparedPqPtc),
+}
+
+impl PreparedPqVote {
+    fn signature_check(&self) -> SignatureCheck<'_> {
+        match self {
+            Self::Attestation(p) => {
+                SignatureCheck::single_attestation(&p.buf, &p.pubkey, p.signing_root)
+            }
+            Self::Ptc(p) => {
+                SignatureCheck::payload_attestation_message(&p.message, &p.pubkey, &p.domain)
+            }
+        }
+    }
+
+    fn message(&self) -> &[u8] {
+        match self {
+            Self::Attestation(p) => &p.buf,
+            Self::Ptc(p) => &p.message,
+        }
+    }
+
+    fn is_seen(&self, tile: &BeaconStateTile) -> bool {
+        match self {
+            Self::Attestation(p) => tile
+                .seen_attesters
+                .contains(p.checked.target.target_epoch, p.checked.attester as usize),
+            Self::Ptc(p) => tile.seen_ptc.contains(p.vote.slot, p.vote.validator as usize),
+        }
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -160,7 +264,7 @@ impl PreparedVote {
             Self::SyncMessage(p) => {
                 tile.seen_sync_msgs[p.subnet as usize].contains(p.slot, p.validator as usize)
             }
-            Self::Ptc(p) => tile.seen_ptc.contains(p.slot, p.validator as usize),
+            Self::Ptc(p) => tile.seen_ptc.contains(p.vote.slot, p.vote.validator as usize),
         }
     }
 
@@ -168,7 +272,7 @@ impl PreparedVote {
         match self {
             Self::Attestation(p) => (0, p.attester as u64, p.target.target_epoch, 0),
             Self::SyncMessage(p) => (1, p.validator, p.slot, p.subnet),
-            Self::Ptc(p) => (2, p.validator, p.slot, 0),
+            Self::Ptc(p) => (2, p.vote.validator, p.vote.slot, 0),
         }
     }
 }
@@ -220,6 +324,7 @@ struct CheckedAggregate {
     committee_len: usize,
 }
 
+#[expect(clippy::large_enum_variant, reason = "keep the ready state inline on the gossip path")]
 pub(super) enum EnvelopeCheck {
     Ready { block_root: B256, state_id: StateId },
     AwaitBlock(B256),
@@ -264,11 +369,94 @@ impl BeaconStateTile {
             return Err(Feedback::reject("attestation size"));
         }
         let buf: &[u8; SINGLE_ATT_SIZE] = data[..SINGLE_ATT_SIZE].try_into().unwrap();
-        let attester_index = SingleAttestationView::attester_index(buf) as usize;
-        let block_root = *SingleAttestationView::beacon_block_root(buf);
-        let target_epoch = SingleAttestationView::target_epoch(buf);
-        let att_slot = SingleAttestationView::slot(buf);
-        let committee_index = SingleAttestationView::committee_index(buf) as usize;
+        let data = SingleAttestationView::data(buf);
+        if self.spec.is_pq_at_slot(data.slot()) {
+            return Err(Feedback::reject("BLS attestation for a PQ slot"));
+        }
+        let checked = self.check_attestation(
+            SingleAttestationView::committee_index(buf) as usize,
+            SingleAttestationView::attester_index(buf) as usize,
+            data,
+            subnet,
+        )?;
+
+        let view = self.state.read_view(checked.committee_state);
+        let (data_root, signing_root) = self.attestation_root_memo.roots(
+            data.as_bytes(),
+            &Self::attester_domain(&self.spec, &mut self.fork_data_roots, &view, data),
+        );
+        Ok(PreparedAttestation {
+            buf: *buf,
+            committee_position: checked.committee_position,
+            committee_len: checked.committee_len,
+            pubkey: *view.validators.pubkey_decompressed(checked.attester as usize),
+            signing_root,
+            data_root,
+            attester: checked.attester,
+            target: checked.target,
+            attested: checked.attested,
+            shuffling: checked.shuffling,
+        })
+    }
+
+    fn prepare_pq_attestation(
+        &mut self,
+        data: &[u8],
+        subnet: u64,
+    ) -> Result<PreparedPqAttestation, Feedback> {
+        let buf: &[u8; SINGLE_ATT_PQ_SIZE] = data.try_into().expect("checked PQ attestation size");
+        let data = SingleAttestationPqView::data(buf);
+        if !self.spec.is_pq_at_slot(data.slot()) {
+            return Err(Feedback::reject("XMSS attestation before the PQ fork"));
+        }
+        let checked = self.check_attestation(
+            SingleAttestationPqView::committee_index(buf) as usize,
+            SingleAttestationPqView::attester_index(buf) as usize,
+            data,
+            subnet,
+        )?;
+
+        let view = self.state.read_view(checked.committee_state);
+        let Some(pubkey) = view.validator_xmss_pubkey(checked.attester as usize) else {
+            return Err(Feedback::Ignore);
+        };
+        let (data_root, signing_root) = self.attestation_root_memo.roots(
+            data.as_bytes(),
+            &Self::attester_domain(&self.spec, &mut self.fork_data_roots, &view, data),
+        );
+        Ok(PreparedPqAttestation {
+            buf: *buf,
+            pubkey: *pubkey,
+            signing_root,
+            data_root,
+            subnet,
+            checked,
+        })
+    }
+
+    fn attester_domain(
+        spec: &SpecConfig,
+        fork_data_roots: &mut ForkDataRoots,
+        view: &StateReadView,
+        data: AttestationDataView<'_>,
+    ) -> B256 {
+        bls::domain_from_fork_data(
+            bls::DOMAIN_BEACON_ATTESTER,
+            &fork_data_roots
+                .root(spec.fork_version_at(data.target_epoch()), &view.imm.genesis_validators_root),
+        )
+    }
+
+    fn check_attestation(
+        &mut self,
+        committee_index: usize,
+        attester_index: usize,
+        data: AttestationDataView<'_>,
+        subnet: u64,
+    ) -> Result<CheckedAttestation, Feedback> {
+        let block_root = *data.beacon_block_root();
+        let target_epoch = data.target_epoch();
+        let att_slot = data.slot();
 
         if !self.attestation_slot_is_open(att_slot) {
             return Err(self.slot_window_miss(att_slot));
@@ -282,9 +470,8 @@ impl BeaconStateTile {
         // Pre-Gloas single attestations encode the committee in
         // `committee_index`, so `AttestationData.index` must be 0. Gloas widens
         // it to a payload-status bit (`index == 1` ⇒ payload present).
-        let data_index = SingleAttestationView::data_index(buf);
         let is_gloas = self.spec.gloas_active_at(target_epoch);
-        if !validate::attestation_index_ok(is_gloas, data_index) {
+        if !validate::attestation_index_ok(is_gloas, data.index()) {
             return Err(Feedback::reject("attestation data index"));
         }
 
@@ -296,13 +483,14 @@ impl BeaconStateTile {
             return Err(Feedback::Ignore);
         };
         let shuffling_id = request.id();
-        let attested = self.check_attested_block(SingleAttestationView::data(buf), shuffling_id)?;
+        let attested = self.check_attested_block(data, shuffling_id)?;
         let shuffling = self.shuffling_cache.get(request);
         if committee_index >= shuffling.committees_per_slot {
             return Err(attested.committee_reject("attestation committee index out of range"));
         }
         if subnet !=
             compute_subnet_for_attestation(
+                self.spec.fork_at_slot(att_slot),
                 shuffling.committees_per_slot as u64,
                 att_slot,
                 committee_index as u64,
@@ -319,21 +507,10 @@ impl BeaconStateTile {
         if attester_index >= view.validators.count() {
             return Err(Feedback::reject("attester index out of range"));
         }
-        let fork_version = self.spec.fork_version_at(target_epoch);
-        let domain = bls::domain_from_fork_data(
-            bls::DOMAIN_BEACON_ATTESTER,
-            &self.fork_data_roots.root(fork_version, &view.imm.genesis_validators_root),
-        );
-        let (data_root, signing_root) =
-            self.attestation_root_memo.roots(SingleAttestationView::data(buf).as_bytes(), &domain);
 
-        Ok(PreparedAttestation {
-            buf: *buf,
+        Ok(CheckedAttestation {
             committee_position,
             committee_len,
-            pubkey: *view.validators.pubkey_decompressed(attester_index),
-            signing_root,
-            data_root,
             attester: attester_index as u32,
             target: stf::VoteTarget {
                 block_root,
@@ -343,6 +520,7 @@ impl BeaconStateTile {
             },
             attested,
             shuffling: shuffling_id,
+            committee_state: canon_id,
         })
     }
 
@@ -392,14 +570,7 @@ impl BeaconStateTile {
             return Feedback::Accept;
         }
 
-        let n = self.head_validator_count();
-        let slot = self.ticker.current_slot();
-        self.fork_choice.record_or_defer_votes(
-            p.target,
-            std::slice::from_ref(&p.attester),
-            n,
-            slot,
-        );
+        self.record_votes(p.target, std::slice::from_ref(&p.attester));
         Feedback::Accept
     }
 
@@ -466,6 +637,34 @@ impl BeaconStateTile {
             counter.add(self.unknown_root_votes.vote_count(id));
             self.unknown_root_votes.close(id);
         }
+        self.promote_unknown_root_pq_votes(producers);
+    }
+
+    /// The target of buffered votes for `data`, once the block and payload
+    /// they name are ready; until then, what they wait on is requested.
+    fn buffered_vote_target(
+        &self,
+        data: AttestationDataView<'_>,
+        shuffling: ShufflingId,
+        producers: &mut Producers,
+    ) -> Result<stf::VoteTarget, Promotion> {
+        let block_root = *data.beacon_block_root();
+        let payload_present = match self.check_attested_block(data, shuffling) {
+            Ok(AttestedBlock::Ready { payload_present }) => payload_present,
+            Ok(attested) => {
+                if let Some(need) = self.awaited_need(attested, &block_root, data.slot()) {
+                    producers.produce(need);
+                }
+                return Err(Promotion::Waiting);
+            }
+            Err(_) => return Err(Promotion::Dropped),
+        };
+        Ok(stf::VoteTarget {
+            block_root,
+            target_epoch: data.target_epoch(),
+            attestation_slot: data.slot(),
+            payload_present,
+        })
     }
 
     fn promote_buffered_candidate(&mut self, id: usize, producers: &mut Producers) -> Promotion {
@@ -521,8 +720,13 @@ impl BeaconStateTile {
 
     pub(super) fn defer_vote(&mut self, vote: NewGossipMsg, producers: &mut Producers) {
         let pin = self.reader.acquire_in::<PersistCaches>(vote.ssz);
-        self.votes.batch.push(BatchedVote { vote, pin });
-        if self.votes.batch.len() >= VOTE_BATCH_CAP {
+        let batch = if vote.domain.format() == ForkName::Pq {
+            &mut self.votes.pq_batch
+        } else {
+            &mut self.votes.batch
+        };
+        batch.push(BatchedVote { vote, pin });
+        if batch.len() >= VOTE_BATCH_CAP {
             self.flush_votes(producers);
         }
     }
@@ -530,6 +734,178 @@ impl BeaconStateTile {
     pub(super) fn flush_votes(&mut self, producers: &mut Producers) {
         if !self.votes.batch.is_empty() {
             self.verify_and_commit_votes(producers);
+        }
+        if !self.votes.pq_batch.is_empty() {
+            self.verify_and_commit_pq_votes(producers);
+        }
+    }
+
+    #[timed]
+    fn verify_and_commit_pq_votes(&mut self, producers: &mut Producers) {
+        BeaconStateCounters::VoteBatchSize.set(self.votes.pq_batch.len() as u64);
+        self.prepare_pq_votes(producers);
+
+        let mut prepared = std::mem::take(&mut self.votes.pq_prepared);
+        let mut valid = std::mem::take(&mut self.votes.pq_valid);
+        valid.clear();
+        valid.resize(prepared.len(), false);
+        SignatureCheck::verify_batch(prepared.iter().map(|(_, p)| p.signature_check()), &mut valid);
+
+        let mut accepted = false;
+        let mut committed_ptc = false;
+        for ((m, p), valid) in prepared.drain(..).zip(valid.drain(..)) {
+            if p.is_seen(self) {
+                Self::local_verdict(&m, Feedback::AlreadySeen, producers);
+                continue;
+            }
+            if !valid {
+                self.reject_gossip(&m, p.message(), "vote bad signature", producers);
+                continue;
+            }
+            let feedback = match p {
+                PreparedPqVote::Attestation(p) => {
+                    let target = p.checked.target;
+                    let half_slot_ms = self.ticker.slot_duration().as_millis() as u64 / 2;
+                    let slot_start_ms =
+                        self.ticker.slot_start(target.attestation_slot).as_millis_u64();
+                    let late = self.ticker.millis_since_genesis() > slot_start_ms + half_slot_ms;
+                    if late && m.stream_id != LOCAL_GOSSIP_STREAM_ID {
+                        silver_log::info!(?m.stream_id, subnet=p.subnet, pubkey=hex32(&p.pubkey), "late attestation");
+                        let p2p_peer = m.stream_id.peer();
+                        producers.produce(PeerEvent::LateAttestation { p2p_peer });
+                    }
+                    let feedback = self.commit_pq_attestation(p, producers);
+                    if m.stream_id == LOCAL_GOSSIP_STREAM_ID && feedback == Feedback::Accept {
+                        producers.produce(BeaconStateEvent::LocalAttestation {
+                            slot: target.attestation_slot,
+                            block_root: target.block_root,
+                        });
+                    }
+                    feedback
+                }
+                PreparedPqVote::Ptc(p) => {
+                    committed_ptc |= self.record_pq_ptc_vote(&p.vote);
+                    Feedback::Accept
+                }
+            };
+            accepted |= Self::conclude_vote(&m, feedback, producers);
+        }
+        self.votes.pq_prepared = prepared;
+        self.votes.pq_valid = valid;
+
+        if committed_ptc {
+            self.recompute_head(|event| producers.produce(event));
+        }
+        if accepted {
+            self.publish_status(producers);
+        }
+    }
+
+    fn prepare_pq_votes(&mut self, producers: &mut Producers) {
+        debug_assert!(self.votes.pq_prepared.is_empty());
+        let mut batch = std::mem::take(&mut self.votes.pq_batch);
+        for BatchedVote { vote, pin } in batch.drain(..) {
+            let Some(data) = pin.buffer().ok().map(|(d, _)| d) else {
+                Self::local_verdict(&vote, Feedback::Ignore, producers);
+                continue;
+            };
+            let prepared =
+                self.precheck_pq_gossip(vote.topic, data).and_then(|()| match vote.topic {
+                    GossipTopic::BeaconAttestation(subnet) => {
+                        self.prepare_pq_attestation(data, subnet).map(PreparedPqVote::Attestation)
+                    }
+                    GossipTopic::PayloadAttestationMessage => {
+                        self.prepare_pq_ptc(data).map(PreparedPqVote::Ptc)
+                    }
+                    _ => Err(Feedback::Ignore),
+                });
+            match prepared {
+                Ok(p) => self.votes.pq_prepared.push((vote, p)),
+                Err(Feedback::Reject { reason, .. }) => {
+                    self.reject_gossip(&vote, data, reason, producers)
+                }
+                Err(feedback) => Self::local_verdict(&vote, feedback, producers),
+            }
+        }
+        self.votes.pq_batch = batch;
+    }
+
+    /// A vote waiting for its block or payload is buffered until it arrives.
+    fn commit_pq_attestation(
+        &mut self,
+        p: PreparedPqAttestation,
+        _producers: &mut Producers,
+    ) -> Feedback {
+        let checked = p.checked;
+        let target = checked.target;
+        self.arrival_timers.attestation(target.attestation_slot, &self.ticker);
+        self.seen_attesters.mark(target.target_epoch, checked.attester as usize);
+        if checked.attested.is_ready() {
+            self.record_votes(target, std::slice::from_ref(&checked.attester));
+            return Feedback::Accept;
+        }
+
+        let data = *SingleAttestationPqView::data(&p.buf).as_bytes();
+        let data_root = p.data_root;
+        let new_data = self.unknown_root_pq_votes.insert(
+            AttestationDataView::new(&data),
+            data_root,
+            checked.shuffling,
+            checked.attester,
+            None,
+        );
+        self.buffered_vote_feedback(
+            new_data,
+            checked.attested,
+            &target.block_root,
+            target.attestation_slot,
+        )
+    }
+
+    fn record_votes(&mut self, target: stf::VoteTarget, attesters: &[u32]) {
+        let n = self.head_validator_count();
+        let slot = self.ticker.current_slot();
+        self.fork_choice.record_or_defer_votes(target, attesters, n, slot);
+    }
+
+    /// Relays an accepted vote; otherwise requests what it waits on and
+    /// answers a local submitter. True when accepted.
+    fn conclude_vote(m: &NewGossipMsg, feedback: Feedback, producers: &mut Producers) -> bool {
+        if feedback == Feedback::Accept {
+            Self::relay_gossip(m, None, producers);
+            return true;
+        }
+        if let Feedback::Request(need) = feedback {
+            producers.produce(need);
+        }
+        Self::local_verdict(m, feedback, producers);
+        false
+    }
+
+    /// Buffered PQ votes whose block is known take the checks that needed
+    /// it, then count as if they had just arrived.
+    fn promote_unknown_root_pq_votes(&mut self, producers: &mut Producers) {
+        let mut from = 0;
+        while let Some(id) = self.unknown_root_pq_votes.next_with_known_block(from, |block_root| {
+            self.fork_choice.find_node_idx(block_root).is_some()
+        }) {
+            from = id + 1;
+            let data = self.unknown_root_pq_votes.data(id);
+            let shuffling = self.unknown_root_pq_votes.shuffling(id);
+            let target = self.buffered_vote_target(data, shuffling, producers);
+            if let Err(Promotion::Waiting) = target {
+                continue;
+            }
+            let votes = self.unknown_root_pq_votes.take(id);
+            let count = votes.attesters.len() as u64;
+            match target {
+                Ok(target) => {
+                    BeaconStateCounters::UnknownRootVotesPromoted.add(count);
+                    self.record_votes(target, &votes.attesters);
+                }
+                Err(_) => BeaconStateCounters::UnknownRootVotesDropped.add(count),
+            }
+            self.unknown_root_pq_votes.recycle(id, votes);
         }
     }
 
@@ -580,18 +956,7 @@ impl BeaconStateTile {
             {
                 self.detection.record_vote(&p.buf);
             }
-            match feedback {
-                Feedback::Accept => {
-                    Self::relay_gossip(&m, None, producers);
-                    accepted = true;
-                }
-                feedback => {
-                    if let Feedback::Request(need) = feedback {
-                        producers.produce(need);
-                    }
-                    Self::local_verdict(&m, feedback, producers);
-                }
-            }
+            accepted |= Self::conclude_vote(&m, feedback, producers);
         }
 
         // PTC votes all dirty the same fork-choice structure; fold the whole
@@ -894,11 +1259,26 @@ impl BeaconStateTile {
     }
 
     #[timed]
-    fn handle_execution_payload_bid(&mut self, signed_bid: &[u8]) -> Feedback {
-        let Ok(bid) = decode_bid(signed_bid) else {
+    fn handle_execution_payload_bid(&mut self, signed_bid: &[u8], format: ForkName) -> Feedback {
+        let (message, signature) = if format == ForkName::Pq {
+            (SignedExecutionPayloadBidPqView::message(signed_bid), BidSignature::Xmss {
+                signed_bid,
+            })
+        } else {
+            if !SignedExecutionPayloadBidView::check_size(signed_bid) {
+                return Feedback::reject("bid malformed");
+            }
+            (
+                SignedExecutionPayloadBidView::message(signed_bid),
+                BidSignature::Bls(SignedExecutionPayloadBidView::signature(signed_bid)),
+            )
+        };
+        let Ok(bid) = decode_bid_message(message) else {
             return Feedback::reject("bid malformed");
         };
-        let signature = SignedExecutionPayloadBidView::signature(signed_bid);
+        if self.spec.is_pq_at_slot(bid.slot) != (format == ForkName::Pq) {
+            return Feedback::reject("bid signature scheme does not match the slot's fork");
+        }
 
         if !self.payload_bids_pool.is_candidate(&bid) {
             return Feedback::Ignore;
@@ -929,7 +1309,7 @@ impl BeaconStateTile {
         if let Err(feedback) = self.check_bid_on_parent(&bid, signature, within_limit) {
             return feedback;
         }
-        self.payload_bids_pool.add(bid, *signature);
+        self.payload_bids_pool.add(bid, signed_bid);
         if over_limit.get() { Feedback::Ignore } else { Feedback::Accept }
     }
 
@@ -945,7 +1325,7 @@ impl BeaconStateTile {
     pub(super) fn check_bid_on_parent(
         &mut self,
         bid: &ExecutionPayloadBid,
-        signature: &[u8; 96],
+        signature: BidSignature<'_>,
         accepts_builder: impl Fn(&Builder, u64) -> bool,
     ) -> Result<(), Feedback> {
         if bid.block_hash == bid.parent_block_hash {
@@ -964,7 +1344,7 @@ impl BeaconStateTile {
         if bid.slot <= node.slot {
             return Err(Feedback::reject("bid slot not after parent"));
         }
-        let (parent_state, parent_payload) = (node.state_id, node.payload);
+        let (parent_slot, parent_state, parent_payload) = (node.slot, node.state_id, node.payload);
         let full = self.check_bid_against_parent_payload(
             bid,
             parent_state,
@@ -997,7 +1377,9 @@ impl BeaconStateTile {
         // The parent payload's exits apply only in the bid's own block, so the
         // state above still shows the builder active.
         if full {
-            let mut exits = self.payload_execution_requests.builder_exits(&bid.parent_block_root);
+            let layout = requests_layout_at(&self.spec, parent_slot);
+            let mut exits =
+                self.payload_execution_requests.builder_exits(&bid.parent_block_root, layout);
             if exits.any(|request| {
                 *BuilderExitRequestView::pubkey(request) == builder.pubkey &&
                     *BuilderExitRequestView::source_address(request) == builder.execution_address
@@ -1010,14 +1392,34 @@ impl BeaconStateTile {
         }
 
         // Last of the checks: a pairing costs more than all of them together.
-        if let Err(e) = verify_execution_payload_bid_signature(
-            view.imm,
-            &view.epoch,
-            &view.builders,
-            bid,
-            signature,
-        ) {
-            silver_log::debug!(?e, "execution payload bid signature rejected");
+        let valid = match signature {
+            BidSignature::Bls(signature) => verify_execution_payload_bid_signature(
+                view.imm,
+                &view.epoch,
+                &view.builders,
+                bid,
+                signature,
+            )
+            .inspect_err(|e| silver_log::debug!(?e, "execution payload bid signature rejected"))
+            .is_ok(),
+            BidSignature::Xmss { signed_bid } => {
+                if !view.is_pq() {
+                    return Err(Feedback::Ignore);
+                }
+                let domain = bls::compute_domain(
+                    bls::DOMAIN_BEACON_BUILDER,
+                    view.epoch.fork_version_at(bid_epoch),
+                    &view.imm.genesis_validators_root,
+                );
+                SignatureCheck::execution_payload_bid(
+                    signed_bid,
+                    xmss_pubkey(&builder.pubkey),
+                    &domain,
+                )
+                .is_some_and(|check| check.verify())
+            }
+        };
+        if !valid {
             return Err(Feedback::reject("bid bad signature"));
         }
 
@@ -1137,12 +1539,20 @@ impl BeaconStateTile {
     }
 
     #[timed]
-    fn handle_proposer_preferences(&mut self, data: &[u8], local: bool) -> Feedback {
-        let Ok(signed) = <&[u8; SIGNED_PROPOSER_PREFERENCES_SIZE]>::try_from(data) else {
+    fn handle_proposer_preferences(
+        &mut self,
+        data: &[u8],
+        format: ForkName,
+        local: bool,
+    ) -> Feedback {
+        let Some(signed) = SignedPreferences::parse(data, format) else {
             return Feedback::reject("proposer preferences size");
         };
-        let prefs = SignedProposerPreferencesView::message(signed);
+        let prefs = signed.message();
         let proposal_slot = Prefs::proposal_slot(prefs);
+        if self.spec.is_pq_at_slot(proposal_slot) != matches!(signed, SignedPreferences::Xmss(_)) {
+            return Feedback::reject("preferences signature scheme does not match the slot's fork");
+        }
         let dependent_root = *Prefs::dependent_root(prefs);
 
         let seen = self.seen_proposer_preferences.contains(proposal_slot, &dependent_root);
@@ -1185,13 +1595,23 @@ impl BeaconStateTile {
 
         let domain = bls::compute_domain(
             bls::DOMAIN_PROPOSER_PREFERENCES,
-            self.spec.fork_version_at(proposal_slot / SLOTS_PER_EPOCH),
+            self.spec.fork_version_at(proposal_epoch),
             &view.imm.genesis_validators_root,
         );
-        let signing_root = bls::compute_signing_root(&Prefs::hash_tree_root(prefs), &domain);
-        let pubkey = view.validators.pubkey_decompressed(validator_index as usize);
-        if !bls::verify_one(pubkey, SignedProposerPreferencesView::signature(signed), &signing_root)
-        {
+        let valid = match signed {
+            SignedPreferences::Bls(signed) => bls::verify_one(
+                view.validators.pubkey_decompressed(validator_index as usize),
+                SignedProposerPreferencesView::signature(signed),
+                &bls::compute_signing_root(&Prefs::hash_tree_root(prefs), &domain),
+            ),
+            SignedPreferences::Xmss(signed) => {
+                let Some(pubkey) = view.validator_xmss_pubkey(validator_index as usize) else {
+                    return Feedback::Ignore;
+                };
+                SignatureCheck::proposer_preferences(signed, pubkey, &domain).verify()
+            }
+        };
+        if !valid {
             return Feedback::reject("proposer preferences bad signature");
         }
 
@@ -1342,6 +1762,12 @@ impl BeaconStateTile {
     }
 
     pub(super) fn defer_aggregate(&mut self, aggregate: NewGossipMsg, producers: &mut Producers) {
+        if aggregate.domain.format() == ForkName::Pq {
+            self.flush_aggregates(producers);
+            self.flush_votes(producers);
+            self.handle_gossip(aggregate.ssz, aggregate, false, producers);
+            return;
+        }
         let pin = self.reader.acquire_in::<PersistCaches>(aggregate.ssz);
         self.aggregates.batch.push(BatchedVote { vote: aggregate, pin });
         if self.aggregates.batch.len() >= AGGREGATE_BATCH_CAP {
@@ -1464,6 +1890,9 @@ impl BeaconStateTile {
         &mut self,
         parsed: &ParsedAggregateAndProof<'_>,
     ) -> Result<CheckedAggregate, Feedback> {
+        if self.spec.is_pq_at_slot(parsed.agg_slot) {
+            return Err(Feedback::reject("BLS aggregate for a PQ slot"));
+        }
         // Gossip-rule checks (no state access). Pre-Gloas requires index 0;
         // Gloas widens it to the payload-status bit (`index < 2`).
         let is_gloas = self.spec.gloas_active_at(parsed.att_epoch);
@@ -1475,26 +1904,20 @@ impl BeaconStateTile {
             return Err(self.slot_window_miss(parsed.agg_slot));
         }
 
-        self.seen_aggregators.rotate_to(self.seen_window_epoch());
-        if self.seen_aggregators.contains(parsed.att_epoch, parsed.aggregator_index) {
-            return Err(Feedback::AlreadySeen);
-        }
-
         if parsed.committee_bits.count_ones() != 1 {
             return Err(Feedback::reject("aggregate committee bits"));
         }
         let committee_index = parsed.committee_bits.trailing_zeros() as usize;
 
         let data_root = self.attestation_root_memo.data_root(parsed.agg_data.as_bytes());
-        let coverage = self.seen_aggregates.coverage(
+        let coverage = self.unseen_aggregate_coverage(
             parsed.agg_slot,
+            parsed.att_epoch,
             committee_index as u64,
+            parsed.aggregator_index,
             data_root,
             parsed.aggregation_bits,
-        );
-        if coverage == Coverage::BySuperset {
-            return Err(Feedback::AlreadySeen);
-        }
+        )?;
 
         let state_id = self.epoch_start_state(self.canonical_state_id(), parsed.agg_slot);
         let view = self.state.read_view(state_id);
@@ -1611,26 +2034,38 @@ impl BeaconStateTile {
         Feedback::Accept
     }
 
+    fn envelope_layout_matches(&self, slot: Slot, layout: SignedBlockLayout) -> bool {
+        let fork = self.spec.fork_at_slot(slot);
+        fork.since_gloas() && (fork == ForkName::Pq) == (layout == SignedBlockLayout::Pq)
+    }
+
     pub(super) fn validate_execution_payload_envelope(&self, ssz: &[u8]) -> EnvelopeCheck {
-        if !SignedPayload::check_size(ssz) || !Envelope::check_size(SignedPayload::message(ssz)) {
+        let Some((layout, envelope)) = [SignedBlockLayout::Gloas, SignedBlockLayout::Pq]
+            .into_iter()
+            .find_map(|layout| layout.envelope_message(ssz).map(|envelope| (layout, envelope)))
+        else {
             return EnvelopeCheck::Reject;
-        }
-        let block_root = *Envelope::beacon_block_root(SignedPayload::message(ssz));
+        };
+        let block_root = *Envelope::beacon_block_root(envelope);
         let Some(idx) = self.fork_choice.find_node_idx(&block_root) else {
             return EnvelopeCheck::AwaitBlock(block_root);
         };
         let node = self.fork_choice.node(idx);
+        if !self.envelope_layout_matches(node.slot, layout) {
+            return EnvelopeCheck::Reject;
+        }
+
         let finalized = self.fork_choice.finalized_checkpoint();
         if node.slot < finalized.epoch * SLOTS_PER_EPOCH && block_root != finalized.root {
             return EnvelopeCheck::Ignore;
         }
         let state_id = node.state_id;
         let rv = self.state.read_view(state_id);
-        if let Err(e) = stf::verify_execution_payload_envelope(&rv, &self.spec, ssz) {
+        if let Err(e) = stf::verify_execution_payload_envelope(&rv, &self.spec, layout, ssz) {
             silver_log::info!(error = %e, "execution_payload_envelope rejected");
             return EnvelopeCheck::Reject;
         }
-        let payload = Envelope::payload(SignedPayload::message(ssz));
+        let payload = Envelope::payload(envelope);
         let transactions = ExecutionPayloadView::transaction_count(payload) as u64;
         let bid_gas_limit = rv.slot.state().latest_execution_payload_bid.gas_limit;
         let max_transactions = self.max_payload_gas_limit(idx, bid_gas_limit) / MIN_TRANSACTION_GAS;
@@ -1661,8 +2096,10 @@ impl BeaconStateTile {
         envelope: &Pending<EnvelopeMeta, EnvelopePin>,
         producers: &mut Producers,
     ) {
-        if let Ok((ssz, _)) = envelope.read.buffer() {
-            self.el_rejected_envelopes.insert(*SignedPayload::signature(ssz), block_root);
+        if let Ok((ssz, _)) = envelope.read.buffer() &&
+            let Some(digest) = envelope_signature_digest(ssz)
+        {
+            self.el_rejected_envelopes.insert(digest, block_root);
         }
         self.pending_envelopes.request(block_root, envelope.meta.slot, producers);
     }
@@ -1780,10 +2217,10 @@ impl BeaconStateTile {
         source: BlockSource,
         producers: &mut Producers,
     ) -> Feedback {
-        // BLS signatures are deterministic: a rejected one either repeats the
-        // rejected envelope or fails verification.
-        if SignedPayload::check_size(ssz) &&
-            self.el_rejected_envelopes.contains_key(SignedPayload::signature(ssz))
+        // BLS and XMSS signatures are deterministic: a rejected one either
+        // repeats the rejected envelope or fails verification.
+        if envelope_signature_digest(ssz)
+            .is_some_and(|digest| self.el_rejected_envelopes.contains_key(&digest))
         {
             return Feedback::Ignore;
         }
@@ -1892,14 +2329,17 @@ impl BeaconStateTile {
         ssz: &[u8],
         source: BlockSource,
     ) -> Feedback {
-        if !SignedPayload::check_canonical(ssz) {
+        let Some(layout) = stf::envelope_layout(ssz) else {
             return Feedback::reject("envelope malformed");
-        }
+        };
         if self.pending_blocks.failed_transition(&block_root) {
             return Feedback::reject("envelope block failed validation");
         }
-        let envelope = SignedPayload::message(ssz);
+        let envelope = layout.envelope_message(ssz).expect("a canonical envelope");
         let slot = ExecutionPayloadView::slot_number(Envelope::payload(envelope));
+        if !self.envelope_layout_matches(slot, layout) {
+            return Feedback::reject("envelope signed for another fork");
+        }
         let builder_index = Envelope::builder_index(envelope);
         let awaits_block = self.ticker.is_within_slot_range(
             slot,
@@ -1920,8 +2360,8 @@ impl BeaconStateTile {
         };
         let rv = self.state.read_view(self.fork_choice.node(parent_idx).state_id);
         let fork_version = self.spec.fork_version_at(slot / SLOTS_PER_EPOCH);
-        match stf::verify_envelope_signature(&rv, ssz, fork_version, lookahead_proposer(&rv, slot))
-        {
+        let proposer = lookahead_proposer(&rv, slot);
+        match stf::verify_envelope_signature(&rv, layout, ssz, fork_version, proposer) {
             Ok(()) => {}
             Err(EnvelopeError::BuilderOutOfRange { .. }) => return Feedback::Ignore,
             Err(e) => {
@@ -1949,7 +2389,7 @@ impl BeaconStateTile {
         ssz: &[u8],
         producers: &mut Producers,
     ) -> Feedback {
-        if !SignedPayload::check_canonical(ssz) {
+        if stf::envelope_layout(ssz).is_none() {
             return Feedback::reject("envelope malformed");
         }
         // Sync forgets what it was told on a reorg or retarget and fetches
@@ -1976,7 +2416,7 @@ impl BeaconStateTile {
         if self.pending_envelopes.holds(&block_root) {
             return None;
         }
-        let envelope = SignedPayload::message(ssz);
+        let envelope = stf::envelope_layout(ssz)?.envelope_message(ssz)?;
         let slot = ExecutionPayloadView::slot_number(Envelope::payload(envelope));
         let pending = Pending { read: acquired, meta: EnvelopeMeta { slot, arrival } };
         self.pending_envelopes
@@ -2086,6 +2526,25 @@ impl BeaconStateTile {
         self.ticker.latest_slot_with_disparity(MAXIMUM_GOSSIP_CLOCK_DISPARITY) / SLOTS_PER_EPOCH
     }
 
+    fn unseen_aggregate_coverage(
+        &mut self,
+        slot: Slot,
+        target_epoch: Epoch,
+        committee_index: u64,
+        aggregator_index: usize,
+        data_root: B256,
+        bits: &[u8],
+    ) -> Result<Coverage, Feedback> {
+        self.seen_aggregators.rotate_to(self.seen_window_epoch());
+        if self.seen_aggregators.contains(target_epoch, aggregator_index) {
+            return Err(Feedback::AlreadySeen);
+        }
+        match self.seen_aggregates.coverage(slot, committee_index, data_root, bits) {
+            Coverage::BySuperset => Err(Feedback::AlreadySeen),
+            coverage => Ok(coverage),
+        }
+    }
+
     /// The attested block's fork-choice index; `None` while it is unknown.
     fn validate_attestation_target(
         &self,
@@ -2111,6 +2570,11 @@ impl BeaconStateTile {
             Some(r) if r == *data.target_root() => {}
             Some(_) => return Err(Feedback::reject("attestation target root mismatch")),
             None => return Err(Feedback::Ignore),
+        }
+        if matches!(self.spec.fork_at_slot(att_slot), ForkName::Eip8483 | ForkName::Pq) &&
+            self.fork_choice.node(idx).slot > att_slot
+        {
+            return Err(Feedback::reject("attestation block newer than slot"));
         }
         Ok(Some(idx))
     }
@@ -2308,6 +2772,119 @@ impl BeaconStateTile {
         Feedback::Accept
     }
 
+    fn precheck_pq_gossip(&self, topic: GossipTopic, bytes: &[u8]) -> Result<(), Feedback> {
+        use silver_common::ssz_view::{
+            BeaconBlockHeaderView as Header, ProposerSlashingPqView as Slashing,
+            SingleAttestationPqView as Attestation,
+        };
+
+        if let Err(reason) = topic.check_pq_signed_message(bytes) {
+            return Err(Feedback::reject(reason));
+        }
+        match topic {
+            GossipTopic::BeaconAttestation(_) => {
+                let attestation = bytes.try_into().expect("checked PQ attestation size");
+                let data = Attestation::data(attestation);
+                if data.index() > 1 {
+                    return Err(Feedback::reject("attestation data index"));
+                }
+            }
+            GossipTopic::ProposerSlashing => {
+                let slashing = bytes.try_into().expect("checked PQ slashing size");
+                let a = Slashing::header_1(slashing);
+                let b = Slashing::header_2(slashing);
+                if a == b ||
+                    Header::slot(a) != Header::slot(b) ||
+                    Header::proposer_index(a) != Header::proposer_index(b)
+                {
+                    return Err(Feedback::reject("proposer slashing headers do not conflict"));
+                }
+                let expected = silver_common::xmss::SlotDuty::BeaconProposer.leaf(Header::slot(a));
+                for sig in [Slashing::signature_1(slashing), Slashing::signature_2(slashing)] {
+                    if expected != Some(silver_crypto_simd::xmss::leaf_index(sig)) {
+                        return Err(Feedback::reject("incorrect XMSS proposer slashing leaf"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_pq_gossip(
+        &mut self,
+        m: &NewGossipMsg,
+        pin: &BlockPin,
+        data: &[u8],
+        producers: &mut Producers,
+    ) -> Feedback {
+        if let Err(feedback) = self.precheck_pq_gossip(m.topic, data) {
+            return feedback;
+        }
+        match m.topic {
+            GossipTopic::ProposerPreferences => self.handle_proposer_preferences(
+                data,
+                ForkName::Pq,
+                m.stream_id == LOCAL_GOSSIP_STREAM_ID,
+            ),
+            GossipTopic::ExecutionPayloadBid => {
+                self.handle_execution_payload_bid(data, ForkName::Pq)
+            }
+            GossipTopic::ProposerSlashing => {
+                self.handle_pq_proposer_slashing(data.try_into().expect("checked PQ slashing size"))
+            }
+            GossipTopic::ExecutionPayload => match pin.clone().try_narrow::<PayloadCaches>() {
+                Ok(payload) => self.handle_execution_payload_envelope(
+                    payload.into(),
+                    data,
+                    BlockSource::Gossip,
+                    producers,
+                ),
+                Err(_) => Feedback::Ignore,
+            },
+            _ => Feedback::Ignore,
+        }
+    }
+
+    fn handle_pq_proposer_slashing(
+        &mut self,
+        slashing: &[u8; PROPOSER_SLASHING_PQ_SIZE],
+    ) -> Feedback {
+        let header = ProposerSlashingPqView::header_1(slashing);
+        let proposer_index = BeaconBlockHeaderView::proposer_index(header) as usize;
+        if self.seen_proposer_slashings.contains(proposer_index) {
+            return Feedback::AlreadySeen;
+        }
+        let view = self.state.read_view(self.canonical_state_id());
+        if proposer_index >= view.validators.count() {
+            return Feedback::reject("proposer slashing index out of range");
+        }
+        if !view.validators.is_slashable(proposer_index, view.slot.current_epoch()) {
+            return Feedback::reject("proposer not slashable");
+        }
+        let Some(pubkey) = view.validator_xmss_pubkey(proposer_index) else {
+            return Feedback::Ignore;
+        };
+
+        let header_epoch = BeaconBlockHeaderView::slot(header) / SLOTS_PER_EPOCH;
+        let domain = bls::compute_domain(
+            bls::DOMAIN_BEACON_PROPOSER,
+            view.epoch.fork_version_at(header_epoch),
+            &view.imm.genesis_validators_root,
+        );
+        let checks = SignatureCheck::proposer_slashing(slashing, pubkey, &domain);
+        let mut valid = [false; 2];
+        SignatureCheck::verify_batch(checks, &mut valid);
+        if valid != [true; 2] {
+            return Feedback::reject("proposer slashing bad signature");
+        }
+        self.seen_proposer_slashings.mark(proposer_index);
+        let admission =
+            self.slashing_pool.insert_proposer_slashing(slashing, &view, &mut self.events_producer);
+        silver_log::info!(proposer_index, ?admission, "proposer slashing pooled");
+        Feedback::Accept
+    }
+
     /// False when the ring lapped `read` before it could be handled.
     pub(super) fn handle_gossip(
         &mut self,
@@ -2333,6 +2910,8 @@ impl BeaconStateTile {
     ) -> bool {
         let Some(data) = acquired.buffer().ok().map(|(d, _)| d) else { return false };
         let pre_verified = pre_verified || m.is_api_verified();
+        let measured = ClObjectKind::measured(m.topic).map(|kind| (kind, IngestionTime::now()));
+        let mut relayed_at = None;
 
         let source = if m.stream_id == LOCAL_GOSSIP_STREAM_ID {
             BlockSource::LocalGossip
@@ -2340,6 +2919,9 @@ impl BeaconStateTile {
             BlockSource::Gossip
         };
         let feedback = match m.topic {
+            _ if m.domain.format() == ForkName::Pq && m.topic != GossipTopic::BeaconBlock => {
+                self.handle_pq_gossip(&m, &acquired, data, producers)
+            }
             GossipTopic::BeaconBlock if self.sync_target.is_syncing() => {
                 match self.admit_block(data, source, pre_verified) {
                     Ok(parsed) => Self::relay_gossip(&m, Some(parsed.block_root), producers),
@@ -2365,13 +2947,14 @@ impl BeaconStateTile {
                         if relay_once_parsed {
                             Self::relay_gossip(&m, Some(block_root), p);
                             relayed = true;
+                            relayed_at = measured.map(|_| IngestionTime::now());
                         }
                     },
                 );
                 if !relayed && m.stream_id == LOCAL_GOSSIP_STREAM_ID {
                     self.relay_once_applied(&m, data, feedback, producers);
                 }
-                self.block_gossip_verdict(&m, feedback)
+                feedback
             }
             GossipTopic::BeaconAttestation(subnet) => self.handle_attestation(data, subnet),
             GossipTopic::BeaconAggregateAndProof => {
@@ -2391,11 +2974,22 @@ impl BeaconStateTile {
                 Err(_) => Feedback::Ignore,
             },
             GossipTopic::SyncCommitteeContributionAndProof => self.handle_sync_contribution(data),
-            GossipTopic::ExecutionPayloadBid => self.handle_execution_payload_bid(data),
+            GossipTopic::ExecutionPayloadBid => {
+                self.handle_execution_payload_bid(data, m.domain.format())
+            }
             GossipTopic::ProposerPreferences => {
-                self.handle_proposer_preferences(data, m.stream_id == LOCAL_GOSSIP_STREAM_ID)
+                let local = m.stream_id == LOCAL_GOSSIP_STREAM_ID;
+                self.handle_proposer_preferences(data, m.domain.format(), local)
             }
             _ => return true,
+        };
+        if let Some(measured) = measured {
+            self.measure_attempt(measured, relayed_at, &m, data, &feedback, producers);
+        }
+        let feedback = if m.topic == GossipTopic::BeaconBlock {
+            self.block_gossip_verdict(&m, feedback)
+        } else {
+            feedback
         };
         match feedback {
             Feedback::Reject { reason, .. } => self.reject_gossip(&m, data, reason, producers),
@@ -2425,6 +3019,60 @@ impl BeaconStateTile {
         true
     }
 
+    fn measure_attempt(
+        &self,
+        (kind, started): (ClObjectKind, IngestionTime),
+        relayed: Option<IngestionTime>,
+        m: &NewGossipMsg,
+        data: &[u8],
+        feedback: &Feedback,
+        producers: &mut Producers,
+    ) {
+        let finished = IngestionTime::now();
+        let outcome = match feedback {
+            Feedback::Accept | Feedback::BlockImported(_) | Feedback::AwaitData(_) => {
+                ClOutcome::Accepted
+            }
+            Feedback::Reject { .. } => ClOutcome::Rejected,
+            Feedback::AlreadySeen | Feedback::BlockKnown(_) => ClOutcome::Duplicate,
+            Feedback::RequestParent { .. } => ClOutcome::UnknownParent,
+            Feedback::AwaitParentPayload { .. } | Feedback::Request(_) => ClOutcome::Deferred,
+            Feedback::Ignore | Feedback::Slashable(_) | Feedback::TooOld | Feedback::Future => {
+                ClOutcome::Ignored
+            }
+        };
+        let beacon_block_root = match *feedback {
+            Feedback::BlockImported(block_root) |
+            Feedback::AwaitData(block_root) |
+            Feedback::BlockKnown(block_root) |
+            Feedback::RequestParent { block_root, .. } |
+            Feedback::AwaitParentPayload { block_root, .. } => Some(block_root),
+            Feedback::Reject { block_root, .. } => block_root,
+            _ => None,
+        };
+        let object = match kind {
+            ClObjectKind::BeaconBlock => self.block_layout(data).ok().map(|layout| ClObject {
+                kind,
+                slot: layout.slot(data),
+                beacon_block_root,
+                index: layout.proposer_index(data),
+                execution_block_hash: None,
+            }),
+            ClObjectKind::ExecutionPayloadEnvelope => envelope_object(data),
+        };
+        producers.produce(PqMeasurement::Object(ClAttempt {
+            kind,
+            message: m.msg_hash,
+            fork_digest: m.domain.digest(),
+            local: m.stream_id == LOCAL_GOSSIP_STREAM_ID,
+            started,
+            finished,
+            relayed,
+            outcome,
+            object,
+        }));
+    }
+
     /// A local block the parse did not relay, held by a `consensus` level or
     /// staged before it arrived, is relayed once its transition has passed; a
     /// block waiting on its columns has passed it.
@@ -2439,8 +3087,9 @@ impl BeaconStateTile {
         else {
             return;
         };
-        let slot = SignedBeaconBlockView::slot(data);
-        let proposer_index = SignedBeaconBlockView::proposer_index(data);
+        let Ok(layout) = self.block_layout(data) else { return };
+        let slot = layout.slot(data);
+        let proposer_index = layout.proposer_index(data);
         if m.validation == BroadcastValidation::ConsensusAndEquivocation &&
             self.equivocates(slot, proposer_index, &block_root)
         {
@@ -2526,7 +3175,7 @@ impl BeaconStateTile {
             p2p_peer = ?m.stream_id.peer(),
             topic = ?m.topic,
             reason,
-            message = %GossipFields { topic: m.topic, data },
+            message = %GossipFields { topic: m.topic, format: m.domain.format(), data },
             head_slot = self.head_state_slot(),
             wall_slot = self.ticker.current_slot(),
             time_into_slot = ?self.ticker.slot_time_elapsed(),
@@ -2581,6 +3230,18 @@ impl BeaconStateTile {
     }
 }
 
+fn envelope_object(ssz: &[u8]) -> Option<ClObject> {
+    let envelope = stf::envelope_layout(ssz)?.envelope_message(ssz)?;
+    let payload = Envelope::payload(envelope);
+    Some(ClObject {
+        kind: ClObjectKind::ExecutionPayloadEnvelope,
+        slot: ExecutionPayloadView::slot_number(payload),
+        beacon_block_root: Some(*Envelope::beacon_block_root(envelope)),
+        index: Envelope::builder_index(envelope),
+        execution_block_hash: Some(*ExecutionPayloadView::block_hash(payload)),
+    })
+}
+
 pub(super) fn is_aggregator(committee_len: usize, selection_proof: &[u8; 96]) -> bool {
     const TARGET_AGGREGATORS_PER_COMMITTEE: u64 = 16;
     let modulo = (committee_len as u64 / TARGET_AGGREGATORS_PER_COMMITTEE).max(1);
@@ -2601,11 +3262,11 @@ pub(super) fn is_sync_aggregator(selection_proof: &[u8; 96]) -> bool {
 #[cfg(feature = "ef_tests")]
 impl BeaconStateTile {
     pub fn ef_gossip_proposer_preferences(&mut self, ssz: &[u8]) -> Feedback {
-        self.handle_proposer_preferences(ssz, false)
+        self.handle_proposer_preferences(ssz, ForkName::Gloas, false)
     }
 
     pub fn ef_gossip_execution_payload_bid(&mut self, ssz: &[u8]) -> Feedback {
-        self.handle_execution_payload_bid(ssz)
+        self.handle_execution_payload_bid(ssz, ForkName::Gloas)
     }
 
     pub fn ef_gossip_sync_committee_message(&mut self, ssz: &[u8], subnet: u64) -> Feedback {
@@ -2640,6 +3301,7 @@ impl BeaconStateTile {
 
 /// A rejected message's identifying fields, decoded only when logged.
 struct GossipFields<'a> {
+    format: silver_common::ForkName,
     topic: GossipTopic,
     data: &'a [u8],
 }
@@ -2647,6 +3309,9 @@ struct GossipFields<'a> {
 impl Display for GossipFields<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let data = self.data;
+        if self.format == silver_common::ForkName::Pq {
+            return write!(f, "PQ len={}", data.len());
+        }
         match self.topic {
             GossipTopic::BeaconAttestation(_) if data.len() == SINGLE_ATT_SIZE => {
                 let buf = data[..SINGLE_ATT_SIZE].try_into().unwrap();
@@ -2714,7 +3379,12 @@ impl Display for GossipFields<'_> {
 /// Spec #5770: gossip recomputes the execution block hash, so a builder
 /// cannot sign several bodies under one hash.
 pub(super) fn envelope_block_hash_matches(signed: &[u8]) -> bool {
-    let envelope = SignedPayload::message(signed);
+    let Some(layout) = stf::envelope_layout(signed) else { return false };
+    // The Gloas header cannot hash PQ's eight execution request lists.
+    if layout == SignedBlockLayout::Pq {
+        return true;
+    }
+    let Some(envelope) = layout.envelope_message(signed) else { return false };
     let payload = Envelope::payload(envelope);
     ExecutionBlockHeader::gloas(
         payload,
@@ -2722,4 +3392,13 @@ pub(super) fn envelope_block_hash_matches(signed: &[u8]) -> bool {
         Envelope::execution_requests(envelope),
     )
     .is_some_and(|header| header.hash() == *ExecutionPayloadView::block_hash(payload))
+}
+
+/// The key a rejected envelope is remembered by: the signature itself is too
+/// large to hold under XMSS.
+fn envelope_signature_digest(ssz: &[u8]) -> Option<B256> {
+    [SignedBlockLayout::Gloas, SignedBlockLayout::Pq]
+        .into_iter()
+        .find_map(|layout| layout.envelope_signature(ssz))
+        .map(merkle::sha256)
 }

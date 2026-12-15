@@ -34,6 +34,7 @@ members = [
   "crates/surfer",
   "crates/columns",
   "crates/telemetry",
+  "crates/vc",
 ]
 exclude = ["crates/hashing/bench"]
 resolver = "2"
@@ -41,8 +42,8 @@ resolver = "2"
 [workspace.package]
 edition = "2024"
 repository = "https://github.com/gattaca-com/silver"
-rust-version = "1.91.0"
-version = "0.1.0-alpha.29"
+rust-version = "1.99.1"
+version = "0.1.0-alpha.27"
 
 [profile.release]
 codegen-units = 1
@@ -114,9 +115,11 @@ flux = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a9
 flux-clickhouse = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
 flux-disk = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
 flux-dns = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
+flux-sse = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
 flux-network = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
 flux-utils = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3", features = ["bytes"]}
 flux-profiler = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
+lean_xmss = { git = "https://github.com/gattaca-com/leanVM", tag = "bindings-v0.19.2-gattaca.2" }
 type-hash = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
 type-hash-derive = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
 
@@ -202,9 +205,11 @@ tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 typenum = "1"
 uint = "0.9"
+unicode-normalization = "0.1"
 ureq = { version = "2", default-features = false }
 x509-parser = { version = "0.17", features = ["verify"] }
 yasna = "0.5"
+zeroize = "1.9"
 
 [workspace.lints.clippy]
 too_long_first_doc_paragraph = "allow"

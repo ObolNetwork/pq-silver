@@ -78,6 +78,7 @@ impl<'a> AttestationRewards<'a> {
             self.current_epoch,
             previous_epoch,
             self.payload_index.is_some(),
+            silver_beacon_state_data::MIN_ATTESTATION_INCLUSION_DELAY,
         )
         .ok()?;
         let vote = ParsedAttestationData::parse(data);

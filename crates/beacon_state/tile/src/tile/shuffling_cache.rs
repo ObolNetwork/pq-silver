@@ -69,10 +69,8 @@ impl ShufflingEntry {
         };
         let len = size_of_val(self.shuffled_indices.as_slice());
         let Some(indices) = producer.write_with(len, |buffer| {
-            for (bytes, index) in
-                buffer.chunks_exact_mut(size_of::<u32>()).zip(&self.shuffled_indices)
-            {
-                bytes.copy_from_slice(&index.to_le_bytes());
+            for (bytes, index) in buffer.as_chunks_mut().0.iter_mut().zip(&self.shuffled_indices) {
+                *bytes = index.to_le_bytes();
             }
         }) else {
             silver_log::warn!(
@@ -87,8 +85,11 @@ impl ShufflingEntry {
     }
 
     fn shuffling(&self) -> stf::EpochShuffling<'_> {
-        let shuffling =
-            stf::EpochShuffling::new(&self.shuffled_indices, self.required_validator_count);
+        let shuffling = stf::EpochShuffling::new(
+            &self.shuffled_indices,
+            self.required_validator_count,
+            self.id.map(|id| id.committee_count).unwrap_or_default(),
+        );
         let complete = !self.committee_aggs.is_empty() &&
             self.committee_aggs.len() ==
                 shuffling.committees_per_slot * SLOTS_PER_EPOCH as usize;
@@ -126,15 +127,22 @@ impl ShufflingEntry {
     }
 
     /// One aggregate pubkey per beacon committee of the next slot lacking
-    /// them. `true` once every slot has them, or the entry holds no shuffling.
+    /// them. `true` once every slot has them, or the entry holds no BLS
+    /// shuffling.
     #[timed]
     fn fill_slot_committee_aggs(
         &mut self,
         view: &StateReadView,
         aggregator: &mut bls::PubkeyAggregator,
     ) -> bool {
-        let shuffling =
-            stf::EpochShuffling::new(&self.shuffled_indices, self.required_validator_count);
+        if self.id.is_some_and(|id| id.is_pq) {
+            return true;
+        }
+        let shuffling = stf::EpochShuffling::new(
+            &self.shuffled_indices,
+            self.required_validator_count,
+            self.id.map(|id| id.committee_count).unwrap_or_default(),
+        );
         let slot_in_epoch = (self.committee_aggs.len() / shuffling.committees_per_slot) as u64;
         if shuffling.is_empty() || slot_in_epoch == SLOTS_PER_EPOCH {
             return true;

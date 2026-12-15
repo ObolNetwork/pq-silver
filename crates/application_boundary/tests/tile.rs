@@ -31,7 +31,7 @@ use silver_common::{
         DATA_COLUMN_SIDECAR_MIN, DataColumnSidecarFuluView, SIGNED_BEACON_BLOCK_MIN,
         STATUS_V2_SIZE,
     },
-    test_util::ShmemDir,
+    test_util::{ShmemDir, SynthBid, SynthBlock},
     typed,
 };
 use silver_config::EngineConfig;
@@ -241,6 +241,7 @@ fn block_received(slot: u64, byte: u8, stage: BlockStage) -> BeaconStateEvent {
         source: BlockSource::Gossip,
         parent_slot: Some(slot - 1),
         parent_empty: false,
+        stf: None,
     }
 }
 
@@ -1772,7 +1773,7 @@ fn block_by_root_round_trips_over_the_storage_queues() {
     assert_eq!(lookup, BlockLookup::Root([0xab; 32]));
     assert!(!client.is_finished(), "the connection waits on storage");
 
-    let block = block_bytes(10, 0xab);
+    let block = SynthBlock::pq(10, SynthBid::new(&[])).into_bytes();
     let ssz = write_object(&mut served, &block);
     inj.produce(BeaconApiResponse::Block {
         request_id,

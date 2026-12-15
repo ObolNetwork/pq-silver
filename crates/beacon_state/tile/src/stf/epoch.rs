@@ -8,6 +8,7 @@ use silver_beacon_state_data::{
     MIN_SEED_LOOKAHEAD, PARTICIPATION_FLAGS, PARTICIPATION_WEIGHTS, PROPOSER_LOOKAHEAD_SIZE,
     SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE, SlotStateWriteView,
     SpecConfig, StateWriterView, SyncCommittees, TIMELY_TARGET_FLAG, ValidatorsView, bls,
+    pq::{KeyScheme, deposit_vrf_root, xmss_pubkey},
 };
 use silver_preset::EPOCHS_PER_ETH1_VOTING_PERIOD;
 
@@ -503,7 +504,7 @@ pub fn process_slashings(cfg: &SpecConfig, view: &mut StateWriterView, current_e
         sum_slashings.saturating_mul(cfg.proportional_slashing_multiplier).min(total_balance);
     let target_withdrawable = current_epoch + EPOCHS_PER_SLASHINGS_VECTOR as u64 / 2;
     let total_increments = total_balance / EFFECTIVE_BALANCE_INCREMENT;
-    let penalty_per_increment = if total_increments > 0 { adjusted / total_increments } else { 0 };
+    let penalty_per_increment = adjusted.checked_div(total_increments).unwrap_or(0);
 
     let n = view.validators.count();
     let mut slashed_col = view.validators.reader().iter_slashed();
@@ -595,6 +596,15 @@ pub(super) fn reseed_epoch_balances(view: &mut StateWriterView, next_epoch: Epoc
     *view.slot.epoch_balances_mut() = reseeded;
 }
 
+/// Measured against the latest payload, whose requests the next block still
+/// checks against these bindings, so empty epochs cannot drop one early.
+pub fn process_preregistration_expiry(view: &mut StateWriterView) {
+    let latest_payload_epoch =
+        view.slot.state().latest_execution_payload_bid.slot / SLOTS_PER_EPOCH;
+    view.preregistrations.validators().retain(|b| latest_payload_epoch < b.expiry_epoch);
+    view.preregistrations.builders().retain(|b| latest_payload_epoch < b.expiry_epoch);
+}
+
 pub fn process_eth1_data_reset(eth1: &mut Eth1WriteView, current_epoch: Epoch) {
     let next_epoch = current_epoch + 1;
     if next_epoch.is_multiple_of(EPOCHS_PER_ETH1_VOTING_PERIOD) {
@@ -615,13 +625,14 @@ pub fn process_pending_deposits(
     let available =
         dep_balance_to_consume + get_deposit_churn_limit(cfg, &view.slot, current_epoch);
     let finalized_slot = epoch.state_mut().finalized_checkpoint.epoch * SLOTS_PER_EPOCH;
-    let heze = epoch.reader().since_heze(view.imm);
+    let heze = epoch.reader().fork_name(view.imm) == common::ForkName::Heze;
 
     postponed.clear();
     let mut processed_amount: u64 = 0;
     let mut next_deposit_index: usize = 0;
     let mut churn_limit_reached = false;
 
+    let scheme = view.validators.reader().scheme();
     let pending_len = view.pending.deposits.reader().len();
     for di in 0..pending_len {
         let deposit = *view.pending.deposits.reader().get(di);
@@ -633,13 +644,15 @@ pub fn process_pending_deposits(
             break;
         }
 
-        let vi = view.validators.find_by_pubkey(&deposit.pubkey);
+        let registry_pubkey = scheme.deposit_pubkey(&deposit.pubkey);
+        let vi = view.validators.find_by_pubkey(&registry_pubkey);
         let is_exited = vi.is_some_and(|v| view.validators.exit_epoch(v as usize) != u64::MAX);
         let is_withdrawn =
             vi.is_some_and(|v| view.validators.withdrawable_epoch(v as usize) < next_epoch);
 
-        if is_withdrawn {
-            apply_pending_deposit(view, &deposit, heze);
+        // A legacy deposit's validator is never active, so it takes no churn.
+        if is_withdrawn || scheme.is_legacy(&deposit.pubkey) {
+            apply_pending_deposit(cfg, view, &deposit, &registry_pubkey, vi, heze);
         } else if is_exited {
             postponed.push(deposit);
         } else {
@@ -648,7 +661,7 @@ pub fn process_pending_deposits(
                 break;
             }
             processed_amount += deposit.amount;
-            apply_pending_deposit(view, &deposit, heze);
+            apply_pending_deposit(cfg, view, &deposit, &registry_pubkey, vi, heze);
         }
         next_deposit_index += 1;
     }
@@ -661,8 +674,16 @@ pub fn process_pending_deposits(
 }
 
 #[timed]
-fn apply_pending_deposit(view: &mut StateWriterView, deposit: &common::PendingDeposit, heze: bool) {
-    if let Some(v) = view.validators.find_by_pubkey(&deposit.pubkey) {
+fn apply_pending_deposit(
+    cfg: &SpecConfig,
+    view: &mut StateWriterView,
+    deposit: &common::PendingDeposit,
+    registry_pubkey: &BLSPubkey,
+    registry_index: Option<u32>,
+    heze: bool,
+) {
+    let scheme = view.validators.reader().scheme();
+    if let Some(v) = registry_index {
         let balance = view.balances.get(v as usize);
         view.balances.set(v, balance.saturating_add(deposit.amount));
         return;
@@ -670,24 +691,42 @@ fn apply_pending_deposit(view: &mut StateWriterView, deposit: &common::PendingDe
     if heze && deposit.withdrawal_credentials.has_bls_credential() {
         return;
     }
-    if !is_valid_deposit_signature(
-        view.imm.genesis_fork_version,
-        &deposit.pubkey,
-        &deposit.withdrawal_credentials,
-        deposit.amount,
-        &deposit.signature,
-    ) {
-        return;
-    }
-    let pk_decompressed = blst::min_pk::PublicKey::from_bytes(&deposit.pubkey).unwrap_or_default();
-    let idx =
-        view.append_validator(deposit.pubkey, pk_decompressed, deposit.withdrawal_credentials);
+    let idx = match scheme {
+        KeyScheme::Bls => {
+            if !is_valid_deposit_signature(
+                view.imm.genesis_fork_version,
+                &deposit.pubkey,
+                &deposit.withdrawal_credentials,
+                deposit.amount,
+                &deposit.signature,
+            ) {
+                return;
+            }
+            let pk_decompressed =
+                blst::min_pk::PublicKey::from_bytes(&deposit.pubkey).unwrap_or_default();
+            view.append_validator(deposit.pubkey, pk_decompressed, deposit.withdrawal_credentials)
+        }
+        // A PQ deposit carries no signature to verify.
+        KeyScheme::Xmss => view.append_xmss_validator(
+            xmss_pubkey(registry_pubkey),
+            deposit_vrf_root(&deposit.pubkey, &deposit.signature),
+            deposit.withdrawal_credentials,
+        ),
+    };
     let initial_eff = min(
         deposit.amount - deposit.amount % EFFECTIVE_BALANCE_INCREMENT,
         deposit.withdrawal_credentials.max_effective_balance(),
     );
     view.validators.set_effective_balance(idx, initial_eff);
     view.balances.set(idx, deposit.amount);
+
+    // Never active, so it exits without consuming exit churn.
+    if scheme.is_legacy(&deposit.pubkey) {
+        let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
+        view.validators.set_exit_epoch(idx, current_epoch);
+        view.validators
+            .set_withdrawable_epoch(idx, current_epoch + cfg.min_validator_withdrawability_delay);
+    }
 }
 
 #[timed]

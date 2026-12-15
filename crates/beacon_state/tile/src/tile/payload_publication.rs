@@ -4,13 +4,11 @@ use silver_common::{
     LocalGossipFailure, PayloadFrame, ProposedPayload, TCacheProducer, TCacheRead,
     envelope_contents::SignedEnvelopeContents,
     routes,
-    ssz_view::{
-        ExecutionPayloadEnvelopeView, ExecutionPayloadView, SignedExecutionPayloadEnvelopeView,
-    },
+    ssz_view::{ExecutionPayloadEnvelopeView, ExecutionPayloadView},
 };
 
 use super::{BeaconStateTile, Producers, gossip::EnvelopeCheck};
-use crate::fork_choice::ExecutionStatus;
+use crate::{fork_choice::ExecutionStatus, stf};
 
 impl BeaconStateTile {
     pub(super) fn publish_payload_envelope(
@@ -55,10 +53,8 @@ impl BeaconStateTile {
             None
         };
         let signed = contents.as_ref().map_or(bytes, |contents| contents.signed_envelope);
-        if !SignedExecutionPayloadEnvelopeView::check_canonical(signed) {
-            return Err(LocalGossipFailure::Invalid);
-        }
-        let envelope = SignedExecutionPayloadEnvelopeView::message(signed);
+        let layout = stf::envelope_layout(signed).ok_or(LocalGossipFailure::Invalid)?;
+        let envelope = layout.envelope_message(signed).ok_or(LocalGossipFailure::Invalid)?;
         let payload_bytes = ExecutionPayloadEnvelopeView::payload(envelope);
         let slot = ExecutionPayloadView::slot_number(payload_bytes);
         if !self.spec.gloas_active_at_slot(slot) {

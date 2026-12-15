@@ -127,7 +127,7 @@ fn gloas_body_field_roots(offsets: &BodyOffsets<'_>) -> [B256; 13] {
         attestations,
         deposits,
         voluntary_exits,
-        hash_sync_aggregate(offsets.sync_aggregate()),
+        hash_sync_aggregate(offsets.sync_aggregate().unwrap()),
         bls_changes,
         signed_bid,
         payload_attestations,

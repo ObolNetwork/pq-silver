@@ -1526,7 +1526,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1721,9 +1721,11 @@ dependencies = [
  "mio",
  "rand 0.9.4",
  "rustc-hash",
+ "rustls",
  "serde",
  "sha1",
  "tracing",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]
@@ -1754,6 +1756,15 @@ source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac
 dependencies = [
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "flux-sse"
+version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
+dependencies = [
+ "flux-network",
+ "flux-timing",
 ]
 
 [[package]]
@@ -2728,7 +2739,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2815,6 +2826,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak256"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+
+[[package]]
 name = "kv-log-macro"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2834,6 +2850,14 @@ name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
+
+[[package]]
+name = "lean_xmss"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "keccak256",
+]
 
 [[package]]
 name = "libc"
@@ -3568,7 +3592,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4124,7 +4148,7 @@ dependencies = [
  "once_cell",
  "socket2 0.6.4",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4519,7 +4543,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4818,7 +4842,7 @@ dependencies = [
 
 [[package]]
 name = "silver"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "build-info-build",
  "clap",
@@ -4845,12 +4869,13 @@ dependencies = [
  "silver_preset",
  "silver_storage",
  "tempfile",
+ "toml",
  "ureq",
 ]
 
 [[package]]
 name = "silver_application_boundary"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "flux",
  "hex",
@@ -4871,7 +4896,7 @@ dependencies = [
 
 [[package]]
 name = "silver_beacon_api"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "flux-profiler",
  "hex",
@@ -4894,12 +4919,13 @@ dependencies = [
 
 [[package]]
 name = "silver_beacon_state"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "blst",
  "criterion",
  "flux",
  "flux-profiler",
+ "hex",
  "rand 0.8.6",
  "ring",
  "rustc-hash",
@@ -4923,7 +4949,7 @@ dependencies = [
 
 [[package]]
 name = "silver_beacon_state_data"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "blst",
  "bytesize",
@@ -4949,7 +4975,7 @@ dependencies = [
 
 [[package]]
 name = "silver_chain_spec"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "hex",
  "serde",
@@ -4962,7 +4988,7 @@ dependencies = [
 
 [[package]]
 name = "silver_columns"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "blst",
  "c-kzg",
@@ -4982,7 +5008,7 @@ dependencies = [
 
 [[package]]
 name = "silver_common"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "alloy-rlp",
  "backtrace",
@@ -5029,8 +5055,9 @@ dependencies = [
 
 [[package]]
 name = "silver_config"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
+ "clap",
  "hex",
  "serde",
  "serde_yml",
@@ -5044,7 +5071,7 @@ dependencies = [
 
 [[package]]
 name = "silver_control"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "buffa",
  "bytes",
@@ -5072,11 +5099,12 @@ dependencies = [
  "c-kzg",
  "rand 0.8.6",
  "rand_chacha 0.3.1",
+ "sha3",
 ]
 
 [[package]]
 name = "silver_dashboard"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "base64 0.22.1",
  "bytesize",
@@ -5092,7 +5120,7 @@ dependencies = [
 
 [[package]]
 name = "silver_discovery"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5111,12 +5139,11 @@ dependencies = [
  "silver_config",
  "silver_log",
  "thiserror 1.0.69",
- "uint",
 ]
 
 [[package]]
 name = "silver_e2e"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "async-trait",
  "blst",
@@ -5152,7 +5179,7 @@ dependencies = [
 
 [[package]]
 name = "silver_engine_api"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "base64 0.22.1",
  "flux",
@@ -5178,7 +5205,7 @@ dependencies = [
 
 [[package]]
 name = "silver_gossip"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "buffa",
  "criterion",
@@ -5198,7 +5225,7 @@ dependencies = [
 
 [[package]]
 name = "silver_httpcore"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "httparse",
  "mio",
@@ -5211,7 +5238,7 @@ dependencies = [
 
 [[package]]
 name = "silver_log"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "flux",
  "libc",
@@ -5222,7 +5249,7 @@ dependencies = [
 
 [[package]]
 name = "silver_metrics"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "flux",
  "flux-profiler",
@@ -5235,7 +5262,7 @@ dependencies = [
 
 [[package]]
 name = "silver_network"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "buffa",
  "bytes",
@@ -5269,7 +5296,7 @@ dependencies = [
 
 [[package]]
 name = "silver_observe"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "flux",
  "libc",
@@ -5280,11 +5307,11 @@ dependencies = [
 
 [[package]]
 name = "silver_observe_wire"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 
 [[package]]
 name = "silver_pbs"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "blst",
  "hex",
@@ -5302,7 +5329,7 @@ dependencies = [
 
 [[package]]
 name = "silver_peer"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "flux",
  "flux-dns",
@@ -5318,11 +5345,11 @@ dependencies = [
 
 [[package]]
 name = "silver_preset"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 
 [[package]]
 name = "silver_proto_gen"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "buffa-build",
  "glob",
@@ -5330,7 +5357,7 @@ dependencies = [
 
 [[package]]
 name = "silver_slashing"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "flux",
  "rustc-hash",
@@ -5342,7 +5369,7 @@ dependencies = [
 
 [[package]]
 name = "silver_ssz"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "flux",
  "flux-profiler",
@@ -5355,7 +5382,7 @@ dependencies = [
 
 [[package]]
 name = "silver_stages"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "flux",
  "libc",
@@ -5381,11 +5408,11 @@ dependencies = [
 
 [[package]]
 name = "silver_state_memory"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 
 [[package]]
 name = "silver_storage"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "blst",
  "c-kzg",
@@ -5398,13 +5425,15 @@ dependencies = [
  "rand 0.8.6",
  "silver_beacon_state_data",
  "silver_common",
+ "silver_config",
  "silver_log",
+ "snap 1.1.2",
  "tempfile",
 ]
 
 [[package]]
 name = "silver_surfer"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "crossterm",
  "flux",
@@ -5420,7 +5449,7 @@ dependencies = [
 
 [[package]]
 name = "silver_telemetry"
-version = "0.1.0-alpha.29"
+version = "0.1.0-alpha.27"
 dependencies = [
  "bytesize",
  "clap",
@@ -5442,6 +5471,36 @@ dependencies = [
  "silver_stages",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "silver_vc"
+version = "0.1.0-alpha.27"
+dependencies = [
+ "aes",
+ "clap",
+ "ctr",
+ "flux",
+ "flux-dns",
+ "flux-network",
+ "flux-sse",
+ "hex",
+ "hmac",
+ "lean_xmss",
+ "mio",
+ "serde",
+ "serde_json",
+ "sha2",
+ "silver_beacon_state_data",
+ "silver_chain_spec",
+ "silver_common",
+ "silver_config",
+ "silver_crypto_simd",
+ "silver_log",
+ "tempfile",
+ "unicode-normalization",
+ "ureq",
+ "zeroize",
 ]
 
 [[package]]
@@ -5794,7 +5853,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5803,7 +5862,7 @@ version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8c27177b12a6399ffc08b98f76f7c9a1f4fe9fc967c784c5a071fa8d93cf7e1"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6155,22 +6214,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
-name = "uint"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76f64bba2c53b04fcab63c01a7d7427eadc821e3bc48c34dc9ba29c501164b52"
-dependencies = [
- "byteorder 1.5.0",
- "crunchy",
- "hex",
- "static_assertions",
-]
-
-[[package]]
 name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-segmentation"
@@ -6491,7 +6547,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

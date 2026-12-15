@@ -3,6 +3,7 @@ use silver_beacon_state_data::{
     StateWriterView, ValSeed, Withdrawals,
 };
 use silver_common::{TCache, TCacheId};
+use silver_ssz::ssz_view::ProposerSlashingView;
 
 use super::*;
 
@@ -101,6 +102,12 @@ fn attester_proof(signers: [&[u32]; 2], target_epochs: [Epoch; 2]) -> Vec<u8> {
     ssz.extend(first);
     ssz.extend(second);
     assert!(AttesterSlashingView::check_size(&ssz));
+    ssz
+}
+
+fn pq_proposer_proof(offender: u64) -> Vec<u8> {
+    let mut ssz = vec![0; PROPOSER_SLASHING_PQ_SIZE];
+    ssz[..PROPOSER_SLASHING_SIZE].copy_from_slice(&proposer_proof(offender));
     ssz
 }
 
@@ -418,4 +425,24 @@ fn prune_keeps_proofs_signed_after_the_finalized_state_upgrades() {
 
     assert_eq!(selected(&proposers, &head).proposer_offenders(), [0]);
     assert_eq!(selected(&attesters, &head).attester_slashing(), Some(&upgraded[..]));
+}
+
+#[test]
+fn pq_proofs_are_ranked_and_listed_like_bls_ones() {
+    let chain = Chain::new(&[32, 64, 32]);
+    let head = chain.view(chain.base);
+    let mut pool = SlashingPool::default();
+    let mut handoff = handoff();
+    for vi in [0, 1] {
+        pool.insert_proposer_slashing(&pq_proposer_proof(vi), &head, &mut handoff);
+    }
+
+    let selection = selected(&pool, &head);
+    let proposer_slashings = selection.proposer_slashings();
+    assert_eq!(proposer_slashings.len(), 2 * PROPOSER_SLASHING_PQ_SIZE);
+    let first_offender = |ssz: &[u8]| {
+        BeaconBlockHeaderView::proposer_index(ssz[..BEACON_BLOCK_HEADER_SIZE].try_into().unwrap())
+    };
+    assert_eq!(first_offender(proposer_slashings), 1, "the larger balance first");
+    assert_eq!(first_offender(&proposer_slashings[PROPOSER_SLASHING_PQ_SIZE..]), 0);
 }

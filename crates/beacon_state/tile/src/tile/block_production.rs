@@ -9,31 +9,33 @@ use flux_profiler::timed;
 use silver_beacon_state_data::{
     B256, BUILDER_INDEX_SELF_BUILD, BeaconBlockHeader, BodyFork, BodyOffsets, ExecutionAddress,
     ExecutionPayloadBid, SLOTS_PER_EPOCH, Slot, StateId, bls::G2_POINT_AT_INFINITY,
-    hash_tree_root_block_header,
+    hash_tree_root_block_header, pq::is_valid_vrf_proof,
 };
 use silver_common::{
     BeaconApiResponse, BidPolicy, BuilderBid, BuilderBidsRequest, BuilderBidsResponse,
     EngineGetPayloadReq, EngineGetPayloadResp, EnginePreparePayloadReq, EnginePreparePayloadResp,
-    EngineReq, PayloadFrame, ProduceBlockFailure, ProducedBlock, ProducedEnvelope,
+    EngineReq, PayloadFrame, ProduceBlockFailure, ProducedBlock, ProducedEnvelope, RandaoReveal,
     SidecarBidRequest, SidecarBidResponse, TCacheProducer, TCacheRead,
     block_contents::BLOCK_CONTENTS_FIXED,
     routes,
     ssz_hash::{BlockFork, HashedBody},
-    ssz_hash_gloas::{ExecutionRequestsView, RequestsLayout},
     ssz_view::{
-        BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_FIXED, BuilderBidFuluView,
+        BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_FIXED, BYTES_PER_KZG_COMMITMENT, BuilderBidFuluView,
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, SYNC_AGGREGATE_SIZE,
-        SignedBuilderBidFuluView, SignedExecutionPayloadBidView,
+        SignedBuilderBidFuluView, SignedExecutionPayloadBidView, VRFProof, XMSS_SIGNATURE_SIZE,
     },
     typed, wei_saturating,
 };
 use silver_slashing::Selection;
-use silver_ssz::block_body::{BeaconBlockBodyFulu, BeaconBlockBodyGloas, EMPTY_SYNC_AGGREGATE};
+use silver_ssz::block_body::{
+    BeaconBlockBodyFulu, BeaconBlockBodyGloas, BeaconBlockBodyPq, EMPTY_SYNC_AGGREGATE,
+};
 
 use super::{
     BeaconStateTile, Feedback, Producers,
     bid_pool::BidBranch,
     block::AppliedBlock,
+    gossip::BidSignature,
     payload_attributes::{PayloadBasis, PayloadContext},
     payload_execution_requests::requests_layout_at,
 };
@@ -56,7 +58,7 @@ type BoundaryPin = typed::Pin<routes::BoundaryProcessing, routes::BeaconState>;
 pub(super) struct Proposal {
     pub(super) slot: Slot,
     pub(super) parent_root: B256,
-    pub(super) randao_reveal: [u8; 96],
+    pub(super) randao_reveal: Reveal,
     pub(super) graffiti: [u8; 32],
     pub(super) bid_policy: BidPolicy,
     pub(super) builder_config_hash: Option<B256>,
@@ -65,6 +67,48 @@ pub(super) struct Proposal {
 impl Proposal {
     fn builds_on(&self, slot: Slot, parent_root: B256) -> bool {
         self.slot == slot && self.parent_root == parent_root
+    }
+}
+
+/// A proposal's `randao_reveal`, held while its block builds. Inline, so a
+/// `Proposal` stays `Copy`; there is one a slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub(super) enum Reveal {
+    Bls([u8; 96]),
+    Vrf(VRFProof),
+}
+
+impl Reveal {
+    /// `None` when the API's cache lapped the VRF proof before it was read.
+    pub(super) fn read(
+        reveal: RandaoReveal,
+        reader: &mut typed::Reader<routes::BeaconState>,
+    ) -> Option<Self> {
+        match reveal {
+            RandaoReveal::Bls(signature) => Some(Self::Bls(signature)),
+            RandaoReveal::Vrf(read) => {
+                let acquired = reader.acquire_in::<routes::BoundaryProcessing>(read);
+                let proof = acquired.buffer().ok()?.0.try_into().ok()?;
+                acquired.revalidate().ok()?;
+                Some(Self::Vrf(proof))
+            }
+        }
+    }
+
+    /// The reveal of a pre-PQ slot's block.
+    fn bls(&self) -> Result<&[u8; 96], ProduceBlockFailure> {
+        match self {
+            Self::Bls(signature) => Ok(signature),
+            Self::Vrf(_) => Err(ProduceBlockFailure::InvalidRandaoReveal),
+        }
+    }
+
+    fn vrf(&self) -> Result<&VRFProof, ProduceBlockFailure> {
+        match self {
+            Self::Vrf(proof) => Ok(proof),
+            Self::Bls(_) => Err(ProduceBlockFailure::InvalidRandaoReveal),
+        }
     }
 }
 
@@ -133,6 +177,8 @@ pub(super) struct Operations<'a> {
     pub(super) bls_to_execution_changes: &'a [u8],
     /// Gloas only.
     pub(super) payload_attestations: &'a [u8],
+    /// PQ only: proves `attestations`.
+    pub(super) proof: &'a [u8],
 }
 
 impl Operations<'static> {
@@ -144,6 +190,7 @@ impl Operations<'static> {
         sync_aggregate: &EMPTY_SYNC_AGGREGATE,
         bls_to_execution_changes: &[],
         payload_attestations: &[],
+        proof: &[],
     };
 }
 
@@ -154,6 +201,7 @@ pub(super) struct PackedOperations {
     sync_aggregate: [u8; SYNC_AGGREGATE_SIZE],
     bls_to_execution_changes: Vec<u8>,
     payload_attestations: Vec<u8>,
+    proof: Vec<u8>,
 }
 
 impl Default for PackedOperations {
@@ -165,6 +213,7 @@ impl Default for PackedOperations {
             sync_aggregate: EMPTY_SYNC_AGGREGATE,
             bls_to_execution_changes: Vec::new(),
             payload_attestations: Vec::new(),
+            proof: Vec::new(),
         }
     }
 }
@@ -177,6 +226,7 @@ impl PackedOperations {
         self.sync_aggregate = EMPTY_SYNC_AGGREGATE;
         self.bls_to_execution_changes.clear();
         self.payload_attestations.clear();
+        self.proof.clear();
     }
 
     fn operations(&self) -> Operations<'_> {
@@ -188,6 +238,7 @@ impl PackedOperations {
             sync_aggregate: &self.sync_aggregate,
             bls_to_execution_changes: &self.bls_to_execution_changes,
             payload_attestations: &self.payload_attestations,
+            proof: &self.proof,
         }
     }
 }
@@ -573,19 +624,21 @@ impl BeaconStateTile {
             }
             Err(failure) => build.local = Some(Err(failure)),
         }
-        let bids = if proposal.builder_config_hash.is_some() {
-            let view = self.state.read_view(parent);
-            producers.produce(BuilderBidsRequest {
-                request_id,
-                slot: proposal.slot,
-                parent_hash: branch.parent_hash,
-                parent_root: proposal.parent_root,
-                proposer_pubkey: *view.validators.pubkey(proposer as usize),
-            });
-            SidecarBid::Awaiting
-        } else {
-            SidecarBid::NotAsked
-        };
+        // todo(CL-241): builder bids are BLS-signed; PQ slots self-build.
+        let bids =
+            if proposal.builder_config_hash.is_some() && !self.spec.is_pq_at_slot(proposal.slot) {
+                let view = self.state.read_view(parent);
+                producers.produce(BuilderBidsRequest {
+                    request_id,
+                    slot: proposal.slot,
+                    parent_hash: branch.parent_hash,
+                    parent_root: proposal.parent_root,
+                    proposer_pubkey: *view.validators.pubkey(proposer as usize),
+                });
+                SidecarBid::Awaiting
+            } else {
+                SidecarBid::NotAsked
+            };
         self.block_production.pending_gloas.push(PendingGloas {
             request_id,
             proposal,
@@ -712,11 +765,19 @@ impl BeaconStateTile {
         proposal: &Proposal,
     ) -> bool {
         let view = self.state.read_view(parent);
-        let signing_root = stf::randao_signing_root(view.imm, &view.epoch, proposal.slot);
-        let pubkey = view.validators.pubkey_decompressed(proposer as usize);
-        self.sig_batch.clear();
-        self.sig_batch.push_one(pubkey, &proposal.randao_reveal, signing_root);
-        self.sig_batch.verify_all()
+        match &proposal.randao_reveal {
+            Reveal::Bls(signature) => {
+                let signing_root = stf::randao_signing_root(view.imm, &view.epoch, proposal.slot);
+                let pubkey = view.validators.pubkey_decompressed(proposer as usize);
+                self.sig_batch.clear();
+                self.sig_batch.push_one(pubkey, signature, signing_root);
+                self.sig_batch.verify_all()
+            }
+            Reveal::Vrf(proof) => view
+                .validators
+                .vrf_root(proposer as usize)
+                .is_some_and(|vrf_root| is_valid_vrf_proof(proof, proposal.slot, vrf_root)),
+        }
     }
 
     #[timed]
@@ -811,7 +872,7 @@ impl BeaconStateTile {
         for (request_id, proposal) in
             self.block_production.take_pending(build.slot, build.parent_root)
         {
-            let block = self.build_from(proposal, &mut build);
+            let block = self.build_from(proposal, &mut build, producers);
             answer(producers, request_id, block);
         }
         let pending: Vec<_> = self
@@ -838,6 +899,7 @@ impl BeaconStateTile {
                 pending.proposal,
                 bids,
                 local.map(|pin| pin.to_read().into_untyped()),
+                producers,
             );
             answer(producers, pending.request_id, block);
         }
@@ -850,6 +912,7 @@ impl BeaconStateTile {
         &mut self,
         proposal: Proposal,
         build: &mut BlockBuild,
+        producers: &mut Producers,
     ) -> Result<ProducedBlock, ProduceBlockFailure> {
         let local = build.local.as_ref().expect("served once complete");
         let local_terms = local.as_ref().ok().and_then(local_payload);
@@ -859,7 +922,7 @@ impl BeaconStateTile {
         };
         let on_bid = signed_bid
             .filter(|signed_bid| self.sidecar_bid_wins(&proposal, signed_bid, local_terms))
-            .map(|signed_bid| self.produce_on_sidecar_bid(proposal, signed_bid));
+            .map(|signed_bid| self.produce_on_sidecar_bid(proposal, signed_bid, producers));
         let refused = match on_bid {
             Some(Ok(block)) => return Ok(block),
             Some(Err(failure)) => Some(failure),
@@ -874,7 +937,7 @@ impl BeaconStateTile {
         match (local, refused) {
             (Ok(payload), _) => {
                 let mut packed = mem::take(&mut self.block_production.packed);
-                self.pack_operations(&proposal, false, &mut packed);
+                self.pack_operations(&proposal, false, &mut packed, producers);
                 let block =
                     self.block_for(proposal, payload.to_read().into_untyped(), packed.operations());
                 self.block_production.packed = packed;
@@ -919,8 +982,9 @@ impl BeaconStateTile {
         &mut self,
         proposal: Proposal,
         signed_bid: &[u8],
+        producers: &mut Producers,
     ) -> Result<ProducedBlock, ProduceBlockFailure> {
-        self.build_packed(proposal, false, |tile, operations| {
+        self.build_packed(proposal, false, producers, |tile, operations| {
             tile.build_blinded_block(proposal, signed_bid, operations)
         })
     }
@@ -931,35 +995,41 @@ impl BeaconStateTile {
         proposal: &Proposal,
         builds_on_full_parent: bool,
         packed: &mut PackedOperations,
+        _producers: &mut Producers,
     ) {
         let Ok((parent, _)) = self.proposal_parent(proposal) else {
             return packed.clear();
         };
         let pre_state = self.state.read_view(parent);
+        let epoch = proposal.slot / SLOTS_PER_EPOCH;
+        let rewards = self.shuffling_cache.for_block(&pre_state, epoch).map(|shuffling| {
+            AttestationRewards::new(
+                &pre_state,
+                shuffling,
+                proposal.parent_root,
+                proposal.slot,
+                builds_on_full_parent,
+            )
+        });
+        if rewards.is_none() {
+            silver_log::warn!(
+                slot = proposal.slot,
+                "no shuffling for the proposal; packed no attestations"
+            );
+        }
+        if self.spec.is_pq_at_slot(proposal.slot) {
+            packed.clear();
+            self.slashing_pool.select(&pre_state, &mut packed.slashings);
+            return;
+        }
         self.slashing_pool.select(&pre_state, &mut packed.slashings);
         let gloas = self.spec.gloas_active_at_slot(proposal.slot);
-        let epoch = proposal.slot / SLOTS_PER_EPOCH;
-        match self.shuffling_cache.for_block(&pre_state, epoch) {
-            Some(shuffling) => {
-                let rewards = AttestationRewards::new(
-                    &pre_state,
-                    shuffling,
-                    proposal.parent_root,
-                    proposal.slot,
-                    builds_on_full_parent,
-                );
-                self.attestation_pool.pack(
-                    |data, committee_index, weights| rewards.weigh(data, committee_index, weights),
-                    &mut packed.attestations,
-                );
-            }
-            None => {
-                silver_log::warn!(
-                    slot = proposal.slot,
-                    "no shuffling for the proposal; packed no attestations"
-                );
-                packed.attestations.clear();
-            }
+        match &rewards {
+            Some(rewards) => self.attestation_pool.pack(
+                |data, committee_index, weights| rewards.weigh(data, committee_index, weights),
+                &mut packed.attestations,
+            ),
+            None => packed.attestations.clear(),
         }
         self.sync_contribution_pool.write_sync_aggregate(
             proposal.slot - 1,
@@ -1068,13 +1138,18 @@ impl BeaconStateTile {
         proposal: Proposal,
         builder_bids: &[u8],
         local: Option<TCacheRead>,
+        producers: &mut Producers,
     ) -> Result<ProducedBlock, ProduceBlockFailure> {
         self.check_slot_proposable(proposal.slot)?;
         if proposal.parent_root != self.head_block_root() {
             return Err(ProduceBlockFailure::PayloadUnavailable);
         }
         let (parent, _) = self.verified_parent(&proposal)?;
-        let external = self.bid_commitment(&proposal, parent, builder_bids);
+        let external = if self.spec.is_pq_at_slot(proposal.slot) {
+            None
+        } else {
+            self.bid_commitment(&proposal, parent, builder_bids)
+        };
         let local = local.and_then(|payload| match self.local_commitment(&proposal, payload) {
             Ok(local) => Some(local),
             Err(failure) => {
@@ -1089,7 +1164,7 @@ impl BeaconStateTile {
         let local = local.map(|(bid, _)| bid);
         let candidates = if local_wins { [local, external] } else { [external, local] };
         for commitment in candidates.into_iter().flatten() {
-            match self.build_committed(proposal, &commitment) {
+            match self.build_committed(proposal, &commitment, producers) {
                 Ok(block) => return Ok(block),
                 Err(error) => {
                     silver_log::warn!(
@@ -1102,15 +1177,17 @@ impl BeaconStateTile {
         }
         silver_log::info!(slot = proposal.slot, "no bid or local payload built; returning empty");
         let empty = self.empty_commitment(&proposal, parent)?;
-        self.build_committed(proposal, &empty)
+        self.build_committed(proposal, &empty, producers)
     }
 
     fn build_committed(
         &mut self,
         proposal: Proposal,
         commitment: &BidCommitment,
+        producers: &mut Producers,
     ) -> Result<ProducedBlock, ProduceBlockFailure> {
-        self.build_packed(proposal, commitment.builds_on_full_parent, |tile, operations| {
+        let full_parent = commitment.builds_on_full_parent;
+        self.build_packed(proposal, full_parent, producers, |tile, operations| {
             tile.build_gloas_block(proposal, commitment, operations)
         })
     }
@@ -1137,10 +1214,11 @@ impl BeaconStateTile {
         &mut self,
         proposal: Proposal,
         builds_on_full_parent: bool,
+        producers: &mut Producers,
         build: impl FnMut(&mut Self, Operations<'_>) -> Result<BuiltBlock, ProduceBlockFailure>,
     ) -> Result<ProducedBlock, ProduceBlockFailure> {
         let mut packed = mem::take(&mut self.block_production.packed);
-        self.pack_operations(&proposal, builds_on_full_parent, &mut packed);
+        self.pack_operations(&proposal, builds_on_full_parent, &mut packed, producers);
         let block = self.build_with_fallbacks(proposal, packed.operations(), build);
         self.block_production.packed = packed;
         block
@@ -1211,10 +1289,8 @@ impl BeaconStateTile {
         let builder = builder.filter(|bid| p2p_weight.is_none_or(|weight| bid.weight > weight));
         let (signed_bid, value, weight, builder_entry) = match (builder, p2p) {
             (Some(bid), _) => (bid.signed_bid.to_vec(), bid.value, bid.weight, Some(bid.entry)),
-            (None, Some((bid, signature))) => {
-                let mut signed_bid = Vec::new();
-                bid.write_signed_ssz(signature, &mut signed_bid);
-                (signed_bid, u128::from(bid.value), p2p_weight.expect("pooled bid"), None)
+            (None, Some((bid, signed_bid))) => {
+                (signed_bid.to_vec(), u128::from(bid.value), p2p_weight.expect("pooled bid"), None)
             }
             (None, None) => {
                 silver_log::info!(slot = proposal.slot, full, "no admitted bid on the branch");
@@ -1263,7 +1339,7 @@ impl BeaconStateTile {
             );
             return None;
         }
-        let signature = SignedExecutionPayloadBidView::signature(bid.signed_bid);
+        let signature = BidSignature::Bls(SignedExecutionPayloadBidView::signature(bid.signed_bid));
         if let Err(feedback) =
             self.check_bid_on_parent(&decoded, signature, |builder, _| bid.accepts(&builder.pubkey))
         {
@@ -1297,11 +1373,10 @@ impl BeaconStateTile {
         let frame = PayloadFrame::parse(bytes).ok_or(ProduceBlockFailure::Invalid)?;
         let execution = frame.execution_payload;
         let (branch, full) = self.bid_branch(proposal)?;
-        let layout = requests_layout_at(&self.spec, proposal.slot);
+        let requests = requests_layout_at(&self.spec, proposal.slot);
         if !ExecutionPayloadView::check_canonical_gloas(execution) ||
-            RequestsLayout::of(frame.execution_requests) != Some(layout) ||
-            !ExecutionRequestsView::check_canonical(frame.execution_requests) ||
-            ExecutionRequestsView::check_counts(frame.execution_requests).is_err()
+            !requests.check_canonical(frame.execution_requests) ||
+            requests.check_counts(frame.execution_requests).is_err()
         {
             return Err(ProduceBlockFailure::Invalid);
         }
@@ -1326,12 +1401,12 @@ impl BeaconStateTile {
             execution_payment: 0,
             blob_kzg_commitments: frame
                 .commitments
-                .chunks_exact(48)
-                .map(|commitment| commitment.try_into().expect("48 bytes"))
+                .as_chunks::<BYTES_PER_KZG_COMMITMENT>()
+                .0
+                .iter()
+                .copied()
                 .collect(),
-            execution_requests_root: ExecutionRequestsView::hash_tree_root(
-                frame.execution_requests,
-            ),
+            execution_requests_root: requests.hash_tree_root(frame.execution_requests),
         };
         let commitment = self.self_build_commitment(&bid, full, frame.block_value, Some(payload));
         Ok((commitment, frame.should_override_builder))
@@ -1374,7 +1449,11 @@ impl BeaconStateTile {
         local: Option<TCacheRead>,
     ) -> BidCommitment {
         let mut signed_bid = Vec::new();
-        bid.write_signed_ssz(&G2_POINT_AT_INFINITY, &mut signed_bid);
+        if self.spec.is_pq_at_slot(bid.slot) {
+            bid.write_signed_ssz(&[0; XMSS_SIGNATURE_SIZE], &mut signed_bid);
+        } else {
+            bid.write_signed_ssz(&G2_POINT_AT_INFINITY, &mut signed_bid);
+        }
         BidCommitment {
             signed_bid,
             value,
@@ -1403,7 +1482,7 @@ impl BeaconStateTile {
             return layout.empty().into();
         }
         let requests = self.payload_execution_requests.get(parent_root, layout);
-        ExecutionRequestsView::to_layout(requests, layout)
+        layout.to_layout(requests)
     }
 
     #[timed]
@@ -1437,7 +1516,7 @@ impl BeaconStateTile {
         let (parent, proposer_index) = self.proposal_parent(&proposal)?;
         let eth1_data = self.state.read_view(parent).slot.state().eth1_data.to_ssz();
         let body = BeaconBlockBodyFulu {
-            randao_reveal: &proposal.randao_reveal,
+            randao_reveal: proposal.randao_reveal.bls()?,
             eth1_data: &eth1_data,
             graffiti: &proposal.graffiti,
             proposer_slashings: operations.proposer_slashings,
@@ -1504,24 +1583,43 @@ impl BeaconStateTile {
         let (parent, proposer_index) = self.proposal_parent(&proposal)?;
         let body_fork = self.spec.body_fork_at_slot(slot);
         let eth1_data = self.state.read_view(parent).slot.state().eth1_data.to_ssz();
-        let body = BeaconBlockBodyGloas {
-            randao_reveal: &proposal.randao_reveal,
-            eth1_data: (body_fork == BodyFork::Gloas).then_some(&eth1_data),
-            graffiti: &proposal.graffiti,
-            proposer_slashings: operations.proposer_slashings,
-            attester_slashings: operations.attester_slashings,
-            attestations: operations.attestations,
-            deposits: &[],
-            voluntary_exits: operations.voluntary_exits,
-            sync_aggregate: operations.sync_aggregate,
-            bls_to_execution_changes: operations.bls_to_execution_changes,
-            signed_execution_payload_bid: &commitment.signed_bid,
-            payload_attestations: operations.payload_attestations,
-            parent_execution_requests: &commitment.parent_requests,
-        };
         // No payload to splice around, so the body is encoded whole.
-        let mut encoded = vec![0; body.ssz_len()];
-        body.encode(&mut encoded);
+        let encoded = if body_fork == BodyFork::Pq {
+            let body = BeaconBlockBodyPq {
+                randao_reveal: proposal.randao_reveal.vrf()?,
+                eth1_data: &eth1_data,
+                graffiti: &proposal.graffiti,
+                proposer_slashings: operations.proposer_slashings,
+                attester_slashings: operations.attester_slashings,
+                attestations: operations.attestations,
+                deposits: &[],
+                signed_execution_payload_bid: &commitment.signed_bid,
+                parent_execution_requests: &commitment.parent_requests,
+                proof: operations.proof,
+            };
+            let mut encoded = vec![0; body.ssz_len()];
+            body.encode(&mut encoded);
+            encoded
+        } else {
+            let body = BeaconBlockBodyGloas {
+                randao_reveal: proposal.randao_reveal.bls()?,
+                eth1_data: (body_fork == BodyFork::Gloas).then_some(&eth1_data),
+                graffiti: &proposal.graffiti,
+                proposer_slashings: operations.proposer_slashings,
+                attester_slashings: operations.attester_slashings,
+                attestations: operations.attestations,
+                deposits: &[],
+                voluntary_exits: operations.voluntary_exits,
+                sync_aggregate: operations.sync_aggregate,
+                bls_to_execution_changes: operations.bls_to_execution_changes,
+                signed_execution_payload_bid: &commitment.signed_bid,
+                payload_attestations: operations.payload_attestations,
+                parent_execution_requests: &commitment.parent_requests,
+            };
+            let mut encoded = vec![0; body.ssz_len()];
+            body.encode(&mut encoded);
+            encoded
+        };
         let offsets = BodyOffsets::validated(&encoded, body_fork).map_err(|e| {
             silver_log::warn!(?e, slot, "assembled body is over its limits");
             ProduceBlockFailure::Invalid
@@ -1603,7 +1701,7 @@ impl BeaconStateTile {
         let (parent, proposer_index) = self.proposal_parent(&proposal)?;
         let eth1_data = self.state.read_view(parent).slot.state().eth1_data.to_ssz();
         let body = BeaconBlockBodyFulu {
-            randao_reveal: &proposal.randao_reveal,
+            randao_reveal: proposal.randao_reveal.bls()?,
             eth1_data: &eth1_data,
             graffiti: &proposal.graffiti,
             proposer_slashings: operations.proposer_slashings,
@@ -1819,7 +1917,7 @@ fn wei_from_gwei(gwei: u128) -> [u8; 32] {
     wei
 }
 
-fn answer(
+pub(super) fn answer(
     producers: &mut Producers,
     request_id: u64,
     block: Result<ProducedBlock, ProduceBlockFailure>,

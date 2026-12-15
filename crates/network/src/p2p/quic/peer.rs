@@ -14,8 +14,8 @@ use quinn_proto::{
 };
 use silver_common::{
     CacheFrameRef, ClusterLinkStats, DEFAULT_GOSSIP_BACKLOG_HIGH_MS, DEFAULT_GOSSIP_BACKLOG_LOW_MS,
-    GossipTraffic, P2pConnectionStats, P2pStreamId, PeerConnectionId, PeerId, RpcOffence,
-    RpcSeverity, StreamProtocol, TRead,
+    GossipPayloadCopies, GossipTraffic, P2pConnectionStats, P2pStreamId, PeerConnectionId, PeerId,
+    RpcOffence, RpcSeverity, StreamProtocol, TRead,
 };
 
 use crate::{
@@ -401,6 +401,9 @@ impl Peer {
         };
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             if let OutboundBuffer::Gossip(buffer) = &mut stream.out_buffer {
+                if GossipPayloadCopies::enabled() {
+                    msg.count_queued_payload();
+                }
                 let len = msg.wire_len();
                 let dropped = buffer.add_sized(msg, len, now);
                 stream.needs_spin = true;
