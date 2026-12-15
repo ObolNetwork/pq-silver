@@ -9,15 +9,11 @@ use super::{
     PAYLOAD_ATTESTATION_DATA_SIZE, PROPOSER_PREFERENCES_SIZE, fixed, fixed_list_ok, offsets_ok,
     u32_le, u64_le, variable_field, variable_list_len,
 };
+pub use crate::pq_variant::*;
 use crate::{
     body_offsets::{BlockBodyError, OperationKind},
     ssz_hash_pq::ExecutionRequestsPqView,
 };
-
-pub const XMSS_SIGNATURE_SIZE: usize = 2404;
-pub const XMSS_PUBKEY_SIZE: usize = 32;
-pub const VRF_TREE_DEPTH: usize = 31;
-pub const VRF_PROOF_SIZE: usize = (VRF_TREE_DEPTH + 1) * 32;
 
 pub const MAX_ATTESTING_INDICES_PQ: usize =
     MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT_PQ;
@@ -26,21 +22,8 @@ pub const MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: usize = 64;
 pub const MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: usize = 4;
 pub const MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: usize = 16;
 
-pub type XMSSSignature = [u8; XMSS_SIGNATURE_SIZE];
-pub type XMSSPubkey = [u8; XMSS_PUBKEY_SIZE];
-/// The leaf for a slot followed by its Merkle branch to the VRF root.
-pub type VRFProof = [u8; VRF_PROOF_SIZE];
-
 /// Fixed part of `{ message: <variable>, signature: XMSSSignature }`.
 pub const SIGNED_PQ_FIXED: usize = 4 + XMSS_SIGNATURE_SIZE;
-
-// -- SingleAttestation (beacon_attestation_{subnet_id}) ---------------
-//
-// All fixed, 2548B.
-//   [0..8)      committee_index
-//   [8..16)     attester_index
-//   [16..144)   data (AttestationData 128B)
-//   [144..2548) signature
 
 pub const SINGLE_ATT_PQ_SIZE: usize = 16 + ATTESTATION_DATA_SIZE + XMSS_SIGNATURE_SIZE;
 
@@ -93,17 +76,6 @@ impl ProposerSlashingPqView {
         fixed(buf, SIGNED_BEACON_BLOCK_HEADER_PQ_SIZE + BEACON_BLOCK_HEADER_SIZE)
     }
 }
-
-// -- SignedBeaconBlock (beacon_block) ---------------------------------
-//
-//   [0..4)       offset: message (== 2408)
-//   [4..2408)    signature
-//   [2408..2416) slot
-//   [2416..2424) proposer_index
-//   [2424..2456) parent_root
-//   [2456..2488) state_root
-//   [2488..2492) offset: body (relative to 2408, == 84)
-//   [2492..)     body
 
 pub const SIGNED_BEACON_BLOCK_PQ_MIN: usize = SIGNED_PQ_FIXED + BEACON_BLOCK_FIXED;
 
@@ -313,12 +285,6 @@ impl SignedExecutionPayloadBidPqView {
     }
 }
 
-// -- SignedExecutionPayloadEnvelope (execution_payload) ---------------
-//
-//   [0..4)    offset: message (== 2408)
-//   [4..2408) signature
-//   [2408..)  message (ExecutionPayloadEnvelope, PQ ExecutionRequests)
-
 pub const SIGNED_EXECUTION_PAYLOAD_ENVELOPE_PQ_MIN: usize =
     SIGNED_PQ_FIXED + EXECUTION_PAYLOAD_ENVELOPE_MIN;
 
@@ -358,13 +324,6 @@ impl SignedExecutionPayloadEnvelopePqView {
     }
 }
 
-// -- PayloadAttestationMessage (payload_attestation_message) ----------
-//
-// All fixed, 2454B.
-//   [0..8)     validator_index
-//   [8..50)    data (PayloadAttestationData 42B)
-//   [50..2454) signature
-
 pub const PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE: usize =
     8 + PAYLOAD_ATTESTATION_DATA_SIZE + XMSS_SIGNATURE_SIZE;
 
@@ -389,10 +348,6 @@ impl PayloadAttestationMessagePqView {
     }
 }
 
-// -- SignedProposerPreferences (proposer_preferences) -----------------
-//
-// All fixed, 2480B: message(76) + signature(2404).
-
 pub const SIGNED_PROPOSER_PREFERENCES_PQ_SIZE: usize =
     PROPOSER_PREFERENCES_SIZE + XMSS_SIGNATURE_SIZE;
 
@@ -413,12 +368,7 @@ impl SignedProposerPreferencesPqView {
     }
 }
 
-// -- ValidatorPreregistrationRequest (ExecutionRequests element) ------
-//   [0..32)  pubkey
-//   [32..64) withdrawal_credentials
-//   [64..96) vrf_root
-
-pub const VALIDATOR_PREREGISTRATION_REQUEST_SIZE: usize = XMSS_PUBKEY_SIZE + 32 + 32;
+pub const VALIDATOR_PREREGISTRATION_REQUEST_SIZE: usize = XMSS_PUBKEY_SIZE + 32 + VRF_NODE_SIZE;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 #[repr(C)]
@@ -434,14 +384,10 @@ impl ValidatorPreregistrationRequestView {
         fixed(buf, XMSS_PUBKEY_SIZE)
     }
     #[inline]
-    pub fn vrf_root(buf: &[u8; VALIDATOR_PREREGISTRATION_REQUEST_SIZE]) -> &[u8; 32] {
+    pub fn vrf_root(buf: &[u8; VALIDATOR_PREREGISTRATION_REQUEST_SIZE]) -> &VRFNode {
         fixed(buf, XMSS_PUBKEY_SIZE + 32)
     }
 }
-
-// -- BuilderPreregistrationRequest (ExecutionRequests element) --------
-//   [0..32)  pubkey
-//   [32..64) withdrawal_credentials
 
 pub const BUILDER_PREREGISTRATION_REQUEST_SIZE: usize = XMSS_PUBKEY_SIZE + 32;
 
@@ -459,9 +405,6 @@ impl BuilderPreregistrationRequestView {
         fixed(buf, XMSS_PUBKEY_SIZE)
     }
 }
-
-// -- VoluntaryExitRequest (ExecutionRequests element) -----------------
-//   [0..32) pubkey
 
 pub const VOLUNTARY_EXIT_REQUEST_SIZE: usize = XMSS_PUBKEY_SIZE;
 

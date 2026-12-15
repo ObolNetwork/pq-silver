@@ -2840,12 +2840,6 @@ impl BeaconStateTile {
                 {
                     return Err(Feedback::reject("proposer slashing headers do not conflict"));
                 }
-                let expected = silver_common::xmss::SlotDuty::BeaconProposer.leaf(Header::slot(a));
-                for sig in [Slashing::signature_1(slashing), Slashing::signature_2(slashing)] {
-                    if expected != Some(silver_crypto_simd::xmss::leaf_index(sig)) {
-                        return Err(Feedback::reject("incorrect XMSS proposer slashing leaf"));
-                    }
-                }
             }
             _ => {}
         }

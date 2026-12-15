@@ -669,12 +669,15 @@ mod tests {
         let max = |topic: GossipTopic| topic.max_uncompressed_size(ForkName::Pq);
         let min = |topic: GossipTopic| topic.min_uncompressed_size(ForkName::Pq);
         assert_eq!(max(GossipTopic::BeaconBlock), 10_485_760);
-        assert_eq!(max(GossipTopic::ExecutionPayloadBid), 199_240);
-        assert_eq!(max(GossipTopic::BeaconAttestation(0)), 2_548);
-        assert_eq!(min(GossipTopic::BeaconAttestation(0)), 2_548);
-        assert_eq!(max(GossipTopic::ProposerSlashing), 5_032);
-        assert_eq!(max(GossipTopic::PayloadAttestationMessage), 2_454);
-        assert_eq!(max(GossipTopic::ProposerPreferences), 2_480);
-        assert_eq!(min(GossipTopic::BeaconBlock), 2_492);
+        assert_eq!(max(GossipTopic::ExecutionPayloadBid), SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX);
+        assert_eq!(max(GossipTopic::BeaconAttestation(0)), SINGLE_ATT_PQ_SIZE);
+        assert_eq!(min(GossipTopic::BeaconAttestation(0)), SINGLE_ATT_PQ_SIZE);
+        assert_eq!(max(GossipTopic::ProposerSlashing), PROPOSER_SLASHING_PQ_SIZE);
+        assert_eq!(
+            max(GossipTopic::PayloadAttestationMessage),
+            PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE
+        );
+        assert_eq!(max(GossipTopic::ProposerPreferences), SIGNED_PROPOSER_PREFERENCES_PQ_SIZE);
+        assert_eq!(min(GossipTopic::BeaconBlock), SIGNED_BEACON_BLOCK_PQ_MIN);
     }
 }
