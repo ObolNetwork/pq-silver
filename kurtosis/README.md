@@ -97,6 +97,16 @@ cover every key in the signing process. Run unused keys separately if needed.
 On restart, reuse the same data directory and omit `--init-leaf-records`.
 Never recreate a lost counter or share keys with a builder.
 
+To measure signing on the host, point `TMPDIR` at a directory on the signer
+data volume and run the following command from the repository root.
+It signs three batches of 86 synthetic votes on four threads and includes
+the time to sync each leaf reservation. Key generation, signature verification
+and network delivery are outside the timed interval.
+
+```bash
+cargo test --locked -p silver_vc orbit_slot_signing_time -- --ignored --nocapture
+```
+
 After `make pq`, point `NETWORK_DIR` at the actual `config.yaml` and
 `genesis.ssz` directory. The first command below checks the files offline.
 The second also checks that running nodes agree on the genesis block,

@@ -3,7 +3,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Read},
     ops::RangeInclusive,
-    os::unix::fs::{FileExt, OpenOptionsExt},
+    os::unix::fs::FileExt,
     path::Path,
 };
 
@@ -15,6 +15,7 @@ use silver_common::{
     ssz_view::XMSSPubkey,
     vc_spine::{SignKind, SignPurpose, SignRequest},
 };
+use tempfile::{NamedTempFile, TempPath};
 
 /// eth2-val-tools pq-registration prints one object per proof. Its key
 /// caches do not record the signatures it made. Check every used leaf,
@@ -76,6 +77,21 @@ struct Preference {
     dependent_root: [u8; 32],
 }
 
+/// Keep an incomplete first record out of the signing key's path. The
+/// temporary file is on the same filesystem so publishing it keeps its lock.
+fn open_record(path: &Path, create: bool) -> io::Result<(File, Option<TempPath>)> {
+    match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => Ok((file, None)),
+        Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+            let parent =
+                path.parent().ok_or_else(|| io::Error::other("missing record directory"))?;
+            let (file, pending) = NamedTempFile::new_in(parent)?.into_parts();
+            Ok((file, Some(pending)))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// One locked record per key. The counter also covers signatures made
 /// outside the VC. The checksum binds the record to its key and makes
 /// torn writes fail closed, including on restart with --init-leaf-records.
@@ -104,17 +120,7 @@ impl LeafGuard {
         if leaves.is_empty() || spent.iter().any(|leaf| !leaves.contains(leaf)) {
             return Err(io::Error::other("invalid XMSS range or proof leaf outside range"));
         }
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).mode(0o600);
-        let (file, fresh) = if create {
-            match options.clone().create_new(true).open(path) {
-                Ok(file) => (file, true),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (options.open(path)?, false),
-                Err(e) => return Err(e),
-            }
-        } else {
-            (options.open(path)?, false)
-        };
+        let (file, pending) = open_record(path, create)?;
         file.try_lock()?;
         let first = u64::from(*leaves.start());
         let mut guard = Self {
@@ -127,7 +133,7 @@ impl LeafGuard {
             preferences: Vec::new(),
             failed: false,
         };
-        if !fresh {
+        if pending.is_none() {
             guard.read()?;
         }
         let mut floor = first;
@@ -138,9 +144,13 @@ impl LeafGuard {
             }
             floor = floor.max(next);
         }
-        if fresh || guard.next < floor {
+        if pending.is_some() || guard.next < floor {
             guard.next = floor;
             guard.persist()?;
+            if let Some(pending) = pending {
+                // A competing initializer may already have reserved a leaf.
+                pending.persist_noclobber(path)?;
+            }
         } else {
             // A previous process may have stopped between writing and
             // syncing this reservation. A retry can release it immediately.
@@ -440,6 +450,22 @@ mod tests {
             fs::write(&path, vec![0; len]).unwrap();
             assert!(LeafGuard::open(&path, KEY, 0..=10, &[], true).is_err());
         }
+    }
+
+    #[test]
+    fn interrupted_initialization_cannot_block_or_replace_the_first_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.leaves");
+        let (file, pending) = open_record(&path, true).unwrap();
+        file.try_lock().unwrap();
+        file.write_all_at(&[0; 7], 0).unwrap();
+        assert!(!path.exists());
+        let mut guard = LeafGuard::open(&path, KEY, 0..=10, &[0], true).unwrap();
+        assert_eq!(guard.reserve(&block(1), [1; 32]), Some(1));
+        assert!(pending.unwrap().persist_noclobber(&path).is_err());
+        drop(guard);
+        let mut guard = LeafGuard::open(&path, KEY, 0..=10, &[], false).unwrap();
+        assert_eq!(guard.reserve(&block(2), [2; 32]), Some(2));
     }
 
     #[test]

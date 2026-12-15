@@ -113,6 +113,66 @@ fn signature(signer: &mut Signer, request: SignRequest, leaf: u32) -> XMSSSignat
     sig
 }
 
+/// Three equal participants expect about 8192 / 32 / 3 votes per slot.
+/// Use a complete 1024-leaf subtree for each key so signing does the same
+/// path reconstruction as a full tree. Include counter syncs in the timing.
+#[test]
+#[ignore = "local Orbit signer throughput check"]
+fn orbit_slot_signing_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut shards: [Vec<SigningKey>; 4] = Default::default();
+    for i in 0..86u8 {
+        let seed = [i; 32];
+        let xmss = LeanXmssExpandedSecretKey::pruned(&seed, 0..=1023).unwrap();
+        let pubkey = xmss.public_key().to_bytes();
+        let vrf = lean_vrf::VrfKey::pruned([i + 1; 32], 0..=1023).unwrap();
+        let loaded = LoadedKey { pubkey, xmss, vrf };
+        let path = dir.path().join(format!("{i}.leaves"));
+        let guard = LeafGuard::open(&path, pubkey, 0..=1023, &[], true).unwrap();
+        shards[usize::from(i) % 4].push(SigningKey { loaded, guard });
+    }
+    let mut signers = shards.map(|mut keys| {
+        keys.sort_unstable_by_key(|key| key.loaded.pubkey);
+        Signer { keys: keys.into(), signs: VecDeque::new(), times: SigningTimes::default() }
+    });
+    for round in 0..3u8 {
+        let start = Instant::now();
+        let results = thread::scope(|scope| {
+            let workers = signers.each_mut().map(|signer| {
+                scope.spawn(move || {
+                    let mut signatures = Vec::new();
+                    for i in 0..signer.keys.len() {
+                        let mut vote = request(signer.keys[i].loaded.pubkey, round);
+                        vote.slot = u64::from(round) * silver_common::SLOTS_PER_EPOCH;
+                        assert_eq!(signer.submit(&vote), Submitted::Queued);
+                    }
+                    while signer.work(|req, answer| {
+                        let SignAnswer::Signature(sig) = answer else {
+                            panic!("signature refused")
+                        };
+                        signatures.push((req.pubkey, sig));
+                    }) {}
+                    signatures
+                })
+            });
+            workers.map(|worker| worker.join().unwrap())
+        });
+        eprintln!("86 votes on four signing threads in {:?}", start.elapsed());
+        assert_eq!(results.iter().map(Vec::len).sum::<usize>(), 86);
+        for (public_key, signature) in results.into_iter().flatten() {
+            assert_eq!(signature[..4], u32::from(round).to_le_bytes());
+            assert!(
+                SignatureCheck {
+                    public_key: &public_key,
+                    signing_root: [round; 32],
+                    signature: &signature
+                }
+                .verify()
+            );
+        }
+    }
+}
+
 #[test]
 fn signed_retries_survive_a_restart_and_never_spend_a_second_leaf() {
     let dir = tempfile::tempdir().unwrap();
