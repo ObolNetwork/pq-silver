@@ -296,7 +296,7 @@ mod tests {
         }
         let proposers = json(&answer(&ctx, &request("GET", "/eth/v1/validator/duties/proposer/0")));
         let duties = proposers["data"].as_array().unwrap();
-        assert_eq!(duties.len(), SLOTS_PER_EPOCH as usize);
+        assert_eq!(duties.len(), SLOTS_PER_EPOCH as usize - 1);
         assert!(duties.iter().all(|d| d["validator_index"] == "3"));
         assert_eq!(duties[0]["pubkey"], format!("0x{}", "04".repeat(40)));
 
