@@ -1136,6 +1136,7 @@ impl HeadRig {
         let read = self.tile.reader.acquire_in::<routes::EnvelopeCaches>(reservation.read());
         self.gossip.loop_start();
         let meta = EnvelopeMeta {
+            trace: None,
             verdict_owed: None,
             slot,
             arrival: EnvelopeArrival::Network(BlockSource::Gossip),
@@ -4320,6 +4321,7 @@ fn column_release_promotes_votes_on_the_payload() {
 
     let read = tile.reader.acquire_in::<routes::EnvelopeCaches>(rpc_envelope(&mut rp, unseen));
     let meta = EnvelopeMeta {
+        trace: None,
         verdict_owed: None,
         slot,
         arrival: EnvelopeArrival::Network(BlockSource::Gossip),
@@ -6088,6 +6090,7 @@ impl ThreeForks {
         let id = self.roll(parent, slot, root);
         let Pending { read: ssz, .. } = gossip_pending(&mut self.tile, producer, slot);
         let parsed = ParsedBlock {
+            trace: None,
             layout: SignedBlockLayout::Fulu,
             header: BeaconBlockHeader {
                 slot,
@@ -8610,6 +8613,7 @@ fn block_with_columns(tile: &BeaconStateTile, fork: BlockFork) -> ParsedBlock {
     let layout =
         if fork.since_gloas() { SignedBlockLayout::Gloas } else { SignedBlockLayout::Fulu };
     ParsedBlock {
+        trace: None,
         layout,
         header: BeaconBlockHeader {
             slot: 11,
@@ -8651,6 +8655,7 @@ fn gloas_columns_available_releases_the_parked_envelope() {
     let read =
         forks.tile.reader.acquire_in::<routes::EnvelopeCaches>(rpc_envelope(&mut rp, D_ROOT));
     let meta = EnvelopeMeta {
+        trace: None,
         verdict_owed: None,
         slot: 2,
         arrival: EnvelopeArrival::Network(BlockSource::Gossip),
@@ -8680,6 +8685,7 @@ fn verified_envelope_parks_beside_a_signed_one_from_its_signer() {
         ssz[108..116].copy_from_slice(&7u64.to_le_bytes());
         let read = forks.tile.reader.acquire_in::<routes::EnvelopeCaches>(write_ssz(&mut rp, &ssz));
         let meta = EnvelopeMeta {
+            trace: None,
             verdict_owed: None,
             slot: 2,
             arrival: EnvelopeArrival::Network(BlockSource::Gossip),

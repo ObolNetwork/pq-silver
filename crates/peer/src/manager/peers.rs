@@ -427,6 +427,7 @@ impl PeerManager {
         }
         let old_domains = std::mem::replace(&mut self.active_gossip_domains, wanted_domains);
         self.active_gossip_digests = wanted;
+        self.domains_changed();
         self.subscriptions_generation += 1;
         let capacity = self.params.d_high as usize;
         for &topic in &self.our_topics {
@@ -539,6 +540,11 @@ impl PeerManager {
             self.subscriptions_generation += 1;
             let capacity = self.params.d_high as usize;
             let digests = self.active_topic_digests(topic);
+            self.history.changed(
+                topic,
+                digests.into_iter().flatten(),
+                silver_common::measurement::Membership::Subscribe,
+            );
             if let Some(primary) = digests[0] {
                 let mut meshes = mesh::TopicMeshes::single(primary, capacity);
                 meshes.set_domains(digests, capacity);
@@ -565,6 +571,11 @@ impl PeerManager {
                 continue;
             };
             self.our_topics.remove(index);
+            self.history.changed(
+                topic,
+                self.active_topic_digests(topic).into_iter().flatten(),
+                silver_common::measurement::Membership::Unsubscribe,
+            );
             self.subscriptions_generation += 1;
             while let Some((conn, digest)) = self.mesh.get(&topic).and_then(|meshes| {
                 meshes.iter().find_map(|mesh| Some((*mesh.peers.last()?, mesh.digest)))

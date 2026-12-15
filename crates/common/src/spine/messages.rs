@@ -1755,6 +1755,7 @@ pub struct EngineNewPayloadReq {
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub struct EngineNewPayloadEnvelopeReq {
+    pub measurement: Option<crate::measurement::StageOwner>,
     pub data: PayloadRead,
     pub block_root: [u8; 32],
     pub block_source: BlockSource,

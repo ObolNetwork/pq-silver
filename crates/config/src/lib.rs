@@ -154,13 +154,56 @@ impl Default for MetricsConfig {
 pub struct TelemetryConfig {
     /// Empty: no export.
     pub events: Vec<TelemetryEvents>,
+    pub attestation_slots: Option<String>,
+    pub deployment_ref: Option<String>,
+    /// Only for a dedicated API with a verified association to one producer.
+    pub producer_ref: Option<String>,
     /// `http://host:port` of the receiver. TLS is not supported.
     pub endpoint: String,
 }
 
 impl Default for TelemetryConfig {
     fn default() -> Self {
-        Self { events: Vec::new(), endpoint: "http://localhost:4317".into() }
+        Self {
+            events: Vec::new(),
+            attestation_slots: None,
+            deployment_ref: None,
+            producer_ref: None,
+            endpoint: "http://localhost:4317".into(),
+        }
+    }
+}
+
+impl TelemetryConfig {
+    pub fn attestation_mask(&self) -> Result<u64, String> {
+        let slots = silver_common::SLOTS_PER_EPOCH;
+        if !self.events.contains(&TelemetryEvents::ClAttestation) {
+            return if self.attestation_slots.is_some() {
+                Err("telemetry-attestation-slots requires cl-attestation".into())
+            } else {
+                Ok(0)
+            };
+        }
+        if !(1..=64).contains(&slots) {
+            return Err("attestation sampling supports 1 through 64 slots per epoch".into());
+        }
+        let Some(list) = &self.attestation_slots else { return Ok(u64::MAX >> (64 - slots)) };
+        let mut mask = 0;
+        for item in list.split(',') {
+            let Some(pos) = item
+                .parse::<u64>()
+                .ok()
+                .filter(|&p| item.bytes().all(|b| b.is_ascii_digit()) && p < slots)
+            else {
+                return Err(format!("invalid telemetry-attestation-slots position {item:?}"));
+            };
+            let bit = 1u64 << pos;
+            if mask & bit != 0 {
+                return Err(format!("duplicate telemetry-attestation-slots position {pos}"));
+            }
+            mask |= bit;
+        }
+        Ok(mask)
     }
 }
 
@@ -170,6 +213,9 @@ impl Default for TelemetryConfig {
 pub enum TelemetryEvents {
     Pq,
     Cl,
+    Orbit,
+    #[serde(rename = "cl-attestation")]
+    ClAttestation,
     Bandwidth,
 }
 
@@ -181,6 +227,8 @@ impl FromStr for TelemetryEvents {
             "pq" => Ok(Self::Pq),
             "bandwidth" => Ok(Self::Bandwidth),
             "cl" => Ok(Self::Cl),
+            "cl-attestation" => Ok(Self::ClAttestation),
+            "orbit" => Ok(Self::Orbit),
             _ => Err(format!("unknown event selector {selector:?}")),
         }
     }
@@ -341,6 +389,9 @@ impl Config {
         if let Some(events) = overrides.telemetry_events {
             self.telemetry.events = events;
         }
+        if let Some(slots) = overrides.telemetry_attestation_slots {
+            self.telemetry.attestation_slots = Some(slots);
+        }
         if let Some(endpoint) = overrides.telemetry_endpoint {
             self.telemetry.endpoint = endpoint;
         }
@@ -360,6 +411,7 @@ pub struct Overrides {
     pub pbs_endpoint: Option<String>,
     pub telemetry_events: Option<Vec<TelemetryEvents>>,
     pub telemetry_endpoint: Option<String>,
+    pub telemetry_attestation_slots: Option<String>,
     pub beacon_api_bind: Option<Vec<String>>,
 }
 
@@ -415,6 +467,14 @@ impl Config {
             )));
         }
         config.apply(overrides);
+        config.telemetry.attestation_mask().map_err(Error::ConfigError)?;
+        for value in
+            [&config.telemetry.deployment_ref, &config.telemetry.producer_ref].into_iter().flatten()
+        {
+            if value.trim().is_empty() {
+                return Err(Error::ConfigError("empty telemetry reference".into()));
+            }
+        }
         Ok(config)
     }
 
@@ -895,6 +955,37 @@ mod tests {
         assert_eq!(selected("pq,cl"), Ok(vec![TelemetryEvents::Pq, TelemetryEvents::Cl]));
         assert!(selected("pq,el").is_err_and(|error: String| error.contains("el")));
         assert!(selected("").is_err());
+    }
+
+    #[test]
+    fn attestation_sampling_requires_the_profile_and_unique_in_range_positions() {
+        let parse = |events: &str, positions: &str| {
+            Config::from_toml(
+                &format!(
+                    r#"[telemetry]
+events = [{events}]
+attestation_slots = "{positions}""#
+                ),
+                Overrides::default(),
+            )
+        };
+        let profile = r#""cl-attestation""#;
+        let selected = parse(profile, "07,2,0").unwrap();
+        assert_eq!(selected.telemetry.attestation_mask().unwrap(), 0b1000_0101);
+        for invalid in [
+            "",
+            "2,",
+            ",2",
+            "1,01",
+            "1, 2",
+            "+1",
+            "-1",
+            "0xff",
+            &silver_common::SLOTS_PER_EPOCH.to_string(),
+        ] {
+            assert!(parse(profile, invalid).is_err(), "{invalid}");
+        }
+        assert!(parse(r#""orbit""#, "2").is_err());
     }
 
     #[test]

@@ -52,7 +52,7 @@ pub enum ReqKind {
     Syncing,
     Fcu(B256),           // head beacon block root
     PreparePayload(u64), // spine request id
-    NewPayload(B256),    // block root
+    NewPayload(B256, Option<silver_common::measurement::StageOwner>), // block root
     GetPayloadFetch { spine_id: u64, fork: ForkName },
     GetBlobs { block_root: B256, slot: u64 },
 }
@@ -270,7 +270,7 @@ pub fn send_new_payload(
     data: &[u8],
     block_root: [u8; 32],
 ) -> Result<(), EngineError> {
-    send_new_payload_request_impl(c, block_root, "engine_newPayloadV4", |out| {
+    send_new_payload_request_impl(c, block_root, None, "engine_newPayloadV4", |out| {
         write_new_payload_params_fulu(data, out)
     })
 }
@@ -280,8 +280,9 @@ pub fn send_new_payload_envelope(
     data: &[u8],
     versioned_hashes: &[[u8; 32]],
     block_root: [u8; 32],
+    measurement: Option<silver_common::measurement::StageOwner>,
 ) -> Result<(), EngineError> {
-    send_new_payload_request_impl(c, block_root, "engine_newPayloadV5", |out| {
+    send_new_payload_request_impl(c, block_root, measurement, "engine_newPayloadV5", |out| {
         write_new_payload_params_gloas(data, versioned_hashes, out)
     })
 }
@@ -289,10 +290,11 @@ pub fn send_new_payload_envelope(
 fn send_new_payload_request_impl(
     c: &mut EngineClient,
     block_root: [u8; 32],
+    measurement: Option<silver_common::measurement::StageOwner>,
     method: &str,
     write_params: impl FnOnce(&mut Vec<u8>) -> Result<(), EngineError>,
 ) -> Result<(), EngineError> {
-    enqueue_with(c, method, ReqKind::NewPayload(block_root), write_params)
+    enqueue_with(c, method, ReqKind::NewPayload(block_root, measurement), write_params)
 }
 
 fn enqueue_with<E>(

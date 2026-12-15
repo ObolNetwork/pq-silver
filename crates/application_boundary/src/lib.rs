@@ -11,6 +11,7 @@ use std::{
 };
 
 use flux::{
+    communication::queue::StartPosition,
     spine::{SpineAdapter, SpineProducers},
     tile::Tile,
 };
@@ -29,8 +30,11 @@ use silver_pbs::{BuilderBids, BuilderEvent, PbsClient, SidecarEvent};
 #[cfg(feature = "metrics")]
 use silver_stages::SlotClock;
 
-pub use crate::telemetry::OtelEnvironment;
 use crate::telemetry::Telemetry;
+pub use crate::telemetry::{
+    OtelEnvironment,
+    duty::{Disposition, Duty, DutySender},
+};
 
 /// A tenant added here takes the next share of a raised `TENANTS`, which keeps
 /// every share disjoint without a base to compute.
@@ -65,6 +69,9 @@ impl Tile<SilverSpine> for ApplicationBoundaryTile {
         adapter.subscribe_broadcast::<BeaconStateEvent>();
         adapter.subscribe_broadcast::<SyncUpdate>();
         if self.telemetry.is_some() {
+            // The control tile can publish its initial subscription snapshot
+            // before this tile attaches. Replay this process's startup only.
+            adapter.set_start::<PqMeasurement>(StartPosition::Session);
             adapter.subscribe_broadcast::<PqMeasurement>();
         }
     }

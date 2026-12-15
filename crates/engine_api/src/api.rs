@@ -192,7 +192,9 @@ impl EngineApi {
                 ReqKind::Syncing => out.syncing(response, sync_status, healthcheck_pending),
                 ReqKind::Fcu(block_root) => out.fcu(block_root, response),
                 ReqKind::PreparePayload(spine_id) => out.prepare_payload(spine_id, response),
-                ReqKind::NewPayload(block_root) => out.new_payload(block_root, response),
+                ReqKind::NewPayload(block_root, measurement) => {
+                    out.new_payload(block_root, response, measurement)
+                }
                 ReqKind::GetPayloadFetch { spine_id, fork } => {
                     out.get_payload(spine_id, fork, response)
                 }

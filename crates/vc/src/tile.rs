@@ -43,9 +43,22 @@ impl LoadingKeys {
 
 impl ValidatorTile {
     pub fn new(config: &Config) -> Result<Self, Error> {
+        let mut duties = Duties::new(config, Vec::new());
+        if let Some(settings) = &config.telemetry {
+            let tx = silver_application_boundary::DutySender::start(
+                &settings.endpoint,
+                &config.spec,
+                settings.genesis,
+                env!("SILVER_BUILD_COMMIT"),
+                &settings.deployment,
+                settings.metrics_bind,
+            )
+            .map_err(Error::ConfigError)?;
+            duties.observe(tx);
+        }
         Ok(Self {
             beacon_link: BeaconLink::new(config)?,
-            duties: Duties::new(config, Vec::new()),
+            duties,
             requests: BeaconRequests::default(),
             signs: SignRequests::default(),
             prepared_slot: None,

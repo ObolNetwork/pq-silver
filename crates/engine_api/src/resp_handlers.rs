@@ -4,7 +4,9 @@ use serde::Deserialize;
 use silver_common::{
     ClientVersion, ELSyncStatus, EngineFcuResp, EngineGetBlobsResp, EngineGetPayloadResp,
     EngineHealthEvent, EngineNewPayloadResp, EnginePreparePayloadResp, EngineResp, ForkName,
-    PayloadValidationStatus, SilverSpine, TCacheProducer, TCacheRead, TProducer, TapeScratch,
+    IngestionTime, PayloadValidationStatus, SilverSpine, TCacheProducer, TCacheRead, TProducer,
+    TapeScratch,
+    measurement::{StageOwner, StageResult},
     merkle::B256,
 };
 use simd_json::prelude::{ValueAsArray, ValueAsScalar, ValueObjectAccess};
@@ -250,10 +252,20 @@ impl<'a> Responses<'a> {
         &mut self,
         block_root: [u8; 32],
         response: Result<&mut [u8], EngineError>,
+        measurement: Option<StageOwner>,
     ) {
+        let capture = |outcome| measurement.map(|owner| owner.at(outcome, IngestionTime::now()));
+        let observed;
         let resp = 'parse: {
             let raw = match response {
                 Err(e) => {
+                    observed = capture(
+                        if matches!(&e,EngineError::Http(msg) if msg == "request timed out") {
+                            StageResult::Timeout
+                        } else {
+                            StageResult::RpcError
+                        },
+                    );
                     silver_log::warn!("newPayload error: {e}");
                     break 'parse new_payload_error(block_root);
                 }
@@ -261,6 +273,14 @@ impl<'a> Responses<'a> {
             };
             match simd_json::serde::from_slice::<RpcResult<PayloadStatus>>(raw) {
                 Ok(RpcResult { result: Some(ps), .. }) => {
+                    observed = capture(match ps.status.as_str() {
+                        "VALID" => StageResult::Valid,
+                        "ACCEPTED" => StageResult::Accepted,
+                        "SYNCING" => StageResult::Syncing,
+                        "INVALID" => StageResult::Invalid,
+                        "INVALID_BLOCK_HASH" => StageResult::InvalidHash,
+                        _ => StageResult::RpcError,
+                    });
                     let status = status_from_str(&ps.status);
                     silver_log::info!("newPayload → {:?}", status);
                     EngineNewPayloadResp {
@@ -270,15 +290,20 @@ impl<'a> Responses<'a> {
                     }
                 }
                 Ok(RpcResult { error: Some(e), .. }) => {
+                    observed = capture(StageResult::RpcError);
                     silver_log::warn!("newPayload rpc error: {}", e.message);
                     break 'parse new_payload_error(block_root);
                 }
                 Ok(_) | Err(_) => {
+                    observed = capture(StageResult::RpcError);
                     silver_log::warn!("newPayload: missing result");
                     break 'parse new_payload_error(block_root);
                 }
             }
         };
+        if let Some(m) = observed {
+            self.adapter.produce(m);
+        }
         self.adapter.produce(EngineResp::NewPayload(resp));
     }
 

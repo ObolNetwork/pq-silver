@@ -48,6 +48,7 @@ mod gossip;
 mod id;
 mod identity;
 pub mod json_fields;
+pub mod measurement;
 mod node_chain;
 mod ordered_trie;
 mod rlp;

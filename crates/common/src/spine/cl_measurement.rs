@@ -66,10 +66,13 @@ pub enum ClOutcome {
     Deferred,
 }
 
-/// The first validation of an object the gossip tile delivered.
+/// One validation attempt, including a resumed block or envelope.
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub struct ClAttempt {
+    pub id: u64,
+    /// Queue handoff. An inline retry has no queue.
+    pub submitted: Option<IngestionTime>,
     pub kind: ClObjectKind,
     pub message: MessageId,
     pub fork_digest: [u8; 4],

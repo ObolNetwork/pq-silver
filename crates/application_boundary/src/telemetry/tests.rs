@@ -9,6 +9,7 @@ use silver_common::{
     ClAttempt, ClObject, ClObjectKind, ClOutcome, GossipCategory, GossipTopic, IngestionTime,
     MessageId, Nanos, PqAggregateSample, PqAggregateVerdict, PqAggregateVote, PqMeasurement,
     PqMeasurementCounters, PqMergeFailure, PqPooled, PqTarget, PqVoteSlots, RefusalCode,
+    measurement::{AttemptTrace, StageOwner, StageResult, Verification, VerificationResult, Vote},
 };
 use silver_config::{Config, Overrides};
 use silver_httpcore::{Readiness, TokenRange};
@@ -45,7 +46,7 @@ fn telemetry_to(endpoint: &str) -> Telemetry {
 }
 
 /// Counters default to the node's own files.
-fn exporting(config: &str) -> Telemetry {
+pub(super) fn exporting(config: &str) -> Telemetry {
     static COUNTERS: Once = Once::new();
     COUNTERS.call_once(|| {
         let base = std::env::temp_dir().join(format!("silver-telemetry-{}", std::process::id()));
@@ -53,6 +54,7 @@ fn exporting(config: &str) -> Telemetry {
     });
     let environment = OtelEnvironment {
         resource_attributes: "eth.node.id=node-1,service.name=silver-bn".to_owned(),
+        ..Default::default()
     };
     Telemetry::new(
         &Config::from_toml(config, Overrides::default()).unwrap(),
@@ -66,9 +68,9 @@ fn exporting(config: &str) -> Telemetry {
     .unwrap()
 }
 
-struct Record {
+pub(super) struct Record {
     name: String,
-    attributes: BTreeMap<String, Any>,
+    pub(super) attributes: BTreeMap<String, Any>,
 }
 
 impl Record {
@@ -87,7 +89,7 @@ impl Record {
     }
 }
 
-fn records(telemetry: &Telemetry) -> Vec<Record> {
+pub(super) fn records(telemetry: &Telemetry) -> Vec<Record> {
     fields(&telemetry.outbox.queue.records)
         .into_iter()
         .map(|(_, record)| {
@@ -456,6 +458,8 @@ fn cl_object(kind: ClObjectKind, slot: u64) -> ClObject {
 fn cl_attempt(object: ClObject, local: bool, outcome: ClOutcome, now: IngestionTime) -> ClAttempt {
     let envelope = object.kind == ClObjectKind::ExecutionPayloadEnvelope;
     ClAttempt {
+        id: silver_common::measurement::attempt_id(),
+        submitted: Some(now),
         kind: object.kind,
         message: MessageId { id: [object.slot as u8 * if envelope { 2 } else { 1 }; 20] },
         fork_digest: [0x01, 0x02, 0x03, 0x04],
@@ -495,6 +499,7 @@ fn a_relayed_block_failing_its_transition_is_an_import_stage() {
     telemetry.on_measurement(PqMeasurement::Object(malformed));
     let relay = IngestionTime::from_real_at(Nanos(now.real().0 - 1_000), now);
     let failed_import = ClAttempt {
+        submitted: Some(IngestionTime::from_real_at(Nanos(now.real().0 - 3_000), now)),
         started: IngestionTime::from_real_at(Nanos(now.real().0 - 2_000), now),
         relayed: Some(relay),
         ..cl_attempt(
@@ -505,7 +510,8 @@ fn a_relayed_block_failing_its_transition_is_an_import_stage() {
         )
     };
     telemetry.on_measurement(PqMeasurement::Object(failed_import));
-    telemetry.on_measurement(PqMeasurement::BlockImported { object: block, at: now });
+    telemetry
+        .on_measurement(StageOwner { object: block, attempt: None }.at(StageResult::Imported, now));
 
     let records = records(&telemetry);
     let names: Vec<_> = records.iter().map(|record| &record.name[b"eth.cl.".len()..]).collect();
@@ -551,10 +557,10 @@ fn a_relayed_block_failing_its_transition_is_an_import_stage() {
         "available",
         "available",
         "not_applicable",
-        "not_exposed",
-        "not_exposed",
-        "not_exposed",
-        "not_exposed",
+        "available",
+        "available",
+        "available",
+        "available",
     ]);
     assert_eq!(coverage[1].get("publication_roles"), coverage[0].get("publication_roles"));
     let Any::List(sources) = coverage[1].get("receive_sources") else { panic!("no list") };
@@ -565,9 +571,7 @@ fn a_relayed_block_failing_its_transition_is_an_import_stage() {
     assert_eq!(after(0), ["yes", "yes", "no"]);
     assert_eq!(after(1), ["yes", "yes", "no"]);
     let validation = coverage[0].get("hooks").get("validation").get("description").str();
-    assert!(
-        validation.contains("Deferred retries, RPC and replay processing are not instrumented")
-    );
+    assert!(validation.contains("Inline orphan retries"));
 
     let receipt = &records[1];
     let topic = "/eth2/01020304/beacon_block/ssz_snappy";
@@ -581,13 +585,12 @@ fn a_relayed_block_failing_its_transition_is_an_import_stage() {
     assert_eq!(processed.cl("outcome").str(), "accepted");
     assert_eq!(*processed.cl("object").get("proposer_index"), Any::Int(7));
     assert_eq!(processed.cl("receipt"), receipt.cl("receipt"));
-    assert_eq!(processed.cl("submitted").get("missing").str(), "not_exposed");
-    assert_eq!(processed.cl("admission").get("outcome").str(), "unknown");
+    assert_eq!(processed.cl("submitted").get("unix_ns").str(), now.real().0.to_string());
+    assert_eq!(processed.cl("admission").get("outcome").str(), "accepted");
     for decode in ["decode_started", "decode_finished"] {
         assert_eq!(processed.cl(decode).get("missing").str(), "not_applicable");
     }
-    // Unrelayed, the acceptance is read after the import.
-    assert_eq!(processed.cl("validation_finished").get("missing").str(), "not_exposed");
+    assert_eq!(processed.cl("validation_finished"), processed.cl("closed").get("at"));
     assert_eq!(processed.cl("closed").get("cause").str(), "resolved");
     let gaps = processed.cl("readiness_gaps");
     assert!(!gaps.has("import"));
@@ -606,7 +609,7 @@ fn a_relayed_block_failing_its_transition_is_an_import_stage() {
     assert_eq!((relayed.cl("outcome").str(), relayed.cl("reason").str()), ("accepted", "none"));
     let finished = relayed.cl("validation_finished").get("unix_ns").str();
     assert_eq!(finished, relay.real().0.to_string());
-    assert_ne!(relayed.cl("validation_finished"), relayed.cl("closed").get("at"));
+    assert_eq!(relayed.cl("validation_finished"), relayed.cl("closed").get("at"));
     assert!(!relayed.cl("readiness_gaps").has("import"));
     assert!(!relayed.attributes.contains_key("error.type"));
 
@@ -615,7 +618,7 @@ fn a_relayed_block_failing_its_transition_is_an_import_stage() {
     assert_eq!(failed.cl("related_receipt").get("missing").str(), "not_exposed");
     let result = ["stage", "outcome", "reason"].map(|field| failed.cl(field).str());
     assert_eq!(result, ["import", "error", "other"]);
-    assert_eq!(failed.cl("observed"), relayed.cl("closed").get("at"));
+    assert_eq!(failed.cl("observed").get("unix_ns").str(), now.real().0.to_string());
     assert_eq!(failed.attributes["error.type"].str(), "other");
 
     let imported = &records[6];
@@ -724,7 +727,7 @@ fn a_local_block_publication_ends_by_its_fan_out_refusal_or_timeout() {
 }
 
 #[test]
-fn an_envelope_has_a_receipt_and_a_publication_but_no_validation() {
+fn envelope_validation_preserves_the_receipt_and_publication_boundaries() {
     let mut telemetry = cl_telemetry();
     let now = IngestionTime::now();
     let envelope = |slot, local, outcome| {
@@ -761,7 +764,18 @@ fn an_envelope_has_a_receipt_and_a_publication_but_no_validation() {
 
     let records = records(&telemetry);
     let names: Vec<_> = records.iter().map(|record| &record.name[b"eth.cl.".len()..]).collect();
-    assert_eq!(names, ["context", "object_received", "object_publication", "object_publication"]);
+    assert_eq!(names, [
+        "context",
+        "object_received",
+        "object_processed",
+        "object_processed",
+        "object_processed",
+        "object_publication",
+        "object_publication"
+    ]);
+    assert_eq!(records[2].cl("receipt"), records[1].cl("receipt"));
+    assert_eq!(records[3].cl("outcome").str(), "accepted");
+    assert_eq!(records[3].cl("validation_finished").get("unix_ns").str(), now.real().0.to_string());
 
     let topic = "/eth2/01020304/execution_payload/ssz_snappy";
     let receipt = &records[1];
@@ -769,7 +783,7 @@ fn an_envelope_has_a_receipt_and_a_publication_but_no_validation() {
     assert_eq!(receipt.cl("message").get("topic").str(), topic);
     assert_eq!(receipt.cl("received").get("unix_ns").str(), now.real().0.to_string());
 
-    let sent = &records[2];
+    let sent = &records[5];
     let result = ["outcome", "stage", "reason"].map(|field| sent.cl("result").get(field).str());
     assert_eq!(result, ["accepted", "network", "none"]);
     assert_eq!(sent.cl("message").get("topic").str(), topic);
@@ -777,7 +791,7 @@ fn an_envelope_has_a_receipt_and_a_publication_but_no_validation() {
     let hash = format!("0x{}", "ee".repeat(32));
     assert_eq!(sent.cl("object").get("execution_block_hash").str(), hash);
 
-    let parked = &records[3];
+    let parked = &records[6];
     let result = ["outcome", "stage", "reason"].map(|field| parked.cl("result").get(field).str());
     assert_eq!(result, ["failed", "local", "other"]);
     assert_eq!(parked.cl("invoked").get("missing").str(), "not_reached");
@@ -803,7 +817,7 @@ fn a_publication_without_its_validation_is_still_exported() {
 
     let published = &records[1];
     assert_eq!(published.cl("result").get("outcome").str(), "unknown");
-    assert_eq!(published.cl("closed").get("cause").str(), "expired");
+    assert_eq!(published.cl("closed").get("cause").str(), "interrupted");
     assert!(!published.attributes.contains_key("error.type"));
     for unobserved in ["object", "message", "invoked"] {
         assert_eq!(published.cl(unobserved).get("missing").str(), "not_exposed");
@@ -906,7 +920,7 @@ fn outcomes_account_for_calls_and_records() {
             batch.per_event[0] = 1;
             batch
         });
-        telemetry.sent = Some(Sent { batch, failures: 0, retry_at: None });
+        telemetry.sent = Some(Sent { batch, replayed: 0, failures: 0, retry_at: None });
     };
 
     send(&mut telemetry);
@@ -929,7 +943,7 @@ fn outcomes_account_for_calls_and_records() {
         let mut batch = Batch::default();
         batch.per_event[Event::Context as usize] = 1;
         batch.per_event[Event::DutyScheduled as usize] = 2;
-        telemetry.sent = Some(Sent { batch, failures: 0, retry_at: None });
+        telemetry.sent = Some(Sent { batch, replayed: 0, failures: 0, retry_at: None });
     };
     mixed(&mut telemetry);
     telemetry.on_outcome(Ok(Ok(2)));
@@ -938,6 +952,16 @@ fn outcomes_account_for_calls_and_records() {
     telemetry.on_outcome(Ok(Ok(3)));
     assert_eq!((rejected(), dropped(), scheduled()), (rejected_before + 2, dropped_before + 1, 2));
     let dropped_before = dropped();
+
+    // A receiver rejection may refer only to a replayed context. Retrying
+    // would duplicate the accepted rows and dropping a fresh row is uncertain.
+    let unknown = PqMeasurementCounters::RejectionAttributionUnknown.get();
+    send(&mut telemetry);
+    telemetry.sent.as_mut().unwrap().replayed = 1;
+    telemetry.on_outcome(Ok(Ok(1)));
+    assert!(telemetry.sent.is_none());
+    assert_eq!(PqMeasurementCounters::RejectionAttributionUnknown.get(), unknown + 1);
+    assert_eq!(dropped(), dropped_before);
 
     // More rejected than sent is no acknowledgement.
     send(&mut telemetry);
@@ -1076,4 +1100,141 @@ fn process_ids_are_version_4_uuids() {
     assert_eq!(&id[14..15], "4");
     assert!(matches!(&id[19..20], "8" | "9" | "a" | "b"));
     assert_ne!(id, uuid_v4().unwrap());
+}
+
+#[test]
+fn execution_status_is_independent_of_optimistic_import() {
+    let mut telemetry = cl_telemetry();
+    let now = IngestionTime::now();
+    let object = cl_object(ClObjectKind::ExecutionPayloadEnvelope, SLOT);
+    let owner = StageOwner {
+        object,
+        attempt: Some(AttemptTrace {
+            id: 41,
+            message: MessageId::default(),
+            digest: [1; 4],
+            local: false,
+            submitted: Some(now),
+            decision: None,
+        }),
+    };
+    let cases = [
+        (StageResult::Valid, "execution", "valid", "none"),
+        (StageResult::Syncing, "execution", "syncing", "none"),
+        (StageResult::Accepted, "execution", "accepted", "none"),
+        (StageResult::Invalid, "execution", "invalid", "invalid_object"),
+        (StageResult::InvalidHash, "execution", "invalid", "invalid_block_hash"),
+        (StageResult::RpcError, "execution", "error", "rpc_error"),
+        (StageResult::Timeout, "execution", "error", "timeout"),
+        (StageResult::Available, "data_availability", "success", "none"),
+        (StageResult::Imported, "import", "success", "none"),
+    ];
+    for (result, ..) in cases {
+        telemetry.on_measurement(owner.at(result, now));
+    }
+    let rows = records(&telemetry);
+    assert_eq!(rows.len(), 1 + cases.len());
+    for (row, (_, stage, outcome, reason)) in rows[1..].iter().zip(cases) {
+        assert_eq!(row.cl("stage").str(), stage);
+        assert_eq!(row.cl("outcome").str(), outcome);
+        assert_eq!(row.cl("reason").str(), reason);
+        assert_eq!(row.cl("related_attempt").get("id").str(), "attempt-41");
+        assert_eq!(
+            row.attributes.get("error.type").map(Any::str),
+            (reason != "none").then_some(reason)
+        );
+    }
+}
+
+#[test]
+fn attestation_profile_deduplicates_per_route_and_receiver_window() {
+    let mut telemetry = exporting(
+        r#"[telemetry]
+events=["cl-attestation"]
+producer_ref="vc-1""#,
+    );
+    let now = IngestionTime::now();
+    let message = MessageId { id: [0x11; 20] };
+    let vote = Vote {
+        slot: SLOT,
+        committee: 5,
+        attester: 91,
+        root: DATA_ROOT,
+        subnet: 0,
+        digest: Some([1; 4]),
+        message: Some(message),
+        at: now,
+        local: false,
+        failed_at: None,
+    };
+    let later = IngestionTime::from_real_at(Nanos(now.real().0 + 48_000_000_000), now);
+    for v in [vote, vote, Vote { subnet: 1, ..vote }, Vote { digest: Some([2; 4]), ..vote }, Vote {
+        at: later,
+        ..vote
+    }] {
+        telemetry.on_measurement(PqMeasurement::Vote(v));
+    }
+    telemetry.on_measurement(PqMeasurement::Vote(Vote { local: true, ..vote }));
+    telemetry.on_measurement(PqMeasurement::LocalSent {
+        topic: GossipTopic::BeaconAttestation(0),
+        message,
+        fork_digest: [1; 4],
+        requested: now,
+        returned: now,
+    });
+    let rows = records(&telemetry);
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0].cl("limits").get("dedup_slots"), &Any::Int(4));
+    for row in &rows[1..5] {
+        assert_eq!(row.name, "eth.cl.object_received");
+        assert_eq!(row.cl("object").get("committee_index").str(), "5");
+    }
+    assert_eq!(rows[5].cl("role").str(), "originator");
+    assert_eq!(rows[5].cl("result").get("stage").str(), "network");
+}
+
+#[test]
+fn orbit_only_distinguishes_empty_verification_from_a_deferred_attempt() {
+    let mut telemetry = exporting(
+        r#"[telemetry]
+events=["orbit","orbit"]"#,
+    );
+    let now = IngestionTime::now();
+    let empty = Verification {
+        id: 1,
+        cl_attempt: None,
+        slot: SLOT,
+        root: Some(DATA_ROOT),
+        input: Some(0),
+        fresh: 0,
+        started: None,
+        finished: None,
+        result: VerificationResult::Valid,
+        closed: now,
+    };
+    for v in [
+        empty,
+        Verification { id: 2, input: None, result: VerificationResult::Deferred, ..empty },
+        Verification {
+            id: 3,
+            input: Some(17),
+            fresh: 8,
+            started: Some(now),
+            finished: Some(now),
+            result: VerificationResult::Invalid,
+            ..empty
+        },
+    ] {
+        telemetry.on_measurement(PqMeasurement::OrbitVerification(v));
+    }
+    let rows = records(&telemetry);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].name, "eth.orbit.context");
+    let values = |i: usize, key: &str| &rows[i].attributes[&format!("eth.orbit.{key}")];
+    assert_eq!(values(1, "started").get("missing").str(), "not_applicable");
+    assert_eq!(values(1, "fresh_verifications"), &Any::Int(0));
+    assert_eq!(values(2, "fresh_verifications").get("missing").str(), "not_reached");
+    assert_eq!(values(3, "input_signatures"), &Any::Int(17));
+    assert_eq!(values(3, "fresh_verifications"), &Any::Int(8));
+    assert_eq!(rows[3].attributes["error.type"].str(), "invalid_signature");
 }

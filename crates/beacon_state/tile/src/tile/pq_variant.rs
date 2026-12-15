@@ -1,6 +1,8 @@
 use silver_beacon_state_data::{EpochView, Slot, SpecConfig, StateReadView, StateWriterView};
 use silver_common::{
-    ForkName, NewGossipMsg, compute_subnet_for_attestation, ssz_view::AttestationDataView,
+    ForkName, IngestionTime, NewGossipMsg, compute_subnet_for_attestation,
+    measurement::{self, Packing},
+    ssz_view::AttestationDataView,
 };
 
 use super::{BeaconStateTile, Feedback, Producers, attestation_pool::AttestationPool};
@@ -53,11 +55,25 @@ impl AttestationPool {
         proposal: super::attestation_pool::PqProposal,
         slashing_signatures: usize,
         attestations: &mut Vec<u8>,
-    ) {
+    ) -> Option<Packing> {
         use silver_beacon_state_data::MAX_ATTESTATION_SIGNATURES_PER_BLOCK;
 
+        let started = measurement::orbit().then(IngestionTime::now);
         let budget = MAX_ATTESTATION_SIGNATURES_PER_BLOCK.saturating_sub(slashing_signatures);
-        self.pq.pack(proposal, budget, attestations);
+        let mut measured = started.map(|started| Packing {
+            started,
+            cut: started,
+            finished: started,
+            eligible: None,
+            selected: Default::default(),
+            slashing: slashing_signatures as u64,
+            limit: budget as u64,
+        });
+        self.pq.pack(proposal, budget, attestations, measured.as_mut());
+        if let Some(p) = &mut measured {
+            p.finished = IngestionTime::now();
+        }
+        measured
     }
 }
 

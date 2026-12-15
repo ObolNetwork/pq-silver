@@ -5492,6 +5492,7 @@ name = "silver_vc"
 version = "0.1.0-alpha.27"
 dependencies = [
  "aes",
+ "build-info-build",
  "clap",
  "ctr",
  "flux",
@@ -5506,12 +5507,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "silver_application_boundary",
  "silver_beacon_state_data",
  "silver_chain_spec",
  "silver_common",
  "silver_config",
  "silver_crypto_simd",
  "silver_log",
+ "silver_preset",
  "tempfile",
  "unicode-normalization",
  "ureq",

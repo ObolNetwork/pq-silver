@@ -4,9 +4,12 @@
 
 mod bandwidth;
 mod cl;
+pub(crate) mod duty;
+mod orbit;
 mod otlp;
 mod pq;
 mod receipts;
+mod votes;
 
 use std::{
     env,
@@ -63,10 +66,16 @@ enum Event {
     ObjectReceived,
     ObjectProcessed,
     ObjectStage,
+    OrbitContext,
+    OrbitScheduled,
+    OrbitCompleted,
+    OrbitProposal,
+    OrbitVerification,
+    Subscription,
 }
 
 impl Event {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 20] = [
         Self::Context,
         Self::AggregateReceived,
         Self::AggregateProcessed,
@@ -81,6 +90,12 @@ impl Event {
         Self::ObjectReceived,
         Self::ObjectProcessed,
         Self::ObjectStage,
+        Self::OrbitContext,
+        Self::OrbitScheduled,
+        Self::OrbitCompleted,
+        Self::OrbitProposal,
+        Self::OrbitVerification,
+        Self::Subscription,
     ];
 
     fn name(self) -> &'static str {
@@ -99,6 +114,12 @@ impl Event {
             Self::ObjectReceived => "eth.cl.object_received",
             Self::ObjectProcessed => "eth.cl.object_processed",
             Self::ObjectStage => "eth.cl.object_stage",
+            Self::OrbitContext => "eth.orbit.context",
+            Self::OrbitScheduled => "eth.orbit.duty_scheduled",
+            Self::OrbitCompleted => "eth.orbit.duty_completed",
+            Self::OrbitProposal => "eth.orbit.proposal_attempt",
+            Self::OrbitVerification => "eth.orbit.block_verification",
+            Self::Subscription => "eth.cl.attestation_subscription",
         }
     }
 
@@ -107,6 +128,12 @@ impl Event {
     fn context_id(self) -> &'static str {
         match self {
             Self::TrafficContext => "traffic-0",
+            Self::Subscription => "attestations-0",
+            Self::OrbitContext |
+            Self::OrbitScheduled |
+            Self::OrbitCompleted |
+            Self::OrbitProposal |
+            Self::OrbitVerification => "orbit-0",
             Self::ClContext |
             Self::ObjectPublication |
             Self::ObjectReceived |
@@ -132,6 +159,12 @@ impl Event {
             Self::ObjectReceived => PqMeasurementCounters::GeneratedObjectReceived,
             Self::ObjectProcessed => PqMeasurementCounters::GeneratedObjectProcessed,
             Self::ObjectStage => PqMeasurementCounters::GeneratedObjectStage,
+            Self::OrbitContext => PqMeasurementCounters::GeneratedOrbitContext,
+            Self::OrbitScheduled => PqMeasurementCounters::GeneratedOrbitScheduled,
+            Self::OrbitCompleted => PqMeasurementCounters::GeneratedOrbitCompleted,
+            Self::OrbitProposal => PqMeasurementCounters::GeneratedOrbitProposal,
+            Self::OrbitVerification => PqMeasurementCounters::GeneratedOrbitVerification,
+            Self::Subscription => PqMeasurementCounters::GeneratedSubscription,
         }
     }
 
@@ -151,13 +184,19 @@ impl Event {
             Self::ObjectReceived => PqMeasurementCounters::DroppedObjectReceived,
             Self::ObjectProcessed => PqMeasurementCounters::DroppedObjectProcessed,
             Self::ObjectStage => PqMeasurementCounters::DroppedObjectStage,
+            Self::OrbitContext => PqMeasurementCounters::DroppedOrbitContext,
+            Self::OrbitScheduled => PqMeasurementCounters::DroppedOrbitScheduled,
+            Self::OrbitCompleted => PqMeasurementCounters::DroppedOrbitCompleted,
+            Self::OrbitProposal => PqMeasurementCounters::DroppedOrbitProposal,
+            Self::OrbitVerification => PqMeasurementCounters::DroppedOrbitVerification,
+            Self::Subscription => PqMeasurementCounters::DroppedSubscription,
         }
     }
 }
 
 /// Encoded `LogRecord`s of one export call, each framed as an entry of
 /// `ScopeLogs.log_records`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Batch {
     records: Vec<u8>,
     per_event: [u32; Event::ALL.len()],
@@ -189,13 +228,14 @@ impl Batch {
     /// Appends the `ExportLogsServiceRequest` of this batch. `resource` and
     /// `scope` are those fields, framed.
     fn write_request(&self, out: &mut Vec<u8>, resource: &[u8], scope: &[u8]) {
-        let scope_logs = scope.len() + self.records.len();
+        let records = &self.records;
+        let scope_logs = scope.len() + records.len();
         let scope_logs_head = 1 + otlp::varint_len(scope_logs as u64);
         otlp::delimiter(out, 1, resource.len() + scope_logs_head + scope_logs);
         out.extend_from_slice(resource);
         otlp::delimiter(out, 2, scope_logs);
         out.extend_from_slice(scope);
-        out.extend_from_slice(&self.records);
+        out.extend_from_slice(records);
     }
 }
 
@@ -218,6 +258,17 @@ impl Outbox {
         error: Option<&str>,
         data: impl FnOnce(&mut KeyValues),
     ) {
+        self.record_in(event.context_id(), event, time, error, data);
+    }
+
+    fn record_in(
+        &mut self,
+        context: &str,
+        event: Event,
+        time: Nanos,
+        error: Option<&str>,
+        data: impl FnOnce(&mut KeyValues),
+    ) {
         event.generated().inc();
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -232,7 +283,7 @@ impl Outbox {
             let mut attributes = KeyValues::new(record, 6);
             attributes.str("eth.telemetry.schema_version", SCHEMA_VERSION);
             attributes.int("eth.telemetry.event_seq", seq);
-            attributes.str("eth.telemetry.context_id", event.context_id());
+            attributes.str("eth.telemetry.context_id", context);
             attributes.str("eth.telemetry.mode", "production");
             data(&mut attributes);
             if let Some(error) = error {
@@ -255,6 +306,9 @@ impl Outbox {
 
 struct Sent {
     batch: Batch,
+    /// Retained contexts count towards the receiver acknowledgement but are
+    /// never generated or terminally dropped a second time.
+    replayed: u32,
     /// Failed calls so far.
     failures: u32,
     /// `None` while a call is in flight.
@@ -262,14 +316,82 @@ struct Sent {
 }
 
 /// The OpenTelemetry SDK environment variables the exporter honours.
+#[derive(Default)]
 pub struct OtelEnvironment {
     /// `OTEL_RESOURCE_ATTRIBUTES`.
     pub resource_attributes: String,
+    endpoint: Option<String>,
+    service: Option<String>,
+    timeout: Option<Duration>,
+    headers: Vec<(String, String)>,
 }
 
 impl OtelEnvironment {
     pub fn read() -> Result<Self, String> {
-        Ok(Self { resource_attributes: env::var("OTEL_RESOURCE_ATTRIBUTES").unwrap_or_default() })
+        let get = |key: &str| {
+            env::var(format!("OTEL_EXPORTER_OTLP_LOGS_{key}"))
+                .ok()
+                .or_else(|| env::var(format!("OTEL_EXPORTER_OTLP_{key}")).ok())
+                .filter(|s| !s.is_empty())
+        };
+        if get("PROTOCOL").is_some_and(|p| p != "grpc") {
+            return Err("Silver requires OTLP Logs protocol grpc".into())
+        }
+        if get("COMPRESSION").is_some_and(|c| c != "none") ||
+            ["CERTIFICATE", "CLIENT_KEY", "CLIENT_CERTIFICATE"]
+                .iter()
+                .any(|key| get(key).is_some())
+        {
+            return Err("OTLP compression and TLS require a local collector".into())
+        }
+        let timeout = get("TIMEOUT")
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|t| *t > 0)
+                    .map(Duration::from_millis)
+                    .ok_or("invalid OTLP timeout")
+            })
+            .transpose()?;
+        let mut headers = Vec::new();
+        if let Some(metadata) = get("HEADERS") {
+            for part in metadata.split(',') {
+                let (name, value) = part.trim().split_once('=').ok_or("invalid OTLP header")?;
+                if name.is_empty() ||
+                    !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+                {
+                    return Err("invalid OTLP header name".into())
+                }
+                let mut bytes = value.trim().bytes();
+                let mut decoded = String::new();
+                while let Some(c) = bytes.next() {
+                    let c = if c == b'%' {
+                        let mut digit = || {
+                            bytes
+                                .next()
+                                .and_then(|d| char::from(d).to_digit(16))
+                                .ok_or("invalid OTLP header escape")
+                        };
+                        (16 * digit()? + digit()?) as u8
+                    } else {
+                        c
+                    };
+                    if !(32..=126).contains(&c) {
+                        return Err("invalid OTLP header value".into())
+                    }
+                    decoded.push(c as char);
+                }
+                headers.push((name.to_owned(), decoded));
+            }
+        }
+        Ok(Self {
+            endpoint: get("ENDPOINT"),
+            headers,
+            timeout,
+            service: env::var("OTEL_SERVICE_NAME").ok().filter(|s| !s.is_empty()),
+            resource_attributes: env::var("OTEL_RESOURCE_ATTRIBUTES").unwrap_or_default(),
+        })
     }
 }
 
@@ -283,6 +405,10 @@ pub(crate) struct Telemetry {
     sent: Option<Sent>,
     pq: Option<PqEvents>,
     cl: Option<ClEvents>,
+    orbit: Option<orbit::OrbitEvents>,
+    votes: Option<votes::VoteEvents>,
+    contexts: Batch,
+    announced: bool,
     bandwidth: Option<Bandwidth>,
 }
 
@@ -298,14 +424,80 @@ impl Telemetry {
         state: BeaconStateReader,
         tokens: TokenRange,
     ) -> Result<Self, String> {
-        let endpoint = &config.telemetry.endpoint;
         let selected = |events| config.telemetry.events.contains(&events);
+        let (mut exporter, process) =
+            Self::transport(&config.telemetry.endpoint, environment, tokens, "silver-bn")?;
+        let (genesis_time, genesis_validators_root) = state
+            .read(|view| (view.imm.genesis_time, view.imm.genesis_validators_root))
+            .ok_or("telemetry needs the anchor state published")?;
+        let genesis = Nanos::from_secs(genesis_time);
+        let slot_duration = Nanos::from_millis(spec.slot_duration_ms());
+        let network = spec.network_name();
+
+        let bandwidth = selected(TelemetryEvents::Bandwidth).then(|| {
+            Bandwidth::new(TrafficContext {
+                network: network.to_string(),
+                genesis_validators_root,
+                genesis,
+                slot_duration,
+                client_commit: client_commit.to_owned(),
+                gloas_scheduled: spec.gloas_fork_epoch != FAR_FUTURE_EPOCH,
+                partial_columns: config.partial_columns().supports_sending(),
+            })
+        });
+        let mut outbox = Outbox::default();
+        let ctx = ClContext {
+            genesis_validators_root,
+            genesis,
+            slot_duration,
+            client_commit: client_commit.to_owned(),
+            deployment: config.telemetry.deployment_ref.clone().unwrap_or_else(|| "unknown".into()),
+            producer: config.telemetry.producer_ref.clone(),
+            execution: !config.engine_config().unsafe_no_el,
+        };
+        let mask = config.telemetry.attestation_mask()?;
+        silver_common::measurement::enable(selected(TelemetryEvents::Orbit), mask);
+        let cl = selected(TelemetryEvents::Cl)
+            .then(|| ClEvents::new(process.clone(), &ctx, &mut outbox));
+        exporter.votes =
+            (mask != 0).then(|| votes::VoteEvents::new(process.clone(), &ctx, mask, &mut outbox));
+        exporter.orbit = selected(TelemetryEvents::Orbit)
+            .then(|| orbit::OrbitEvents::new(process.clone(), &ctx, spec, false, &mut outbox));
+        let pq = selected(TelemetryEvents::Pq).then(|| {
+            let pq = PqEvents::new(process, state, genesis, slot_duration);
+            pq.context(&network, client_commit, prover_threads, &mut outbox);
+            pq
+        });
+        exporter.contexts.clone_from(&outbox.queue);
+        exporter.outbox = outbox;
+        exporter.pq = pq;
+        exporter.cl = cl;
+        exporter.bandwidth = bandwidth;
+        Ok(exporter)
+    }
+
+    fn transport(
+        endpoint: &str,
+        environment: &OtelEnvironment,
+        tokens: TokenRange,
+        default_service: &str,
+    ) -> Result<(Self, ProcessId), String> {
+        let endpoint = environment.endpoint.as_deref().unwrap_or(endpoint);
         let resource_attributes = &environment.resource_attributes;
-        let client = GrpcClient::new(endpoint, LOGS_EXPORT_PATH, &[], CALL_TIMEOUT, tokens.at(0))?;
+        let client = GrpcClient::new(
+            endpoint,
+            LOGS_EXPORT_PATH,
+            &environment.headers,
+            environment.timeout.unwrap_or(CALL_TIMEOUT),
+            tokens.at(0),
+        )?;
         let node_id = resource_attribute(resource_attributes, "eth.node.id")
             .ok_or("OTEL_RESOURCE_ATTRIBUTES sets no eth.node.id")?;
-        let service_name =
-            resource_attribute(resource_attributes, "service.name").unwrap_or("silver");
+        let service_name = environment
+            .service
+            .as_deref()
+            .or_else(|| resource_attribute(resource_attributes, "service.name"))
+            .unwrap_or(default_service);
         if resource_attribute(resource_attributes, "service.instance.id").is_some() {
             silver_log::warn!(
                 "service.instance.id is generated per start; the configured one is ignored"
@@ -327,44 +519,33 @@ impl Telemetry {
             otlp::bytes(scope, 2, env!("CARGO_PKG_VERSION").as_bytes());
         });
 
-        let (genesis_time, genesis_validators_root) = state
-            .read(|view| (view.imm.genesis_time, view.imm.genesis_validators_root))
-            .ok_or("telemetry needs the anchor state published")?;
-        let genesis = Nanos::from_secs(genesis_time);
-        let slot_duration = Nanos::from_millis(spec.slot_duration_ms());
-        let network = spec.network_name();
         silver_log::info!(endpoint, node_id, process_id = %process.0, "telemetry export on");
-
-        let bandwidth = selected(TelemetryEvents::Bandwidth).then(|| {
-            Bandwidth::new(TrafficContext {
-                network: network.to_string(),
-                genesis_validators_root,
-                genesis,
-                slot_duration,
-                client_commit: client_commit.to_owned(),
-                gloas_scheduled: spec.gloas_fork_epoch != FAR_FUTURE_EPOCH,
-                partial_columns: config.partial_columns().supports_sending(),
-            })
-        });
-        let mut outbox = Outbox::default();
-        let cl = selected(TelemetryEvents::Cl).then(|| {
-            let context = ClContext {
-                genesis_validators_root,
-                genesis,
-                slot_duration,
-                client_commit: client_commit.to_owned(),
-            };
-            ClEvents::new(process.clone(), &context, &mut outbox)
-        });
-        let pq = selected(TelemetryEvents::Pq).then(|| {
-            let pq = PqEvents::new(process, state, genesis, slot_duration);
-            pq.context(&network, client_commit, prover_threads, &mut outbox);
-            pq
-        });
-        Ok(Self { client, resource, scope, outbox, sent: None, pq, cl, bandwidth })
+        Ok((
+            Self {
+                client,
+                resource,
+                scope,
+                outbox: Outbox::default(),
+                sent: None,
+                pq: None,
+                cl: None,
+                bandwidth: None,
+                orbit: None,
+                votes: None,
+                contexts: Batch::default(),
+                announced: false,
+            },
+            process,
+        ))
     }
 
     pub(crate) fn on_measurement(&mut self, measurement: PqMeasurement) {
+        if let Some(votes) = &mut self.votes {
+            votes.on_measurement(measurement, &mut self.outbox);
+        }
+        if let Some(orbit) = &mut self.orbit {
+            orbit.on_measurement(measurement, &mut self.outbox);
+        }
         if let Some(pq) = &mut self.pq {
             pq.on_measurement(measurement, &mut self.outbox);
         }
@@ -376,6 +557,9 @@ impl Telemetry {
     pub(crate) fn spin(&mut self, events: &Events, registry: &Registry) {
         if let Some(cl) = &mut self.cl {
             cl.spin(&mut self.outbox);
+        }
+        if let Some(votes) = &mut self.votes {
+            votes.expire(&mut self.outbox);
         }
         if let Some(bandwidth) = &mut self.bandwidth {
             bandwidth.spin(&mut self.outbox);
@@ -393,12 +577,30 @@ impl Telemetry {
             Some(sent) => sent.retry_at = None,
             None => {
                 let Some(batch) = self.outbox.take_due(now) else { return };
-                self.sent = Some(Sent { batch, failures: 0, retry_at: None });
+                self.sent = Some(Sent { batch, replayed: 0, failures: 0, retry_at: None });
             }
         }
-        let Self { client, resource, scope, sent, .. } = self;
-        let batch = &sent.as_ref().expect("set above").batch;
-        client.call(registry, |out| batch.write_request(out, resource, scope));
+        let sent = self.sent.as_mut().expect("set above");
+        if self.announced &&
+            self.client.disconnected() &&
+            !sent.batch.records.starts_with(&self.contexts.records)
+        {
+            sent.replayed = self.contexts.len();
+        }
+        self.announced = true;
+        self.client.call(registry, |out| {
+            if sent.replayed > 0 {
+                self.contexts.write_request(out, &self.resource, &self.scope);
+            }
+            sent.batch.write_request(out, &self.resource, &self.scope);
+        });
+    }
+
+    pub(crate) fn discard_unconfirmed(&mut self) {
+        if let Some(sent) = self.sent.take() {
+            sent.batch.count_dropped();
+        }
+        mem::take(&mut self.outbox.queue).count_dropped();
     }
 
     /// `outcome` holds the receiver's count of rejected records when the call
@@ -406,11 +608,20 @@ impl Telemetry {
     /// a partial success.
     fn on_outcome(&mut self, outcome: Result<Result<i64, Malformed>, CallError>) {
         let Some(mut sent) = self.sent.take() else { return };
-        let records = sent.batch.len();
+        let records = sent.batch.len() + sent.replayed;
         let retryable = match outcome {
             Ok(Ok(rejected)) if (0..=i64::from(records)).contains(&rejected) => {
                 if rejected > 0 {
-                    sent.batch.count_rejected(rejected as u32);
+                    let rejected = rejected as u32;
+                    PqMeasurementCounters::RejectedSubmissions.add(rejected.into());
+                    let fresh = rejected.saturating_sub(sent.replayed);
+                    if fresh > 0 {
+                        sent.batch.count_rejected(fresh);
+                    }
+                    let ambiguous = rejected.min(sent.batch.len()) - fresh;
+                    if ambiguous > 0 {
+                        PqMeasurementCounters::RejectionAttributionUnknown.add(ambiguous.into());
+                    }
                     silver_log::warn!(rejected, records, "telemetry receiver rejected records");
                 }
                 return;

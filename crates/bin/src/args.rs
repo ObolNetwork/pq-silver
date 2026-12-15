@@ -29,10 +29,14 @@ pub struct Args {
     /// Builder API URL of the PBS sidecar, e.g. `http://localhost:18550`.
     #[arg(long)]
     pbs_endpoint: Option<String>,
-    /// Measurement families to export over OTLP gRPC, comma separated: `pq`,
-    /// `cl`, `bandwidth`. `OTEL_RESOURCE_ATTRIBUTES` must set `eth.node.id`.
-    #[arg(long, value_delimiter = ',')]
+    /// Comma-separated OTLP families (cl, orbit, cl-attestation, pq,
+    /// bandwidth). OTEL_RESOURCE_ATTRIBUTES must set eth.node.id.
+    #[arg(long, value_delimiter = ',', action = clap::ArgAction::Set)]
     telemetry_events: Option<Vec<TelemetryEvents>>,
+    /// Capture votes at these comma-separated zero-based epoch positions.
+    /// Defaults to all.
+    #[arg(long)]
+    telemetry_attestation_slots: Option<String>,
     /// OTLP gRPC receiver of the events, e.g. `http://xatu-sentry:4317`.
     /// Default: `http://localhost:4317`.
     #[arg(long)]
@@ -53,6 +57,7 @@ impl Args {
             unsafe_no_el: self.unsafe_no_el,
             pbs_endpoint: self.pbs_endpoint,
             telemetry_events: self.telemetry_events,
+            telemetry_attestation_slots: self.telemetry_attestation_slots,
             telemetry_endpoint: self.telemetry_endpoint,
             beacon_api_bind: self.beacon_api_bind,
         };

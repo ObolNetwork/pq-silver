@@ -504,6 +504,7 @@ mod tests {
         let mut reader = StageReader::default();
         let root = [11u8; 32];
         let envelope = EngineReq::NewPayloadEnvelope(EngineNewPayloadEnvelopeReq {
+            measurement: None,
             data: unread_payload(),
             block_root: root,
             block_source: BlockSource::Rpc,

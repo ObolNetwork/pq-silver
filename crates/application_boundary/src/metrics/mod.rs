@@ -136,6 +136,11 @@ impl MetricsEndpoint {
         })
     }
 
+    /// The VC has counters but never receives the beacon status stream.
+    pub fn discover_counters(&mut self) {
+        self.sources.discover(0);
+    }
+
     pub fn on_status(&mut self, ssz: &[u8; STATUS_V2_SIZE], wall_slot: u64) {
         self.sources.on_status(ssz, wall_slot);
     }

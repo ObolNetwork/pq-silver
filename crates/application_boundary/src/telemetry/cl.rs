@@ -1,12 +1,12 @@
-//! The `cl` family of `eth.telemetry/0.6`: the publication, the first
-//! validation and the import of signed blocks, and the receipt and publication
-//! of envelopes. Every other hook is declared unsupported.
+//! CL observations for blocks and signed execution payload envelopes.
+//! Source clocks and attempt references follow the work across tile boundaries.
 
 use std::collections::VecDeque;
 
 use silver_common::{
     ClAttempt, ClObject, ClObjectKind, ClOutcome, GossipTopic, IngestionTime, MessageId, Nanos,
     PqMeasurement, PqMeasurementCounters,
+    measurement::{AttemptTrace, NativeStage, StageResult},
 };
 
 use super::{
@@ -31,15 +31,8 @@ const fn available(description: &'static str) -> Hook {
     Hook { status: "available", description }
 }
 
-const fn not_exposed(description: &'static str) -> Hook {
-    Hook { status: NOT_EXPOSED, description }
-}
-
 const HANDOFF: Hook = available(
-    "LocalGossipHandler::inject (crates/control/src/tile/local_gossip.rs), before the message is \
-     framed. An object refused before this point, or one the gossip handler does not take, has \
-     no record. Every publication is role api_submission with origin unknown: no local duty record \
-     is exported for an originator to reference.",
+    "LocalGossipHandler accepts the signed API submission before framing. Early local refusals have a failed publication. Only a dedicated producer configured by the operator is attributed.",
 );
 const NETWORK_RESULT: Hook = available(
     "Controller::loop_body (crates/control/src/tile.rs): invoked is read before \
@@ -62,17 +55,7 @@ const DECODE: Hook = Hook {
     description: "No decode step: validation reads the SSZ in place.",
 };
 const VALIDATION: Hook = available(
-    "Initial validation in BeaconStateTile::handle_gossip \
-     (crates/beacon_state/tile/src/tile/gossip.rs) only, for gossip and beacon API blocks. \
-     Deferred retries, RPC and replay processing are not instrumented, nor are blocks received \
-     while syncing. submitted is not_exposed and admission unknown: no clock is read where the \
-     control tile queues the block for this tile. The start precedes \
-     BeaconStateTile::parse_and_verify_block (crates/beacon_state/tile/src/tile/block.rs), the \
-     gossip checks. The tile thread holds no lock and fetches no state. A block relayed on its \
-     gossip checks finishes accepted at the relay; a later transition reject is an import \
-     stage. An unrelayed block is decided by its state transition. Its reject or ignore finishes \
-     at the return of BeaconStateTile::apply_block. Its acceptance is read after the fork choice \
-     insert, so it finishes not_exposed.",
+    "Controller::loop_body stamps submission to the NewGossipMsg queue. Worker delivery proves admission, with exact acceptance time unavailable. BeaconStateTile::handle_pinned_gossip starts after queue and vote flush, before block checks. Sync covers gossip checks only. Inline orphan retries use a fresh attempt. RPC and disk replay are excluded. Broadcast-on-gossip finishes at relay, with later transition failures reported as import errors. Unrelayed blocks finish at the transition disposition before fork choice import.",
 );
 const ENVELOPE_NETWORK_RESULT: Hook = available(
     "Controller::loop_body (crates/control/src/tile.rs): invoked is read before \
@@ -96,38 +79,28 @@ const ENVELOPE_RECEIPT: Hook = available(
      handle_incoming (crates/gossip/src/message.rs) decompresses and deduplicates first. A \
      message with an invalid snappy frame has no receipt.",
 );
-const ENVELOPE_VALIDATION: Hook = not_exposed(
-    "No eth.cl.object_processed is emitted for an envelope. \
-     BeaconStateTile::handle_execution_payload_envelope \
-     (crates/beacon_state/tile/src/tile/gossip.rs) returns one ignore for a spec ignore and for \
-     an envelope that park_signed_envelope parks for its unseen block. The validation of a \
-     parked envelope, once its block arrives, has no hook.",
+const ENVELOPE_VALIDATION: Hook = available(
+    "BeaconStateTile::handle_pinned_gossip from PQ precheck through the envelope verdict, before relay. Parking is deferred. drain_pending_envelope starts a fresh attempt with the original message when its block arrives. RPC and replay processing are excluded. Controller::loop_body stamps NewGossipMsg submission. Delivery proves admission. Inline retries have no queue.",
 );
 const BLOCK_IMPORT: Hook = available(
     "Success: BeaconStateTile::import_block (crates/beacon_state/tile/src/tile/block.rs), after \
      fork choice takes the block and before the head recompute and its notifications. It covers \
      gossip, beacon API and RPC blocks, and blocks held for their data columns. Optimistic \
-     import is included. Related receipt and attempt are not_exposed. Failure: relayed gossip \
+     import is included. Gossip and API imports carry the validating attempt. RPC has no such owner. Failure: relayed gossip \
      and beacon API blocks only. BeaconStateTile::apply_or_reject rejects a block whose \
-     transition fails, observed when apply_block returns to handle_gossip. Each is error with \
+     transition fails, observed at the transition disposition. Each is error with \
      reason other: the transition error does not separate invalid input from a missing parent \
      shuffling. An unrelayed block's transition failure is its validation reject. A held block \
      dropped before import has no cancelled result.",
 );
-const ENVELOPE_EXECUTION: Hook = not_exposed(
-    "Not instrumented. The engine tile answers BeaconStateTile::handle_engine_response \
-     (crates/beacon_state/tile/src/tile.rs) with SYNCING for an engine error or timeout, and \
-     with VALID when no EL is configured.",
+const ENVELOPE_EXECUTION: Hook = available(
+    "Engine tile newPayload result at RPC decode or request failure, before optimistic status conversion. Later forkchoiceUpdated and cached results are excluded.",
 );
-const ENVELOPE_IMPORT: Hook = not_exposed(
-    "Not instrumented. Fork choice takes the payload in \
-     BeaconStateTile::release_el_verified_envelope \
-     (crates/beacon_state/tile/src/tile/gossip.rs), after the EL answer.",
+const ENVELOPE_IMPORT: Hook = available(
+    "BeaconStateTile::settle_judged_payload after the fork choice verified flag is committed, including optimistic import, before dependent work resumes. Only successful imports are reported.",
 );
-const ENVELOPE_AVAILABLE: Hook = not_exposed(
-    "Not instrumented. BeaconStateTile::submit_verified_envelope \
-     (crates/beacon_state/tile/src/tile/gossip.rs) checks the data columns of the envelope's \
-     block before engine_newPayload. Finalized sync skips the check.",
+const ENVELOPE_AVAILABLE: Hook = available(
+    "Post-EL gate in release_el_verified_envelope, including no blobs and data-last completion. Bootstrap and finalized sync bypasses have no decision. Nonterminal column errors produce no result.",
 );
 const NO_SUCH_STAGE: Hook =
     Hook { status: NOT_APPLICABLE, description: "a block has no such stage" };
@@ -173,7 +146,7 @@ const COVERAGE: [Coverage; 2] = [
 ];
 
 impl Coverage {
-    fn write(&self, to: &mut KeyValues) {
+    fn write(&self, to: &mut KeyValues, originator: bool, execution: bool) {
         to.str("object_kind", kind_name(self.kind));
         to.map("hooks", |hooks| {
             for (name, hook) in [
@@ -187,6 +160,14 @@ impl Coverage {
                 ("execution_validation", &self.execution_validation),
             ] {
                 hooks.map(name, |out| {
+                    if !execution &&
+                        self.kind == ClObjectKind::ExecutionPayloadEnvelope &&
+                        name == "execution_validation"
+                    {
+                        out.str("status", NOT_APPLICABLE);
+                        out.str("description", "No execution client is configured.");
+                        return;
+                    }
                     out.str("status", hook.status);
                     out.str("description", hook.description);
                 });
@@ -201,6 +182,10 @@ impl Coverage {
             }
         });
         to.list("publication_roles", |roles| {
+            if originator {
+                roles.str("originator");
+                return;
+            }
             for role in self.publication_roles {
                 roles.str(role);
             }
@@ -243,13 +228,6 @@ fn write_object(to: &mut KeyValues, object: Option<&ClObject>, gap: &str) {
             }
         }
     });
-}
-
-/// The work an import stage belongs to.
-struct Owner<'a> {
-    message: Message,
-    receipt: Option<&'a str>,
-    attempt: &'a str,
 }
 
 fn write_ref(process: &ProcessId, to: &mut KeyValues, key: &str, id: Option<&str>) {
@@ -298,12 +276,13 @@ enum Published {
     Local { outcome: &'static str, reason: &'static str, at: IngestionTime },
     Sent(Sent),
     Expired(IngestionTime),
+    Interrupted(IngestionTime),
 }
 
 impl Published {
     fn closed(&self) -> IngestionTime {
         match self {
-            Self::Local { at, .. } | Self::Expired(at) => *at,
+            Self::Local { at, .. } | Self::Expired(at) | Self::Interrupted(at) => *at,
             Self::Sent(sent) => sent.returned,
         }
     }
@@ -314,15 +293,37 @@ pub(super) struct ClContext {
     pub(super) genesis: Nanos,
     pub(super) slot_duration: Nanos,
     pub(super) client_commit: String,
+    pub(super) deployment: String,
+    pub(super) producer: Option<String>,
+    pub(super) execution: bool,
+}
+
+impl ClContext {
+    pub(super) fn identity(&self, data: &mut KeyValues, prefix: &str, process: &ProcessId) {
+        data.map(&format!("{prefix}.chain"), |chain| {
+            chain.hex("genesis_validators_root", &self.genesis_validators_root);
+            chain.int("genesis_time_unix_seconds", self.genesis.0 / Nanos::from_secs(1).0);
+            chain.decimal("slot_duration_ns", self.slot_duration.0);
+        });
+        data.str(&format!("{prefix}.client_revision"), &format!("silver/{}", self.client_commit));
+        data.str(&format!("{prefix}.instrumentation_revision"), "silver-orbit-1");
+        data.str(&format!("{prefix}.deployment_ref"), &self.deployment);
+        data.map(&format!("{prefix}.clock"), |clock| {
+            clock.str("source_process_id", &process.0);
+            clock.decimal("wall_resolution_ns", 1);
+            clock.decimal("monotonic_resolution_ns", 1);
+            clock.str("monotonic_origin", "the TSC origin the process's tiles share");
+        });
+    }
 }
 
 pub(super) struct ClEvents {
+    producer: Option<String>,
     process: ProcessId,
     slot_duration: Nanos,
     publications: VecDeque<Publication>,
     receipts: Receipts,
     received: u64,
-    attempts: u64,
     published: u64,
     stages: u64,
 }
@@ -331,12 +332,12 @@ impl ClEvents {
     pub(super) fn new(process: ProcessId, context: &ClContext, out: &mut Outbox) -> Self {
         ClObjectKind::start_measuring();
         let events = Self {
+            producer: context.producer.clone(),
             process,
             slot_duration: context.slot_duration,
             publications: VecDeque::new(),
             receipts: Receipts::new(context.genesis, context.slot_duration),
             received: 0,
-            attempts: 0,
             published: 0,
             stages: 0,
         };
@@ -346,13 +347,7 @@ impl ClEvents {
 
     fn context(&self, context: &ClContext, out: &mut Outbox) {
         out.record(Event::ClContext, IngestionTime::now().real(), None, |data| {
-            data.map("eth.cl.chain", |chain| {
-                chain.hex("genesis_validators_root", &context.genesis_validators_root);
-                chain.int("genesis_time_unix_seconds", context.genesis.0 / Nanos::from_secs(1).0);
-                chain.decimal("slot_duration_ns", context.slot_duration.0);
-            });
-            data.str("eth.cl.client_revision", &format!("silver/{}", context.client_commit));
-            data.str("eth.cl.instrumentation_revision", "silver-cl-5");
+            context.identity(data, "eth.cl", &self.process);
             data.str("eth.cl.protocol", "gossipsub");
             data.str("eth.cl.protocol_variant", "baseline");
             data.str(
@@ -360,16 +355,10 @@ impl ClEvents {
                 "sha256(MESSAGE_DOMAIN_VALID_SNAPPY ++ uint64_le(len(topic)) ++ topic ++ \
                  snappy_decompress(data))[:20]",
             );
-            data.str("eth.cl.deployment_ref", "unknown");
-            data.map("eth.cl.clock", |clock| {
-                clock.str("source_process_id", &self.process.0);
-                clock.decimal("wall_resolution_ns", 1);
-                clock.decimal("monotonic_resolution_ns", 1);
-                clock.str("monotonic_origin", "the TSC origin the process's tiles share");
-            });
             data.list("eth.cl.coverage", |coverage| {
                 for entry in &COVERAGE {
-                    coverage.map(|out| entry.write(out));
+                    coverage
+                        .map(|out| entry.write(out, self.producer.is_some(), context.execution));
                 }
             });
             data.map("eth.cl.limits", |limits| {
@@ -391,7 +380,11 @@ impl ClEvents {
         match measurement {
             PqMeasurement::LocalSubmitted { kind, message, handoff, .. } => {
                 if self.publications.len() == PUBLICATIONS_MAX {
-                    self.close_oldest_publication(IngestionTime::now(), out);
+                    PqMeasurementCounters::SummaryEvictions.inc();
+                    self.close_oldest_publication(
+                        Published::Interrupted(IngestionTime::now()),
+                        out,
+                    );
                 }
                 let publication =
                     Publication { kind, message, handoff, validated: None, sent: None };
@@ -414,8 +407,19 @@ impl ClEvents {
                 let Some(kind) = ClObjectKind::attempted(topic) else { return };
                 self.on_received(Message { kind, id: message, fork_digest }, at, out);
             }
+            PqMeasurement::NativeStage(stage) => self.on_stage(stage, out),
+            PqMeasurement::HandoffFailed { kind, handoff, at } => self.emit_publication(
+                Publication {
+                    kind,
+                    handoff,
+                    message: MessageId::default(),
+                    validated: None,
+                    sent: None,
+                },
+                Published::Local { outcome: "failed", reason: "other", at },
+                out,
+            ),
             PqMeasurement::Object(attempt) => self.on_attempt(attempt, out),
-            PqMeasurement::BlockImported { object, at } => self.on_import(&object, None, at, out),
             _ => {}
         }
     }
@@ -428,7 +432,7 @@ impl ClEvents {
         match self.receipts.observe(message.id, at, self.received) {
             Observed::New => {}
             Observed::Known => return,
-            Observed::Lost => return PqMeasurementCounters::DroppedObjectReceived.inc(),
+            Observed::Lost => return PqMeasurementCounters::CaptureLost.inc(),
             Observed::Withheld => return PqMeasurementCounters::ReceiptsWithheld.inc(),
         }
         let receipt = format!("receipt-{}", self.received);
@@ -445,11 +449,6 @@ impl ClEvents {
 
     fn on_attempt(&mut self, attempt: ClAttempt, out: &mut Outbox) {
         let ClAttempt { kind, message, fork_digest, started, finished, relayed, .. } = attempt;
-        // An envelope's validation is not exported: its attempt only resolves
-        // a publication.
-        if kind == ClObjectKind::ExecutionPayloadEnvelope {
-            return self.on_local_attempt(attempt, attempt.outcome, out);
-        }
         let message = Message { kind, id: message, fork_digest };
         // The relay accepts a block: a later reject is its import failing.
         let (verdict, validated) = match relayed {
@@ -457,9 +456,11 @@ impl ClEvents {
             None => (attempt.outcome, finished),
         };
         let failed_import = relayed.is_some() && attempt.outcome == ClOutcome::Rejected;
-        let attempt_id = format!("attempt-{}", self.attempts);
-        self.attempts += 1;
-        let receipt = self.receipts.bind(attempt.message);
+        let attempt_id = format!("attempt-{}", attempt.id);
+        let receipt = (!attempt.local).then(|| self.receipts.bind(attempt.message)).flatten();
+        if !attempt.local && receipt.is_none() {
+            PqMeasurementCounters::CorrelationLost.inc();
+        }
         let receipt = receipt.map(|(receipt, _)| format!("receipt-{receipt}"));
         let process = &self.process;
         let (outcome, reason) = match verdict {
@@ -471,32 +472,53 @@ impl ClEvents {
             ClOutcome::Deferred => ("deferred", "other"),
         };
         let error = (outcome == "rejected").then_some(reason);
-        out.record(Event::ObjectProcessed, finished.real(), error, |data| {
+        out.record(Event::ObjectProcessed, validated.real(), error, |data| {
             process.reference(data, "eth.cl.attempt", &attempt_id);
             write_ref(process, data, "eth.cl.receipt", receipt.as_deref());
             data.str("eth.cl.object_kind", kind_name(kind));
             write_object(data, attempt.object.as_ref(), "not_decoded");
             message.write(data);
-            missing(data, "eth.cl.submitted", NOT_EXPOSED);
-            data.map("eth.cl.admission", |admission| admission.str("outcome", "unknown"));
+            process.point(data, "eth.cl.submitted", attempt.submitted, NOT_APPLICABLE);
+            data.map("eth.cl.admission", |admission| {
+                if attempt.submitted.is_some() {
+                    admission.str("outcome", "accepted");
+                    missing(admission, "at", NOT_EXPOSED);
+                } else {
+                    admission.str("outcome", NOT_APPLICABLE);
+                }
+            });
             missing(data, "eth.cl.decode_started", NOT_APPLICABLE);
             missing(data, "eth.cl.decode_finished", NOT_APPLICABLE);
             process.time(data, "eth.cl.validation_started", started);
-            // Unrelayed, an accepted block is read after its import.
-            let unrelayed_accept = verdict == ClOutcome::Accepted && relayed.is_none();
-            let finish = (!unrelayed_accept).then_some(validated);
-            process.point(data, "eth.cl.validation_finished", finish, NOT_EXPOSED);
+            process.time(data, "eth.cl.validation_finished", validated);
             data.str("eth.cl.outcome", outcome);
             data.str("eth.cl.reason", reason);
-            process.closed(data, "eth.cl.closed", finished, "resolved");
-            data.map("eth.cl.readiness_gaps", |gaps| {
-                gaps.str("data_availability", NOT_APPLICABLE);
-                gaps.str("execution", NOT_APPLICABLE);
-            });
+            process.closed(data, "eth.cl.closed", validated, "resolved");
+            if kind == ClObjectKind::BeaconBlock {
+                data.map("eth.cl.readiness_gaps", |gaps| {
+                    gaps.str("data_availability", NOT_APPLICABLE);
+                    gaps.str("execution", NOT_APPLICABLE);
+                });
+            }
         });
         if failed_import && let Some(object) = attempt.object {
-            let owner = Owner { message, receipt: receipt.as_deref(), attempt: &attempt_id };
-            self.on_import(&object, Some(owner), finished, out);
+            let owner = AttemptTrace {
+                id: attempt.id,
+                submitted: attempt.submitted,
+                local: attempt.local,
+                message: attempt.message,
+                digest: fork_digest,
+                decision: Some(finished),
+            };
+            self.on_stage(
+                NativeStage {
+                    object,
+                    owner: Some(owner),
+                    observed: finished,
+                    result: StageResult::ImportError,
+                },
+                out,
+            );
         }
         self.on_local_attempt(attempt, verdict, out);
     }
@@ -523,38 +545,48 @@ impl ClEvents {
         self.close_publication(at, closed, out);
     }
 
-    /// `failed`: the relay accepted the block, so its transition reject is
-    /// its import failing. Fork choice reports a success with no attempt.
-    fn on_import(
+    fn on_stage(
         &mut self,
-        object: &ClObject,
-        failed: Option<Owner>,
-        observed: IngestionTime,
+        NativeStage { object, owner, result, observed }: NativeStage,
         out: &mut Outbox,
     ) {
         let stage_id = format!("stage-{}", self.stages);
         self.stages += 1;
-        let (outcome, reason) =
-            if failed.is_some() { ("error", "other") } else { ("success", "none") };
-        let error = failed.is_some().then_some(reason);
+        let (stage, outcome, reason) = match result {
+            StageResult::Imported => ("import", "success", "none"),
+            StageResult::ImportError => ("import", "error", "other"),
+            StageResult::Available => ("data_availability", "success", "none"),
+            StageResult::Valid => ("execution", "valid", "none"),
+            StageResult::Invalid => ("execution", "invalid", "invalid_object"),
+            StageResult::InvalidHash => ("execution", "invalid", "invalid_block_hash"),
+            StageResult::Accepted => ("execution", "accepted", "none"),
+            StageResult::Syncing => ("execution", "syncing", "none"),
+            StageResult::RpcError => ("execution", "error", "rpc_error"),
+            StageResult::Timeout => ("execution", "error", "timeout"),
+        };
+        let error = (reason != "none").then_some(reason);
         let process = &self.process;
         out.record(Event::ObjectStage, observed.real(), error, |data| {
             process.reference(data, "eth.cl.stage_id", &stage_id);
             data.str("eth.cl.object_kind", kind_name(object.kind));
-            write_object(data, Some(object), NOT_EXPOSED);
-            match failed {
-                Some(owner) => {
-                    owner.message.write(data);
-                    write_ref(process, data, "eth.cl.related_receipt", owner.receipt);
-                    process.reference(data, "eth.cl.related_attempt", owner.attempt);
+            write_object(data, Some(&object), NOT_EXPOSED);
+            if let Some(owner) = owner {
+                Message { kind: object.kind, id: owner.message, fork_digest: owner.digest }
+                    .write(data);
+                process.reference(data, "eth.cl.related_attempt", &format!("attempt-{}", owner.id));
+                if owner.local {
+                    missing(data, "eth.cl.related_receipt", NOT_APPLICABLE);
+                } else {
+                    let receipt =
+                        self.receipts.bind(owner.message).map(|(id, _)| format!("receipt-{id}"));
+                    write_ref(process, data, "eth.cl.related_receipt", receipt.as_deref());
                 }
-                None => {
-                    missing(data, "eth.cl.message", NOT_EXPOSED);
-                    missing(data, "eth.cl.related_receipt", NOT_EXPOSED);
-                    missing(data, "eth.cl.related_attempt", NOT_EXPOSED);
+            } else {
+                for key in ["eth.cl.message", "eth.cl.related_receipt", "eth.cl.related_attempt"] {
+                    missing(data, key, NOT_EXPOSED);
                 }
             }
-            data.str("eth.cl.stage", "import");
+            data.str("eth.cl.stage", stage);
             process.time(data, "eth.cl.observed", observed);
             data.str("eth.cl.outcome", outcome);
             data.str("eth.cl.reason", reason);
@@ -564,22 +596,37 @@ impl ClEvents {
     fn expire_publications(&mut self, now: IngestionTime, out: &mut Outbox) {
         let timeout = Nanos(SUMMARY_TIMEOUT_SLOTS * self.slot_duration.0);
         while let Some(oldest) = self.publications.front() {
-            if oldest.handoff.real() + timeout > now.real() {
+            if now
+                .internal()
+                .as_delta_nanos()
+                .0
+                .saturating_sub(oldest.handoff.internal().as_delta_nanos().0) <
+                timeout.0
+            {
                 return;
             }
-            self.close_oldest_publication(now, out);
+            self.close_oldest_publication(Published::Expired(now), out);
         }
     }
 
     /// Without a result in time the observation expires.
-    fn close_oldest_publication(&mut self, now: IngestionTime, out: &mut Outbox) {
+    fn close_oldest_publication(&mut self, fallback: Published, out: &mut Outbox) {
         let Some(oldest) = self.publications.front() else { return };
-        let published = oldest.sent.map_or(Published::Expired(now), Published::Sent);
+        let published = oldest.sent.map_or(fallback, Published::Sent);
         self.close_publication(0, published, out);
     }
 
     fn close_publication(&mut self, at: usize, published: Published, out: &mut Outbox) {
         let Some(publication) = self.publications.remove(at) else { return };
+        self.emit_publication(publication, published, out);
+    }
+
+    fn emit_publication(
+        &mut self,
+        publication: Publication,
+        published: Published,
+        out: &mut Outbox,
+    ) {
         let Publication { kind, message, handoff, validated, sent } = publication;
         let identity = validated.and_then(|attempt| attempt.object);
         let fork_digest = validated.map(|attempt| attempt.fork_digest);
@@ -601,14 +648,14 @@ impl ClEvents {
                 Some(fork_digest) => Message { kind, id: message, fork_digest }.write(data),
                 None => missing(data, "eth.cl.message", NOT_EXPOSED),
             }
-            // An originator names a duty record, and none is exported.
-            data.str("eth.cl.role", "api_submission");
-            data.map("eth.cl.origin", |origin| origin.str("basis", "unknown"));
+            write_origin(data, self.producer.as_deref());
             process.time(data, "eth.cl.handoff", handoff);
             match &published {
                 Published::Local { .. } => missing(data, "eth.cl.invoked", NOT_REACHED),
                 Published::Sent(sent) => process.time(data, "eth.cl.invoked", sent.requested),
-                Published::Expired(_) => missing(data, "eth.cl.invoked", NOT_EXPOSED),
+                Published::Expired(_) | Published::Interrupted(_) => {
+                    missing(data, "eth.cl.invoked", NOT_EXPOSED)
+                }
             }
             data.map("eth.cl.result", |result| match published {
                 Published::Local { outcome, reason, at } => {
@@ -624,11 +671,29 @@ impl ClEvents {
                     process.time(result, "at", sent.returned);
                     result.str("reason", "none");
                 }
-                Published::Expired(_) => result.str("outcome", "unknown"),
+                Published::Expired(_) | Published::Interrupted(_) => {
+                    result.str("outcome", "unknown")
+                }
             });
-            let cause =
-                if matches!(published, Published::Expired(_)) { "expired" } else { "resolved" };
+            let cause = match published {
+                Published::Expired(_) => "expired",
+                Published::Interrupted(_) => "interrupted",
+                _ => "resolved",
+            };
             process.closed(data, "eth.cl.closed", closed, cause);
         });
+    }
+}
+
+pub(super) fn write_origin(data: &mut KeyValues, producer: Option<&str>) {
+    if let Some(reference) = producer {
+        data.str("eth.cl.role", "originator");
+        data.map("eth.cl.origin", |origin| {
+            origin.str("basis", "configured_producer");
+            origin.str("reference", reference);
+        });
+    } else {
+        data.str("eth.cl.role", "api_submission");
+        data.map("eth.cl.origin", |origin| origin.str("basis", "unknown"));
     }
 }

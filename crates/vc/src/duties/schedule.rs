@@ -236,13 +236,10 @@ impl DutySchedule {
         duties: &SlotDuties<'_>,
         validators: &Validators,
         slot: u64,
-    ) {
+    ) -> Option<(u64, [u8; 32], &[ProposerDuty])> {
         let in_flight = Fetch::InFlight(id);
-        let Some(entry) = self.epochs.iter_mut().find(|entry| entry.proposers.fetch == in_flight)
-        else {
-            return;
-        };
-        entry.proposers.answered(slot, entry.epoch, "proposer", |proposers| {
+        let entry = self.epochs.iter_mut().find(|entry| entry.proposers.fetch == in_flight)?;
+        let accepted = entry.proposers.answered(slot, entry.epoch, "proposer", |proposers| {
             let dependent_root = duties.for_each(SLOTS_PER_EPOCH as usize, |duty| {
                 // Proposers are drawn independently of the attesting set.
                 if Some(duty.slot / SLOTS_PER_EPOCH) == entry.epoch &&
@@ -259,6 +256,10 @@ impl DutySchedule {
             proposers.sort_unstable_by_key(|duty| duty.slot);
             Ok(dependent_root)
         });
+        if !accepted {
+            return None
+        }
+        Some((entry.epoch?, entry.proposers.dependent_root?, entry.proposers.fetched()))
     }
 
     pub fn on_ptc_duties(
@@ -436,6 +437,11 @@ mod tests {
     use super::*;
     use crate::beacon_link::{AttesterDuties, SlotDuties, ValidatorIndices};
 
+    // Slot 64 starts an epoch on both presets.
+    const EPOCH: u64 = 64 / SLOTS_PER_EPOCH;
+    const NEXT: u64 = EPOCH + 1;
+    const NEXT_START: u64 = NEXT * SLOTS_PER_EPOCH;
+
     const A: XMSSPubkey = [0xaa; size_of::<XMSSPubkey>()];
     const B: XMSSPubkey = [0xbb; size_of::<XMSSPubkey>()];
 
@@ -479,16 +485,16 @@ mod tests {
         let validators = validators();
         let mut schedule = DutySchedule::new(false);
         let mut requests = BeaconRequests::default();
-        schedule.roll(2);
+        schedule.roll(EPOCH);
         schedule.request_due(64, &validators, &mut requests);
         schedule.request_due(64, &validators, &mut requests);
         let sent = sent(&mut requests);
         let paths = sent.iter().map(|(_, path)| path.as_str()).collect::<Vec<_>>();
         assert_eq!(paths, [
-            "/eth/v1/validator/duties/attester/2",
-            "/eth/v1/validator/duties/ptc/2",
-            "/eth/v1/validator/duties/attester/3",
-            "/eth/v1/validator/duties/ptc/3"
+            format!("/eth/v1/validator/duties/attester/{EPOCH}"),
+            format!("/eth/v1/validator/duties/ptc/{EPOCH}"),
+            format!("/eth/v1/validator/duties/attester/{NEXT}"),
+            format!("/eth/v1/validator/duties/ptc/{NEXT}")
         ]);
 
         let json = duties_json(1, &[(B, 9, 4, 70), (A, 7, 3, 65)]);
@@ -503,7 +509,7 @@ mod tests {
         assert_eq!(schedule.attesters_at(65), [duty(0, 7, 3, 65)]);
         assert_eq!(schedule.attesters_at(70), [duty(1, 9, 4, 70)]);
         assert!(schedule.attesters_at(66).is_empty());
-        assert!(schedule.attesters_at(97).is_empty());
+        assert!(schedule.attesters_at(NEXT_START + 1).is_empty());
     }
 
     #[test]
@@ -511,7 +517,7 @@ mod tests {
         let validators = validators();
         let mut schedule = DutySchedule::new(false);
         let mut requests = BeaconRequests::default();
-        schedule.roll(2);
+        schedule.roll(EPOCH);
         schedule.request_due(64, &validators, &mut requests);
         let first = sent(&mut requests)[0].0;
         schedule.on_failed(first, 64);
@@ -536,11 +542,11 @@ mod tests {
         let validators = validators();
         let mut schedule = DutySchedule::new(false);
         let mut requests = BeaconRequests::default();
-        schedule.roll(2);
+        schedule.roll(EPOCH);
         schedule.request_due(64, &validators, &mut requests);
         let sent_ids = sent(&mut requests);
         let current = duties_json(0xc0, &[(A, 7, 3, 65)]);
-        let next = duties_json(0xc1, &[(A, 7, 3, 100)]);
+        let next = duties_json(0xc1, &[(A, 7, 3, NEXT_START + 4)]);
         schedule.on_duties(sent_ids[0].0, &AttesterDuties(current.as_bytes()), &validators, 64);
         schedule.on_duties(sent_ids[2].0, &AttesterDuties(next.as_bytes()), &validators, 64);
 
@@ -549,13 +555,13 @@ mod tests {
         assert!(sent(&mut requests).is_empty());
 
         schedule.on_head(&head(67, 0xc0, 0xee));
-        assert!(schedule.attesters_at(100).is_empty(), "old duties invalid immediately");
+        assert!(schedule.attesters_at(NEXT_START + 4).is_empty(), "old duties invalid immediately");
         assert_eq!(schedule.attesters_at(65).len(), 1);
         schedule.request_due(67, &validators, &mut requests);
         let paths = sent(&mut requests).into_iter().map(|(_, path)| path).collect::<Vec<_>>();
         assert_eq!(paths, [
-            "/eth/v1/validator/duties/attester/3",
-            "/eth/v1/validator/duties/ptc/3"
+            format!("/eth/v1/validator/duties/attester/{NEXT}"),
+            format!("/eth/v1/validator/duties/ptc/{NEXT}")
         ]);
     }
 
@@ -564,7 +570,7 @@ mod tests {
         let validators = validators();
         let mut schedule = DutySchedule::new(false);
         let mut requests = BeaconRequests::default();
-        schedule.roll(2);
+        schedule.roll(EPOCH);
         schedule.request_due(64, &validators, &mut requests);
         let id = sent(&mut requests)[0].0;
         schedule.on_head(&head(64, 2, 3));
@@ -583,7 +589,7 @@ mod tests {
         let validators = validators();
         let mut schedule = DutySchedule::new(true);
         let mut requests = BeaconRequests::default();
-        schedule.roll(2);
+        schedule.roll(EPOCH);
         schedule.request_due(64, &validators, &mut requests);
         let sent = sent(&mut requests);
         let votes = duties_json(1, &[(A, 7, 0, 65), (B, 7, 0, 65)]);
@@ -598,7 +604,7 @@ mod tests {
         assert_eq!(subscribed[0]["validator_index"], "7");
         assert_eq!(subscribed[0]["is_aggregator"], false);
 
-        let proposals = proposers_json(1, &[(B, 9, 65), (A, 7, 100)]);
+        let proposals = proposers_json(1, &[(B, 9, 65), (A, 7, NEXT_START + 4)]);
         schedule.on_proposer_duties(sent[1].0, &SlotDuties(proposals.as_bytes()), &validators, 64);
         assert_eq!(schedule.proposer_at(65).unwrap().validator_index, 9, "outside attesting set");
         let mut asked = Vec::new();
@@ -611,7 +617,7 @@ mod tests {
         let validators = validators();
         let mut schedule = DutySchedule::new(false);
         let mut requests = BeaconRequests::default();
-        schedule.roll(2);
+        schedule.roll(EPOCH);
         schedule.request_due(64, &validators, &mut requests);
         let id = sent(&mut requests)[1].0;
         let ptc = proposers_json(1, &[(A, 7, 65), (A, 7, 66), (A, 7, 65), (A, 7, 67)]);
@@ -628,19 +634,19 @@ mod tests {
         let validators = validators();
         let mut schedule = DutySchedule::new(false);
         let mut requests = BeaconRequests::default();
-        schedule.roll(2);
+        schedule.roll(EPOCH);
         schedule.request_due(64, &validators, &mut requests);
         let id = sent(&mut requests)[0].0;
         let json = duties_json(1, &[(A, 7, 3, 65)]);
         schedule.on_duties(id, &AttesterDuties(json.as_bytes()), &validators, 64);
 
-        schedule.roll(3);
+        schedule.roll(NEXT);
         assert!(schedule.attesters_at(65).is_empty());
-        schedule.request_due(96, &validators, &mut requests);
+        schedule.request_due(NEXT_START, &validators, &mut requests);
         let paths = sent(&mut requests).into_iter().map(|(_, path)| path).collect::<Vec<_>>();
         assert_eq!(paths, [
-            "/eth/v1/validator/duties/attester/4",
-            "/eth/v1/validator/duties/ptc/4"
+            format!("/eth/v1/validator/duties/attester/{}", NEXT + 1),
+            format!("/eth/v1/validator/duties/ptc/{}", NEXT + 1)
         ]);
     }
 
@@ -663,22 +669,22 @@ mod tests {
         let validators = validators();
         let mut requests = BeaconRequests::default();
         let mut attest_only = DutySchedule::new(false);
-        attest_only.roll(2);
+        attest_only.roll(EPOCH);
         attest_only.request_due(64, &validators, &mut requests);
         assert!(sent(&mut requests).iter().all(|(_, path)| !path.contains("proposer")));
 
         let mut schedule = DutySchedule::new(true);
-        schedule.roll(2);
+        schedule.roll(EPOCH);
         schedule.request_due(64, &validators, &mut requests);
         let fetches = sent(&mut requests);
         let paths = fetches.iter().map(|(_, path)| path.as_str()).collect::<Vec<_>>();
         assert_eq!(paths, [
-            "/eth/v1/validator/duties/attester/2",
-            "/eth/v2/validator/duties/proposer/2",
-            "/eth/v1/validator/duties/ptc/2",
-            "/eth/v1/validator/duties/attester/3",
-            "/eth/v2/validator/duties/proposer/3",
-            "/eth/v1/validator/duties/ptc/3"
+            format!("/eth/v1/validator/duties/attester/{EPOCH}"),
+            format!("/eth/v2/validator/duties/proposer/{EPOCH}"),
+            format!("/eth/v1/validator/duties/ptc/{EPOCH}"),
+            format!("/eth/v1/validator/duties/attester/{NEXT}"),
+            format!("/eth/v2/validator/duties/proposer/{NEXT}"),
+            format!("/eth/v1/validator/duties/ptc/{NEXT}")
         ]);
         let json = proposers_json(0xc0, &[(A, 7, 65), ([0xcc; size_of::<XMSSPubkey>()], 100, 66)]);
         schedule.on_proposer_duties(fetches[1].0, &SlotDuties(json.as_bytes()), &validators, 64);

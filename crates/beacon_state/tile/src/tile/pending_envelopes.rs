@@ -1,7 +1,8 @@
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
-    BlockSource, MessageId, Pending, SyncNeed, Unblocked, Waiting, hex32, routes::EnvelopePin,
+    BlockSource, MessageId, Pending, SyncNeed, Unblocked, Waiting, hex32,
+    measurement::AttemptTrace, routes::EnvelopePin,
     ssz_view::ExecutionPayloadEnvelopeView as Envelope,
 };
 
@@ -30,6 +31,7 @@ impl EnvelopeBlocker {
 }
 
 pub(super) struct EnvelopeMeta {
+    pub(super) trace: Option<AttemptTrace>,
     pub(super) verdict_owed: Option<MessageId>,
     pub(super) slot: Slot,
     pub(super) arrival: EnvelopeArrival,
@@ -63,6 +65,7 @@ impl EnvelopeArrival {
 /// the body to its block hash, so a forged body would otherwise be persisted
 /// and served. Each stage holds one envelope per block root.
 pub(super) struct PendingEnvelopes {
+    pub(super) processing: Option<AttemptTrace>,
     awaiting_block: Waiting<B256, EnvelopeMeta, EnvelopePin>,
     awaiting_verdict: Waiting<B256, EnvelopeMeta, EnvelopePin>,
     awaiting_columns: Waiting<B256, EnvelopeMeta, EnvelopePin>,
@@ -72,6 +75,7 @@ impl PendingEnvelopes {
     /// Sync fetches up to `cap` envelopes ahead of their blocks.
     pub(super) fn new(cap: usize) -> Self {
         Self {
+            processing: None,
             awaiting_block: Waiting::new(cap),
             awaiting_verdict: Waiting::new(cap),
             awaiting_columns: Waiting::new(cap),

@@ -93,6 +93,10 @@ impl GrpcClient {
     }
 
     /// No call is in flight and none has an outcome left to take.
+    pub(crate) fn disconnected(&self) -> bool {
+        matches!(self.socket, Socket::Closed)
+    }
+
     pub(crate) fn is_idle(&self) -> bool {
         self.deadline.is_none() && self.outcome.is_none()
     }

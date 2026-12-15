@@ -144,6 +144,7 @@ mod tests {
             idle,
         );
         BeaconLink::new(&Config {
+            telemetry: None,
             spec: SpecConfig::mainnet(),
             genesis_validators_root: chain::GENESIS_VALIDATORS_ROOT,
             beacon_node: node,

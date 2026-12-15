@@ -138,6 +138,7 @@ impl VotePool {
 /// Reusable scratch buffers threaded together through the state transition
 /// (`apply_block` → `process_slots` → `process_epoch`).
 pub struct StfScratch {
+    pub(crate) verification: Option<silver_common::measurement::Verification>,
     /// Active set / committee participants / participating indices — reused
     /// across the epoch-transition and block-body passes.
     pub active: Vec<u32>,
@@ -153,6 +154,7 @@ pub struct StfScratch {
 impl StfScratch {
     pub fn new(validator_cap: usize) -> Self {
         Self {
+            verification: None,
             active: Vec::with_capacity(validator_cap.max(MAX_ATTESTING_INDICES)),
             postponed: Vec::with_capacity(MAX_PENDING_DEPOSITS_PER_EPOCH),
             replace_u64: Vec::with_capacity(validator_cap),

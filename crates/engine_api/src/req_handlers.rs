@@ -113,6 +113,7 @@ fn handle_new_payload(
         r.block_root,
         producers,
         "payload",
+        None,
         |client, bytes| send_new_payload(client, bytes, r.block_root),
     );
 }
@@ -133,7 +134,10 @@ fn handle_new_payload_envelope(
         r.block_root,
         producers,
         "envelope",
-        |client, bytes| send_new_payload_envelope(client, bytes, versioned_hashes, r.block_root),
+        r.measurement,
+        |client, bytes| {
+            send_new_payload_envelope(client, bytes, versioned_hashes, r.block_root, r.measurement)
+        },
     );
 }
 
@@ -145,12 +149,23 @@ fn handle_new_payload_common(
     block_root: [u8; 32],
     producers: &mut <SilverSpine as FluxSpine>::Producers,
     kind: &str,
+    measurement: Option<silver_common::measurement::StageOwner>,
     send: impl FnOnce(&mut EngineClient, &[u8]) -> Result<(), EngineError>,
 ) {
+    let observe_failure = |p: &mut <SilverSpine as FluxSpine>::Producers| {
+        if let Some(owner) = measurement {
+            let m = owner.at(
+                silver_common::measurement::StageResult::RpcError,
+                silver_common::IngestionTime::now(),
+            );
+            p.pq_measurements.produce(&m.into());
+        }
+    };
     let acquired = reader.acquire(data);
     let bytes = match acquired.buffer() {
         Ok((b, _)) => b,
         Err(e) => {
+            observe_failure(producers);
             silver_log::warn!("failed to read {kind} data: {e}");
             producers
                 .engine_resps
@@ -160,6 +175,7 @@ fn handle_new_payload_common(
     };
 
     if let Err(e) = send(client, bytes) {
+        observe_failure(producers);
         silver_log::warn!("failed to encode {kind}: {e}");
         producers
             .engine_resps

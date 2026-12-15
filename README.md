@@ -249,27 +249,49 @@ Use `beacon_clock_time_slot - beacon_head_slot` for the head's distance from the
 Orbit has no aggregate gossip or prover duties. The aggregate and prover
 events described below apply only to the older aggregation experiment.
 
-Silver exports three families of the [PQ measurement spec](https://github.com/ethDreamer/pq-measurement-spec) (`eth.telemetry/0.6`) over OTLP gRPC:
+Silver emits OTLP gRPC logs using [PQ measurement spec 0.19.0](https://github.com/ethDreamer/pq-measurement-spec/tree/fbd01887e8869c4a4c8415082b25b15324648a5e)
+and the `eth.telemetry/0.6` schema. Capture is opt-in per process.
 
-| Selector | Exported |
-| --- | --- |
-| `pq` | `pq.context`, `pq.aggregate_processed` and the `pq.operation_*` events, as logs. |
-| `cl` | `eth.cl.context`, and `eth.cl.object_publication`, `eth.cl.object_processed` and `eth.cl.object_stage` for signed blocks, as logs. |
-| `bandwidth` | `eth.cl.traffic_context` as a log. No `eth.cl.gossip.*` counter is exported. |
+| Selector | Process | Observations |
+| --- | --- | --- |
+| `cl` | Beacon node | Publication, receipt, processing and stages for blocks and execution payload envelopes |
+| `cl-attestation` | Beacon node | Single vote publication, receipt and effective attestation subnet subscriptions |
+| `orbit` | Beacon node | Proposal attempts, packing and ordinary signature verification |
+| `orbit` | Validator client | Local proposer duty scheduling and completion |
+| `pq` | Beacon node | Legacy aggregation and prover events |
+| `bandwidth` | Beacon node | Traffic context only |
 
-Enable the export with `--telemetry-events=pq,cl,bandwidth`, or in the node configuration:
+On the beacon node, pass `--telemetry-events=cl,orbit,cl-attestation` or use the
+following configuration. Each selector works independently.
 
 ```toml
 [telemetry]
-events = ["pq", "cl", "bandwidth"]
-endpoint = "http://xatu-sentry:4317"
+events = ["cl", "orbit", "cl-attestation"]
+endpoint = "http://localhost:4317"
+deployment_ref = "devnet"
+# attestation_slots = "0,3"  # Omit to measure all slots.
+# producer_ref = "vc-1"      # Only for a dedicated, known producer.
 ```
 
-`--telemetry-endpoint` overrides the endpoint, which is plain HTTP/2: TLS is not supported.
-`OTEL_RESOURCE_ATTRIBUTES` must set `eth.node.id`, for example `OTEL_RESOURCE_ATTRIBUTES=eth.node.id=node-1`. It can also set `service.name`, which defaults to `silver`.
-The exporter-health counters are served as `silver_events_total{group="pq_measurement"}` on the Prometheus listener.
+The equivalent slot filter is `--telemetry-attestation-slots=0,3`. Use the
+same zero-based positions across all compared senders and receivers. The
+filter applies to individual votes only and leaves subscription history continuous.
 
-Each family exports only what matches the specification exactly. Its context event declares every other hook unavailable, with the reason and the source location.
+On the validator client, pass `--telemetry-events=orbit --telemetry-deployment-ref=devnet`.
+For a minimal build with exporter counters, build both binaries together with
+`cargo build --release --bin silver --bin silver-vc --features silver/minimal,silver_vc/minimal,silver/metrics,silver_vc/metrics`.
+Omit both minimal features for mainnet.
+
+Set `OTEL_RESOURCE_ATTRIBUTES=eth.node.id=node-1` on each process using the
+appropriate node identity. `OTEL_SERVICE_NAME` overrides the `service.name`
+resource attribute. Defaults are `silver-bn` and `silver-vc`. Each process start
+gets a fresh ID and sequence. Resolve references within that process and context.
+
+`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` takes precedence over
+`OTEL_EXPORTER_OTLP_ENDPOINT`, then `--telemetry-endpoint`, then the configured
+endpoint. The logs-specific and general variables also support headers and a
+positive timeout in milliseconds. Use a local collector for TLS or compression.
+Silver sends uncompressed gRPC over plain HTTP/2.
 
 The `pq` family:
 
@@ -306,34 +328,72 @@ The `bandwidth` family declares every descriptor direction `not_exposed` in `eth
 
 The execution payload envelope descriptor is `not_applicable` when the fork schedule has no Gloas fork.
 
-The `cl` family, for blocks, and for the receipt and publication of envelopes:
+### Measurement boundaries
 
-| Event | Blocks | Envelopes |
-| --- | --- | --- |
-| `eth.cl.object_publication` | The handoff of a local submission, then its fan-out (`accepted` at stage `network`), local refusal or suppression. Otherwise it expires with result `unknown`. | As for blocks. An ignored envelope is `failed` with reason `other`: that includes one parked for its unseen block, which is never sent. |
-| `eth.cl.object_received` | The first delivery of a gossiped block to validation, once per gossip ID in a 64-slot window. | As for blocks. |
-| `eth.cl.object_processed` | The first validation of a gossiped or locally submitted block. | Not emitted. |
-| `eth.cl.object_stage` | `import` successes, and failures of relayed blocks. | Not emitted. |
+- **Publication** starts when the control tile receives the complete local SSZ
+  for gossip. Invocation and result bracket the synchronous peer manager call.
+  An accepted call can reach zero peers. Earlier API filters have no handoff.
+  API submissions have role `api_submission` unless the operator identifies a
+  dedicated producer with `producer_ref`. Never set it on a shared ingress.
+- **Block and envelope receipts** cover gossip after decompression and
+  deduplication, before queueing. The first observation per gossip ID is kept
+  for 64 receiver slots, up to 4,096 keys. Delivery proves admission but the
+  exact admission timestamp is unavailable. Each inline retry of a parked
+  object gets its own attempt. RPC and disk replay are outside this path.
+- **Validation** ends at relay for blocks accepted on gossip checks.
+  A later failure belongs to import. Unrelayed blocks finish at the transition
+  decision before fork choice insertion. Syncing covers gossip checks only.
+  Envelopes parked for an unseen block have a deferred verdict.
+- **Envelope stages** record the raw `newPayload` reply or call failure before
+  optimistic conversion, the post-execution availability decision, and successful
+  fork choice import including optimistic import. Bootstrap and finalized sync
+  can bypass availability. An abandoned wait has no inferred terminal outcome.
+- **Single attestations** sample by the signed vote slot modulo slots per epoch.
+  Receipt time is taken after fast duplicate filtering and decompression, before
+  computing the gossip ID and queueing. Only delivered copies count. The
+  observed digest, subnet and gossip ID identify a receipt for four receiver
+  slots, up to 16,384 keys. Subscription snapshots track effective local
+  membership per digest at startup, epoch boundaries and recovery from gaps.
+  Changes are captured as they happen. A gap leaves receiver eligibility unknown.
+- **Packing** measures the synchronous vote selection and encoding pass.
+  Eligible counts use the filtered pool before caps. Selected counts use each
+  vote's target epoch to distinguish core from orbit. Attester slashing
+  signatures reduce the ordinary budget separately.
+- **Verification** covers ordinary vote signatures in decoded PQ block
+  applications. Fresh counts cover actual verification work. A produced-state
+  shortcut reports `not_reached` even when the input count is known.
+- **Duties** begin when the VC accepts an assignment after checking its
+  dependent root. A successful REST response alone cannot establish network
+  publication. In that case the VC closes with `unknown` and preserves any
+  known candidate root. The beacon node records its own publication separately.
 
-Every other hook is declared in `eth.cl.context`, with its source location:
+### Exporter health
 
-| Hook | Blocks | Envelopes | Reason |
-| --- | --- | --- | --- |
-| `handoff` | `available` | `available` | Read before the submission is copied and framed. |
-| `network_result` | `available` | `available` | The fan-out returns nothing, may reach no peer and reports no recipient count. |
-| `receipt` | `available` | `available` | Gossip deliveries only, after decompression and deduplication. |
-| `decode` | `not_applicable` | `not_applicable` | Validation reads the SSZ in place. |
-| `validation` | `available` | `not_exposed` | Blocks: the first validation only. Envelopes: one ignore covers a spec ignore and parking for an unseen block, and the later validation of a parked envelope has no hook. |
-| `import` | `available` | `not_exposed` | Blocks: success once fork choice holds the block, before the head recompute. Failures of relayed blocks only, as `error/other`. A held block dropped before import has no `cancelled` result. |
-| `payload_available` | `not_applicable` | `not_exposed` | Finalized sync skips the check, and a dropped wait has no hook. |
-| `execution_validation` | `not_applicable` | `not_exposed` | The engine tile reports an engine error as `SYNCING`. |
+With the metrics features enabled, scrape
+`silver_events_total{source="pq_measurement"}` on each process. Use the
+beacon node's Prometheus listener and enable the VC listener with
+`--telemetry-metrics-bind=127.0.0.1:8080`. Keep these listeners private.
+The `name` label distinguishes generated and dropped records per event type,
+capture loss, subscription gaps, lost correlations, withheld receipts, summary
+evictions, export errors and receiver rejections. Retries preserve record IDs
+and count as export attempts. The exporter retries eligible failures up to
+three attempts total. Partial rejections may have unknown event attribution.
+Interpret missing observations alongside these counters and the contexts.
 
-Deferred retries, RPC and replay processing have no `eth.cl.object_processed`, nor do blocks received while syncing.
-A block relayed on its gossip checks is `accepted` at the relay, so a later state transition reject is not reported as `rejected`.
-Every publication has role `api_submission`: no duty record is exported for an `originator` to reference.
-A block relayed on its gossip checks finishes validation `accepted` at the relay.
-Its later state transition reject is an `import` stage, not a processing reject.
-An unrelayed accepted block has `validation_finished` `not_exposed`: the clock is read after the fork choice insert.
+| Event or condition | Counter names |
+| --- | --- |
+| CL context and objects | `GeneratedClContext`, `GeneratedObjectPublished`, `GeneratedObjectReceived`, `GeneratedObjectProcessed`, `GeneratedObjectStage` |
+| Effective subnet membership | `GeneratedSubscription` |
+| Orbit context and duties | `GeneratedOrbitContext`, `GeneratedOrbitScheduled`, `GeneratedOrbitCompleted` |
+| Orbit construction and verification | `GeneratedOrbitProposal`, `GeneratedOrbitVerification` |
+| Terminal record loss | Replace `Generated` with `Dropped` for each name above. Unattributable losses use `DroppedUnknown`. |
+| Loss before export | `CaptureLost`, `SummaryEvictions`, `ReceiptsWithheld`, `SubscriptionGaps`, `CorrelationLost` |
+| Calls and acknowledgements | `ExportErrors`, `RejectedSubmissions`, `RejectionAttributionUnknown` |
+
+Block and attestation contexts share the CL object counters. When joining
+the two kinds, retain each record's context ID. The queue limits allow 16
+pending block or envelope publications and 4,080 pending single votes.
+Unresolved publication observations expire after two slot durations.
 
 ## Docker and Kubernetes
 

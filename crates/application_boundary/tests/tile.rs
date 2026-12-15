@@ -11,7 +11,7 @@ use std::{
 use flux::{Timer, utils::directories::shmem_dir_queues_with_base};
 use flux::{spine::SpineAdapter, tile::Tile, timing::Nanos};
 use serde_json::{Value, json};
-use silver_application_boundary::ApplicationBoundaryTile;
+use silver_application_boundary::{ApplicationBoundaryTile, OtelEnvironment};
 use silver_beacon_api::HeadStatus;
 use silver_beacon_state_data::{BeaconStateOwner, SLOTS_PER_EPOCH, SpecConfig};
 #[cfg(feature = "metrics")]
@@ -20,11 +20,12 @@ use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockLookup, BlockSource, BlockStage,
     ClientVersion, ColumnOrigin, DataColumnsEvent, ELSyncStatus, EngineFcuReq, EngineGetPayloadReq,
     EnginePreparePayloadReq, EngineReq, EngineResp, Enr, ForkName, GossipTopic, HeadChange,
-    HeadRoots, Identify, IpBytes, Keypair, MessageId, P2pStreamId, PayloadResolution,
-    PayloadValidationStatus, PeerConnectionId, PeerEvent, ServedBlock, SilverSpine, StreamProtocol,
-    SyncUpdate, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer,
-    block_root_fulu,
+    HeadRoots, Identify, IngestionTime, IpBytes, Keypair, MessageId, P2pStreamId,
+    PayloadResolution, PayloadValidationStatus, PeerConnectionId, PeerEvent, PqMeasurement,
+    PqMeasurementCounters, ServedBlock, SilverSpine, StreamProtocol, SyncUpdate, TCache, TCacheId,
+    TCacheProducer, TCacheRead, TCacheTable, TProducer, block_root_fulu,
     column_util::block_root_from_sidecar,
+    measurement::{Membership, Subscription},
     routes,
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_COMMITMENT, DATA_COLUMN_SIDECAR_GLOAS_MIN,
@@ -34,7 +35,7 @@ use silver_common::{
     test_util::{ShmemDir, SynthBid, SynthBlock},
     typed,
 };
-use silver_config::EngineConfig;
+use silver_config::{Config, EngineConfig, Overrides};
 use silver_engine_api::test_el::{FCU_VALID_RESULT, FakeEl, write_jwt};
 use silver_httpcore::Bind;
 
@@ -140,6 +141,51 @@ fn whole_response(received: &[u8]) -> bool {
 
 fn no_el() -> EngineConfig {
     EngineConfig { unsafe_no_el: true, ..EngineConfig::default() }
+}
+
+#[test]
+fn subscription_snapshot_published_before_boundary_attach_is_retained() {
+    let base = ShmemDir::new().unwrap();
+    PqMeasurementCounters::init_with_base(base.path(), "silver").unwrap();
+    let mut spine = Box::new(SilverSpine::new_with_base_dir(base.path(), None));
+    let spec = SpecConfig::mainnet();
+    let mut tile = boundary_tile_with_spec(&Bind::parse("127.0.0.1:0"), no_el(), &spec).0;
+    let mut environment = OtelEnvironment::default();
+    environment.resource_attributes = "eth.node.id=test".into();
+    let config = Config::from_toml(
+        r#"[telemetry]
+events=["cl-attestation"]"#,
+        Overrides::default(),
+    )
+    .unwrap();
+    tile.export_telemetry(
+        &config,
+        &environment,
+        "abc123",
+        0,
+        &spec,
+        BeaconStateOwner::published_empty_test(0).reader(),
+    )
+    .unwrap();
+
+    let mut control = SpineAdapter::connect_tile(&Injector, &mut *spine);
+    control.produce(PqMeasurement::Subscription(Subscription {
+        digest: [1; 4],
+        sequence: 0,
+        operation: Membership::Snapshot,
+        subnets: 1,
+        observed: IngestionTime::now(),
+    }));
+
+    let mut adapter = SpineAdapter::connect_tile(&tile, &mut *spine);
+    tile.on_attach(&mut adapter);
+    let mut sequences = Vec::new();
+    adapter.consume(|m: PqMeasurement, _| {
+        if let PqMeasurement::Subscription(s) = m {
+            sequences.push(s.sequence);
+        }
+    });
+    assert_eq!(sequences, [0]);
 }
 
 #[test]

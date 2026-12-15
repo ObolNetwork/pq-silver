@@ -1,3 +1,4 @@
+mod observations;
 mod proposer;
 mod round;
 mod schedule;
@@ -58,6 +59,12 @@ impl Duties {
         }
     }
 
+    pub fn observe(&mut self, tx: silver_application_boundary::DutySender) {
+        if let Some(proposer) = &mut self.proposer {
+            proposer.observations = Some(observations::Observations::new(tx));
+        }
+    }
+
     pub fn key_loaded(&mut self, pubkey: XMSSPubkey) {
         self.validators.add(pubkey);
     }
@@ -75,7 +82,12 @@ impl Duties {
             }
             BeaconEvent::AttestationData { id, data } => self.sign_attestations(id, &data, signs),
             BeaconEvent::ProposerDuties { id, duties } => {
-                self.schedule.on_proposer_duties(id, &duties, &self.validators, slot)
+                if let Some((epoch, root, local)) =
+                    self.schedule.on_proposer_duties(id, &duties, &self.validators, slot) &&
+                    let Some(obs) = self.proposer.as_mut().and_then(|p| p.observations.as_mut())
+                {
+                    obs.discovered(epoch, root, local, slot);
+                }
             }
             BeaconEvent::ProducedBlock { id, block } => {
                 let Self { domains, validators, schedule, proposer, .. } = self;
@@ -468,7 +480,7 @@ mod tests {
         config::{ProposalConfig, SignerConfig},
     };
 
-    const SLOT: u64 = 65;
+    const SLOT: u64 = 2 * SLOTS_PER_EPOCH + 1;
     const FEE_RECIPIENT: [u8; 20] = [0xfe; 20];
     const PUBKEY_A: XMSSPubkey = [0xaa; size_of::<XMSSPubkey>()];
     const PUBKEY_B: XMSSPubkey = [0xbb; size_of::<XMSSPubkey>()];
@@ -506,6 +518,7 @@ mod tests {
         /// `SLOT`.
         fn attesters() -> Self {
             let config = Config {
+                telemetry: None,
                 spec: SpecConfig::mainnet(),
                 genesis_validators_root: GVR,
                 beacon_node: "http://localhost:5052".into(),
@@ -607,7 +620,10 @@ mod tests {
             self.duties.fetch_due_data(SLOT, &mut self.requests);
             let asked = self.sent();
             assert_eq!(asked.len(), 1);
-            assert_eq!(asked[0].1, "/eth/v1/validator/attestation_data?slot=65&committee_index=0");
+            assert_eq!(
+                asked[0].1,
+                format!("/eth/v1/validator/attestation_data?slot={SLOT}&committee_index=0")
+            );
             let data = AttestationData(leaked(json!({"data": data})));
             self.event(BeaconEvent::AttestationData { id: asked[0].0, data });
             self.signing()
@@ -671,7 +687,7 @@ mod tests {
     fn proposer_duties() -> Value {
         json!({"dependent_root": hex32(0xd0), "data": [
             {"pubkey": pubkey_hex(PUBKEY_A), "validator_index": "7", "slot": SLOT.to_string()},
-            {"pubkey": pubkey_hex([0xcc; size_of::<XMSSPubkey>()]), "validator_index": "100", "slot": "66"},
+            {"pubkey": pubkey_hex([0xcc; size_of::<XMSSPubkey>()]), "validator_index": "100", "slot": (SLOT + 1).to_string()},
         ]})
     }
 
@@ -903,10 +919,10 @@ mod tests {
         harness.duties.payload_attestations.due(SLOT);
         harness.duties.fetch_due_data(SLOT, &mut harness.requests);
         let fetch = harness.sent();
-        assert_eq!(fetch[0].1, "/eth/v1/validator/payload_attestation_data?slot=65");
+        assert_eq!(fetch[0].1, format!("/eth/v1/validator/payload_attestation_data?slot={SLOT}"));
         let data = json!({
             "beacon_block_root": hex32(0x11),
-            "slot": "65",
+            "slot": SLOT.to_string(),
             "payload_present": true,
             "blob_data_available": false,
         });
@@ -989,7 +1005,7 @@ mod tests {
         assert_eq!(publish[0].1, "/eth/v1/validator/proposer_preferences");
         let message = json!({
             "dependent_root": hex32(0xd0),
-            "proposal_slot": "65",
+            "proposal_slot": SLOT.to_string(),
             "validator_index": "7",
             "fee_recipient": format!("0x{}", "fe".repeat(20)),
             "target_gas_limit": "60000000",
@@ -1050,7 +1066,11 @@ mod tests {
         harness.proposal();
         harness.propose();
         let produce = harness.sent();
-        assert!(produce[0].1.starts_with("/eth/v4/validator/blocks/65?randao_reveal=0x7a7a"));
+        assert!(
+            produce[0]
+                .1
+                .starts_with(&format!("/eth/v4/validator/blocks/{SLOT}?randao_reveal=0x7a7a"))
+        );
         assert!(produce[0].1.ends_with("&include_payload=true"));
 
         let (contents, block_root, envelope) = produced(7);

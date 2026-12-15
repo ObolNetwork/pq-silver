@@ -12,9 +12,13 @@ use silver_beacon_state_data::{
 };
 #[cfg(feature = "ef_tests")]
 use silver_beacon_state_data::{BodyFork, ValidatorsView, pq::xmss_pubkey};
-use silver_common::ssz_view::{
-    AttesterSlashingPqView, BeaconBlockBodyPqView, ETH1_DATA_SIZE, Eth1DataView,
-    variable_list_items,
+use silver_common::{
+    IngestionTime,
+    measurement::{Verification, VerificationResult},
+    ssz_view::{
+        AttesterSlashingPqView, BeaconBlockBodyPqView, ETH1_DATA_SIZE, Eth1DataView,
+        variable_list_items,
+    },
 };
 #[cfg(feature = "ef_tests")]
 use silver_common::{
@@ -24,6 +28,7 @@ use silver_common::{
 };
 use silver_preset::EPOCHS_PER_ETH1_VOTING_PERIOD;
 
+use super::attestation::verify_counted_attestation;
 use crate::{
     error::{BlockError, Error, Result},
     merkle, pq_variant,
@@ -38,7 +43,7 @@ use crate::{
         process_execution_payload, process_execution_payload_bid, process_execution_requests,
         process_parent_execution_payload, process_payload_attestations, process_proposer_slashings,
         process_sync_aggregate, process_voluntary_exits, process_withdrawals_fulu,
-        process_withdrawals_gloas, upgrade_to_gloas, upgrade_to_heze, verify_attestation_pq,
+        process_withdrawals_gloas, upgrade_to_gloas, upgrade_to_heze,
         verify_execution_payload_bid_signature_pq, verify_indexed_attestation_pq,
         verify_proposer_slashing_signatures_pq,
     },
@@ -500,7 +505,7 @@ pub fn process_block_body(
     if let Some(sig_batch) = sig_batch {
         // Pass 1 is read-only: hand it the read-only sibling over the same fork.
         if input.fork == BlockFork::Pq {
-            verify_xmss_signatures_pq(&fork.read(), input, active)?;
+            verify_xmss_signatures_pq(&fork.read(), input, active, scratch.verification.as_mut())?;
         } else {
             sig_batch.clear();
             collect_sigs_block_body(cfg, &fork.read(), active, sig_batch, offsets, input)?;
@@ -703,6 +708,7 @@ fn verify_xmss_signatures_pq(
     rv: &StateView,
     input: &BlockInput<'_>,
     active: &mut Vec<u32>,
+    mut measured: Option<&mut Verification>,
 ) -> Result<()> {
     let offsets = &input.body;
     if let Some(section) = offsets.proposer_slashings() {
@@ -716,9 +722,24 @@ fn verify_xmss_signatures_pq(
             verify_indexed_attestation_pq(rv.imm, &rv.epoch, &rv.validators, indexed)?;
         }
     }
-    for att in variable_list_items(offsets.attestations().expect("validated PQ body")) {
-        verify_attestation_pq(rv, input.shuffling, att, active)?;
+    let votes = offsets.attestations().expect("validated PQ body");
+    let result = variable_list_items(votes).try_for_each(|att| {
+        let fresh = measured.as_deref_mut().map(|v| {
+            v.started.get_or_insert_with(IngestionTime::now);
+            &mut v.fresh
+        });
+        verify_counted_attestation(rv, input.shuffling, att, active, fresh)
+    });
+    if let Some(v) = measured {
+        v.closed = IngestionTime::now();
+        v.finished = v.started.map(|_| v.closed);
+        v.result = match result {
+            Ok(()) => VerificationResult::Valid,
+            Err(crate::error::AttestationError::BadSignature) => VerificationResult::Invalid,
+            Err(_) => VerificationResult::EarlyGate,
+        };
     }
+    result?;
     if let Some(bid) = offsets.signed_bid() {
         let current_epoch = input.header.slot / SLOTS_PER_EPOCH;
         verify_execution_payload_bid_signature_pq(

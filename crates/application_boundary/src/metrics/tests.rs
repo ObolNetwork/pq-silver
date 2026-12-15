@@ -266,3 +266,36 @@ fn stalled_client_is_removed_at_deadline() {
     endpoint.pump(&readiness);
     assert!(endpoint.clients.iter().all(Option::is_none));
 }
+
+#[test]
+fn validator_counters_are_visible_without_beacon_status() {
+    let base = ShmemDir::new().unwrap();
+    let counts = vec![1u64; names_for("pq_measurement", 0).0.len()];
+    fs::write(
+        base.path().join("counters-pq_measurement"),
+        counts.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut readiness = Readiness::new(SOCKETS);
+    let mut endpoint = MetricsEndpoint::bind(
+        ([127, 0, 0, 1], 0).into(),
+        base.path().to_owned(),
+        SlotClock::new(1_600_000_000, 12_000),
+        readiness.registry(),
+    )
+    .unwrap();
+    endpoint.discover_counters();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while endpoint.sources.snapshot.is_none() {
+        assert!(Instant::now() < deadline);
+        endpoint.pump(&readiness);
+    }
+    let response = scrape(endpoint.local_addr().unwrap());
+    while !response.is_finished() {
+        readiness.wait(Duration::from_millis(1));
+        endpoint.pump(&readiness);
+    }
+    let body = response.join().unwrap();
+    assert!(body.lines().any(|l| l.contains("GeneratedOrbitScheduled") && l.ends_with(" 1")));
+    assert!(!body.contains("beacon_head_slot"));
+}

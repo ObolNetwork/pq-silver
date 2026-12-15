@@ -7,6 +7,7 @@ use silver_beacon_state_data::{
     xmss::SignatureCheck,
 };
 use silver_common::{
+    IngestionTime,
     ssz_hash::hash_attestation_data,
     ssz_view::{
         AttestationPqView as Attestation, XMSS_PUBKEY_SIZE, bitvector_word, variable_list_items,
@@ -258,6 +259,36 @@ fn slashings_reduce_the_combined_budget_and_late_orbit_uses_its_own_cap() {
     }
     for slashed in [0, MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK] {
         let out = pack(&pool, &state, &shuffled, START, slashed);
+        // Exercise the measured pass without switching on the process-wide
+        // exporter. Neither cap may shrink the pre-selection snapshot.
+        let view = state.bs.read_view(state.state_id);
+        let shuffle = || EpochShuffling::with_committees_per_slot(&shuffled, 2);
+        let proposal = PqProposal {
+            view: &view,
+            shuffling: ShufflingRef { curr: shuffle(), prev: shuffle() },
+            slot: START,
+            parent_root: [0; 32],
+            builds_on_full_parent: false,
+        };
+        let now = IngestionTime::now();
+        let budget = MAX_ATTESTATION_SIGNATURES_PER_BLOCK - slashed;
+        let mut stats = Packing {
+            started: now,
+            cut: now,
+            finished: now,
+            eligible: None,
+            selected: Counts::default(),
+            slashing: slashed as u64,
+            limit: budget as u64,
+        };
+        let mut measured = Vec::new();
+        pool.pq.pack(proposal, budget, &mut measured, Some(&mut stats));
+        assert!(measured == out);
+        let eligible = stats.eligible.unwrap();
+        assert_eq!(eligible.orbit as usize, cap + 1);
+        assert_eq!(eligible.core as usize, 6 * per_slot - cap - 1);
+        assert_eq!(stats.selected.orbit as usize, cap);
+        assert_eq!(stats.selected.core as usize, budget - cap);
         let groups: Vec<_> = variable_list_items(&out).collect();
         let count = groups.iter().map(|att| Attestation::signature_count(att)).sum::<usize>();
         assert_eq!(count + slashed, MAX_ATTESTATION_SIGNATURES_PER_BLOCK);

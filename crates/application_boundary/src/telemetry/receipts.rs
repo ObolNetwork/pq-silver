@@ -39,20 +39,33 @@ pub(super) enum Observed {
     Withheld,
 }
 
-pub(super) struct Receipts {
+pub(super) struct Receipts<K = MessageId> {
+    window: u64,
+    capacity: usize,
     genesis: Nanos,
     slot_duration: Nanos,
-    entries: HashMap<MessageId, Entry>,
+    entries: HashMap<K, Entry>,
     /// Slots are nondecreasing, so expiries are too. A re-inserted key leaves
     /// a stale pair behind.
-    expiries: VecDeque<(u64, MessageId)>,
+    expiries: VecDeque<(u64, K)>,
     slot: u64,
     loss_until: Option<u64>,
 }
 
-impl Receipts {
+impl<K: Eq + std::hash::Hash + Copy> Receipts<K> {
     pub(super) fn new(genesis: Nanos, slot_duration: Nanos) -> Self {
+        Self::bounded(genesis, slot_duration, WINDOW_SLOTS, KEYS_MAX)
+    }
+
+    pub(super) fn bounded(
+        genesis: Nanos,
+        slot_duration: Nanos,
+        window: u64,
+        capacity: usize,
+    ) -> Self {
         Self {
+            window,
+            capacity,
             genesis,
             slot_duration,
             entries: HashMap::new(),
@@ -63,22 +76,21 @@ impl Receipts {
     }
 
     /// `receipt` names the receipt if this delivery is the first.
-    pub(super) fn observe(
-        &mut self,
-        message: MessageId,
-        at: IngestionTime,
-        receipt: u64,
-    ) -> Observed {
+    pub(super) fn observe(&mut self, message: K, at: IngestionTime, receipt: u64) -> Observed {
         // The wall clock may step back; the receiver timeline may not.
         let since_genesis = at.real().0.saturating_sub(self.genesis.0);
         self.slot = self.slot.max(since_genesis / self.slot_duration.0);
         self.retire();
 
-        let expires = self.slot + WINDOW_SLOTS;
+        let expires = self.slot + self.window;
         let suppressed = match self.entries.get(&message) {
             Some(Entry::Observed { .. }) => return Observed::Known,
+            // At most one queued expiry per key per receiver slot.
+            Some(Entry::Suppressed { expires: old }) if *old == expires => {
+                return Observed::Withheld
+            }
             Some(Entry::Suppressed { .. }) => true,
-            None if self.entries.len() >= KEYS_MAX => {
+            None if self.entries.len() >= self.capacity => {
                 self.loss_until = Some(self.loss_until.map_or(expires, |until| until.max(expires)));
                 return Observed::Lost;
             }
@@ -96,7 +108,7 @@ impl Receipts {
     }
 
     /// The receipt of `message`, and whether this is its first attempt.
-    pub(super) fn bind(&mut self, message: MessageId) -> Option<(u64, bool)> {
+    pub(super) fn bind(&mut self, message: K) -> Option<(u64, bool)> {
         let Some(Entry::Observed { receipt, bound, .. }) = self.entries.get_mut(&message) else {
             return None;
         };

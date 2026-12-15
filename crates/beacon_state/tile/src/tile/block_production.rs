@@ -14,9 +14,11 @@ use silver_beacon_state_data::{
 use silver_common::{
     BeaconApiResponse, BidPolicy, BuilderBid, BuilderBidsRequest, BuilderBidsResponse,
     EngineGetPayloadReq, EngineGetPayloadResp, EnginePreparePayloadReq, EnginePreparePayloadResp,
-    EngineReq, PayloadFrame, ProduceBlockFailure, ProducedBlock, ProducedEnvelope, RandaoReveal,
-    SidecarBidRequest, SidecarBidResponse, TCacheProducer, TCacheRead,
+    EngineReq, IngestionTime, PayloadFrame, PqMeasurement, ProduceBlockFailure, ProducedBlock,
+    ProducedEnvelope, RandaoReveal, SidecarBidRequest, SidecarBidResponse, TCacheProducer,
+    TCacheRead,
     block_contents::BLOCK_CONTENTS_FIXED,
+    measurement::{self, Packing, ProposalAttempt},
     routes,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
@@ -195,6 +197,7 @@ impl Operations<'static> {
 }
 
 pub(super) struct PackedOperations {
+    measurement: Option<Packing>,
     slashings: Selection,
     attestations: Vec<u8>,
     voluntary_exits: Vec<u8>,
@@ -207,6 +210,7 @@ pub(super) struct PackedOperations {
 impl Default for PackedOperations {
     fn default() -> Self {
         Self {
+            measurement: None,
             slashings: Selection::default(),
             attestations: Vec::new(),
             voluntary_exits: Vec::new(),
@@ -220,6 +224,7 @@ impl Default for PackedOperations {
 
 impl PackedOperations {
     fn clear(&mut self) {
+        self.measurement = None;
         self.slashings.clear();
         self.attestations.clear();
         self.voluntary_exits.clear();
@@ -277,7 +282,30 @@ struct BuiltBlock {
     execution_parent: Option<(B256, bool)>,
 }
 
+#[derive(Clone, Copy)]
+struct Construction {
+    id: u64,
+    slot: u64,
+    parent: B256,
+    proposer: u64,
+}
+
+impl Construction {
+    fn close(self, candidate: Option<B256>, packing: Option<Packing>, producers: &mut Producers) {
+        producers.produce(PqMeasurement::OrbitProposal(ProposalAttempt {
+            id: self.id,
+            slot: self.slot,
+            parent: self.parent,
+            proposer: self.proposer,
+            packing,
+            candidate,
+            closed: IngestionTime::now(),
+        }));
+    }
+}
+
 struct PendingGloas {
+    construction: Option<Construction>,
     request_id: u64,
     proposal: Proposal,
     bids: SidecarBid,
@@ -288,6 +316,7 @@ pub(super) struct BlockProduction {
     building: Option<BlockBuild>,
     pending: Vec<(u64, Proposal)>,
     pending_gloas: Vec<PendingGloas>,
+    constructing: Option<Construction>,
     built: Option<BuiltBlock>,
     submitted: SubmittedBody,
     local_payloads: LocalPayloads,
@@ -309,6 +338,7 @@ impl BlockProduction {
             building: None,
             pending: Vec::new(),
             pending_gloas: Vec::new(),
+            constructing: None,
             built: None,
             submitted: SubmittedBody::default(),
             local_payloads: LocalPayloads::default(),
@@ -356,6 +386,9 @@ impl BlockProduction {
                 .pending_gloas
                 .extract_if(.., |pending| !pending.proposal.builds_on(slot, parent_root))
             {
+                if let Some(c) = pending.construction {
+                    c.close(None, None, producers);
+                }
                 answer(producers, pending.request_id, Err(ProduceBlockFailure::PayloadUnavailable));
             }
             self.building = Some(BlockBuild {
@@ -425,6 +458,9 @@ impl BlockProduction {
         self.local_payloads.prune_before(slot);
         self.submitted.prune_before(slot);
         for pending in self.pending_gloas.extract_if(.., |pending| pending.proposal.slot < slot) {
+            if let Some(c) = pending.construction {
+                c.close(None, None, producers);
+            }
             answer(producers, pending.request_id, Err(ProduceBlockFailure::PayloadUnavailable));
         }
     }
@@ -612,9 +648,23 @@ impl BeaconStateTile {
             Ok(parent) => parent,
             Err(failure) => return answer(producers, request_id, Err(failure)),
         };
+        let construction =
+            (measurement::orbit() && self.spec.is_pq_at_slot(proposal.slot)).then(|| {
+                Construction {
+                    id: measurement::attempt_id(),
+                    slot: proposal.slot,
+                    parent: proposal.parent_root,
+                    proposer,
+                }
+            });
         let (branch, _) = match self.bid_branch(&proposal) {
             Ok(branch) => branch,
-            Err(failure) => return answer(producers, request_id, Err(failure)),
+            Err(failure) => {
+                if let Some(c) = construction {
+                    c.close(None, None, producers);
+                }
+                return answer(producers, request_id, Err(failure))
+            }
         };
         let deadline = Instant::now() + self.block_production.payload_timeout;
         let build = self.block_production.build(proposal.slot, proposal.parent_root, producers);
@@ -640,6 +690,7 @@ impl BeaconStateTile {
                 SidecarBid::NotAsked
             };
         self.block_production.pending_gloas.push(PendingGloas {
+            construction,
             request_id,
             proposal,
             bids,
@@ -896,12 +947,16 @@ impl BeaconStateTile {
                     branch == Ok((context.head_block_hash, context.full_parent))
                 })
             });
+            self.block_production.constructing = pending.construction;
             let block = self.produce_gloas_block(
                 pending.proposal,
                 bids,
                 local.map(|pin| pin.to_read().into_untyped()),
                 producers,
             );
+            if let Some(c) = self.block_production.constructing.take() {
+                c.close(None, None, producers);
+            }
             answer(producers, pending.request_id, block);
         }
         self.block_production.building = Some(build);
@@ -1013,7 +1068,7 @@ impl BeaconStateTile {
                 );
                 return;
             };
-            self.attestation_pool.pack_pq(
+            packed.measurement = self.attestation_pool.pack_pq(
                 PqProposal {
                     view: &pre_state,
                     shuffling,
@@ -1182,6 +1237,7 @@ impl BeaconStateTile {
         });
         let local = local.map(|(bid, _)| bid);
         let candidates = if local_wins { [local, external] } else { [external, local] };
+        let initial = self.block_production.constructing;
         for commitment in candidates.into_iter().flatten() {
             match self.build_committed(proposal, &commitment, producers) {
                 Ok(block) => return Ok(block),
@@ -1196,6 +1252,10 @@ impl BeaconStateTile {
         }
         silver_log::info!(slot = proposal.slot, "no bid or local payload built; returning empty");
         let empty = self.empty_commitment(&proposal, parent)?;
+        if self.block_production.constructing.is_none() {
+            self.block_production.constructing =
+                initial.map(|c| Construction { id: measurement::attempt_id(), ..c });
+        }
         self.build_committed(proposal, &empty, producers)
     }
 
@@ -1238,7 +1298,20 @@ impl BeaconStateTile {
     ) -> Result<ProducedBlock, ProduceBlockFailure> {
         let mut packed = mem::take(&mut self.block_production.packed);
         self.pack_operations(&proposal, builds_on_full_parent, &mut packed, producers);
-        let block = self.build_with_fallbacks(proposal, packed.operations(), build);
+        let mut build = build;
+        let initial = self.block_production.constructing.take();
+        let mut construction = initial;
+        let mut observation = packed.measurement.take();
+        let block = self.build_with_fallbacks(proposal, packed.operations(), |tile, operations| {
+            let attempt = construction
+                .take()
+                .or_else(|| initial.map(|c| Construction { id: measurement::attempt_id(), ..c }));
+            let result = build(tile, operations);
+            if let Some(c) = attempt {
+                c.close(result.as_ref().ok().map(|b| b.block_root), observation.take(), producers);
+            }
+            result
+        });
         self.block_production.packed = packed;
         block
     }

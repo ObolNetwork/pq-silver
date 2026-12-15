@@ -8,10 +8,13 @@ use silver_beacon_state_data::{
     B256, MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK, SLOTS_PER_EPOCH, Slot, StateReadView,
     TIMELY_SOURCE_FLAG, bls, pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ,
 };
-use silver_common::ssz_view::{
-    ATTESTATION_DATA_SIZE, ATTESTATION_PQ_FIXED, AttestationDataView, COMMITTEE_BITS_SIZE,
-    MAX_ATTESTATIONS_PQ, MAX_COMMITTEES_PER_SLOT_PQ, SINGLE_ATT_PQ_SIZE, SingleAttestationPqView,
-    XMSS_SIGNATURE_SIZE, XMSSPubkey, XMSSSignature,
+use silver_common::{
+    measurement::{Counts, Packing},
+    ssz_view::{
+        ATTESTATION_DATA_SIZE, ATTESTATION_PQ_FIXED, AttestationDataView, COMMITTEE_BITS_SIZE,
+        MAX_ATTESTATIONS_PQ, MAX_COMMITTEES_PER_SLOT_PQ, SINGLE_ATT_PQ_SIZE,
+        SingleAttestationPqView, XMSS_SIGNATURE_SIZE, XMSSPubkey, XMSSSignature,
+    },
 };
 use silver_preset::pq_variant::ATTESTING_SET_LIMIT;
 
@@ -109,13 +112,29 @@ impl PqVotes {
         proposal: PqProposal,
         mut signatures: usize,
         out: &mut Vec<u8>,
+        mut measured: Option<&mut Packing>,
     ) {
         out.clear();
+        if let Some(p) = &mut measured {
+            p.cut = silver_common::IngestionTime::now();
+            if signatures > 0 || self.groups.is_empty() {
+                p.eligible = Some(Counts::default());
+            }
+        }
         if signatures == 0 || self.groups.is_empty() {
             return;
         }
-        let mut groups: Vec<_> =
-            self.groups.iter().filter_map(|(root, group)| proposal.eligible(root, group)).collect();
+        let mut groups: Vec<_> = self
+            .groups
+            .iter()
+            .filter_map(|(root, group)| {
+                proposal.eligible(
+                    root,
+                    group,
+                    measured.as_deref_mut().and_then(|p| p.eligible.as_mut()),
+                )
+            })
+            .collect();
         groups.sort_unstable_by_key(|g| {
             (g.priority, Reverse(g.data.slot()), Reverse(g.votes.len()), g.order)
         });
@@ -131,6 +150,9 @@ impl PqVotes {
             group.votes.retain(|v| {
                 if signatures == 0 || (v.orbit && orbit == 0) {
                     return false;
+                }
+                if let Some(p) = &mut measured {
+                    p.selected.include(v.orbit);
                 }
                 signatures -= 1;
                 orbit -= usize::from(v.orbit);
@@ -194,7 +216,12 @@ impl PqProposal<'_> {
         vote.flags(root_at, self.slot, Some(u64::from(full))).ok().filter(|&flags| flags != 0)
     }
 
-    fn eligible<'a>(&'a self, root: &B256, group: &'a Group) -> Option<EligibleGroup<'a>> {
+    fn eligible<'a>(
+        &'a self,
+        root: &B256,
+        group: &'a Group,
+        mut eligible: Option<&mut Counts>,
+    ) -> Option<EligibleGroup<'a>> {
         let data = AttestationDataView::new(&group.data);
         let flags = self.flags(data)?;
         let target = data.target_epoch();
@@ -238,7 +265,11 @@ impl PqProposal<'_> {
             let Some(position) = committee.iter().position(|&index| index == vote.attester) else {
                 continue;
             };
-            votes.push(EligibleVote { vote, position, orbit: set.contains_orbit(vote.attester) });
+            let orbit = set.contains_orbit(vote.attester);
+            if let Some(count) = &mut eligible {
+                count.include(orbit);
+            }
+            votes.push(EligibleVote { vote, position, orbit });
         }
 
         let priority = if self.slot - data.slot() == 1 {

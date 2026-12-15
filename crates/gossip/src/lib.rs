@@ -29,5 +29,6 @@ pub enum GossipHandlerEvent {
     PartialMetadata(PartialMetadataReceived),
     PeerEvent(PeerEvent),
     NewGossip(NewGossipMsg),
+    VoteReceived(silver_common::measurement::Vote),
     SendGossip(GossipMsgOut),
 }

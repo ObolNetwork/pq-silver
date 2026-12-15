@@ -20,6 +20,7 @@ use silver_common::{
     IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, MessageId,
     NewGossipMsg, PayloadValidationStatus, PeerEvent, Pending, PqMeasurement, SignedBlockLayout,
     SyncNeed, TCacheRead, VerdictStanding, compute_subnet_for_attestation, hex32,
+    measurement::{self, AttemptTrace, StageOwner, StageResult},
     metrics::timed,
     routes::{BeaconState, BlockPin, ControlSlot, EnvelopePin, PayloadCaches, PersistCaches},
     ssz_view::{
@@ -2212,7 +2213,7 @@ impl BeaconStateTile {
         } else if valid {
             self.release_el_verified_envelope(block_root, envelope, producers);
         } else {
-            self.settle_judged_payload(block_root, producers);
+            self.settle_judged_payload(block_root, None, producers);
         }
     }
 
@@ -2258,16 +2259,43 @@ impl BeaconStateTile {
     ) {
         let Pending { read, meta } = envelope;
         let source = meta.arrival.source();
+        // This is a post-EL gate, including the no-blob decision. Bootstrap
+        // and finalized sync can bypass the resolver entirely.
+        let owner = if ClObjectKind::measuring() {
+            let at = IngestionTime::now();
+            let owner = read
+                .buffer()
+                .ok()
+                .and_then(|(ssz, _)| envelope_object(ssz))
+                .map(|object| StageOwner { object, attempt: meta.trace });
+            if block_root != self.bootstrap_root &&
+                self.da_required() &&
+                let Some(owner) = owner
+            {
+                producers.produce(owner.at(StageResult::Available, at));
+            }
+            owner
+        } else {
+            None
+        };
         Self::emit_envelope_available(&read, source, meta.slot, block_root, true, producers);
-        self.settle_judged_payload(block_root, producers);
+        self.settle_judged_payload(block_root, owner, producers);
     }
 
     /// The spec stores a payload only once the EL has verified it, SYNCING and
     /// ACCEPTED optimistically, so it counts as verified from here on. One that
     /// failed execution is verified too: it is judged, so its copies and votes
     /// meet that verdict instead of fetching it again.
-    fn settle_judged_payload(&mut self, block_root: B256, producers: &mut Producers) {
+    fn settle_judged_payload(
+        &mut self,
+        block_root: B256,
+        owner: Option<StageOwner>,
+        producers: &mut Producers,
+    ) {
         self.fork_choice.mark_payload_verified(&block_root);
+        if let Some(owner) = owner {
+            producers.produce(owner.at(StageResult::Imported, IngestionTime::now()));
+        }
         debug_assert!(self.met(BlockBlocker::ParentPayloadVerified(block_root)));
         self.replay_blocked(BlockBlocker::ParentPayloadVerified(block_root), producers);
         self.recompute_head(|event| producers.produce(event));
@@ -2379,8 +2407,12 @@ impl BeaconStateTile {
             acquired.try_to_read::<PayloadCaches>().expect("disk envelopes bypass the engine");
         let verdict = EnvelopeBlocker::Verdict(block_root);
         debug_assert!(!self.envelope_met(verdict));
-        let meta =
-            EnvelopeMeta { verdict_owed: None, slot, arrival: EnvelopeArrival::Network(source) };
+        let meta = EnvelopeMeta {
+            trace: self.pending_envelopes.processing,
+            verdict_owed: None,
+            slot,
+            arrival: EnvelopeArrival::Network(source),
+        };
         if !self.pending_envelopes.park(verdict, Pending { read: acquired, meta }) {
             self.pending_envelopes.request(block_root, slot, producers);
             return Feedback::Ignore;
@@ -2389,6 +2421,10 @@ impl BeaconStateTile {
         self.payload_execution_requests.insert(block_root, stf::envelope_execution_requests(ssz));
         producers.produce(SyncNeed::envelope_arrived(block_root, slot));
         producers.produce(EngineReq::NewPayloadEnvelope(EngineNewPayloadEnvelopeReq {
+            measurement: ClObjectKind::measuring()
+                .then(|| envelope_object(ssz))
+                .flatten()
+                .map(|object| StageOwner { object, attempt: self.pending_envelopes.processing }),
             data,
             block_root,
             block_source: source,
@@ -2459,8 +2495,12 @@ impl BeaconStateTile {
             }
         }
 
-        let meta =
-            EnvelopeMeta { verdict_owed: None, slot, arrival: EnvelopeArrival::Network(source) };
+        let meta = EnvelopeMeta {
+            trace: self.pending_envelopes.processing,
+            verdict_owed: None,
+            slot,
+            arrival: EnvelopeArrival::Network(source),
+        };
         let pending = Pending { read: acquired, meta };
         self.pending_envelopes.park(EnvelopeBlocker::BlockImported(block_root), pending);
         Feedback::AwaitBlock(block_root)
@@ -2504,8 +2544,10 @@ impl BeaconStateTile {
         }
         let envelope = stf::envelope_layout(ssz)?.envelope_message(ssz)?;
         let slot = ExecutionPayloadView::slot_number(Envelope::payload(envelope));
-        let pending =
-            Pending { read: acquired, meta: EnvelopeMeta { verdict_owed: None, slot, arrival } };
+        let pending = Pending {
+            read: acquired,
+            meta: EnvelopeMeta { trace: None, verdict_owed: None, slot, arrival },
+        };
         self.pending_envelopes
             .park(EnvelopeBlocker::BlockImported(block_root), pending)
             .then_some(slot)
@@ -2528,7 +2570,21 @@ impl BeaconStateTile {
                 return self.apply_disk_envelope(read.clone(), |event| producers.produce(event));
             }
             EnvelopeArrival::Network(source) => {
-                self.handle_execution_payload_envelope(read.clone(), ssz, source, producers)
+                let retry = meta.trace.map(|trace| {
+                    (ClObjectKind::ExecutionPayloadEnvelope, IngestionTime::now(), AttemptTrace {
+                        id: measurement::attempt_id(),
+                        submitted: None,
+                        ..trace
+                    })
+                });
+                self.pending_envelopes.processing = retry.map(|(_, _, t)| t);
+                let feedback =
+                    self.handle_execution_payload_envelope(read.clone(), ssz, source, producers);
+                self.pending_envelopes.processing = None;
+                if let Some(retry) = retry {
+                    self.measure_attempt(retry, None, ssz, &feedback, producers);
+                }
+                feedback
             }
         };
         if let Some(local) = meta.verdict_owed {
@@ -2954,7 +3010,7 @@ impl BeaconStateTile {
             return true;
         };
         if self.precheck_pq_gossip(m.topic, data).is_ok() {
-            self.handle_pinned_gossip(slashing.pin, m, false, producers);
+            self.handle_pinned_gossip(slashing.pin, m, false, None, producers);
         }
         true
     }
@@ -3086,7 +3142,13 @@ impl BeaconStateTile {
             return self.reader.acquire(Read::<ControlSlot>::produced(read)).is_live();
         }
         let acquired = self.reader.acquire_in::<PersistCaches>(read);
-        self.handle_pinned_gossip(acquired, m, pre_verified, producers)
+        self.handle_pinned_gossip(
+            acquired,
+            m,
+            pre_verified,
+            Some(producers.timestamp().ingestion_t),
+            producers,
+        )
     }
 
     pub(super) fn handle_pinned_gossip(
@@ -3094,11 +3156,24 @@ impl BeaconStateTile {
         acquired: BlockPin,
         m: NewGossipMsg,
         pre_verified: bool,
+        submitted: Option<IngestionTime>,
         producers: &mut Producers,
     ) -> bool {
         let Some(data) = acquired.buffer().ok().map(|(d, _)| d) else { return false };
         let pre_verified = pre_verified || m.is_api_verified();
-        let measured = ClObjectKind::measured(m.topic).map(|kind| (kind, IngestionTime::now()));
+        let mut measured = ClObjectKind::measured(m.topic).map(|kind| {
+            (kind, IngestionTime::now(), AttemptTrace {
+                decision: None,
+                id: measurement::attempt_id(),
+                submitted,
+                message: m.msg_hash,
+                digest: m.domain.digest(),
+                local: m.stream_id == LOCAL_GOSSIP_STREAM_ID,
+            })
+        });
+        if let Some((ClObjectKind::ExecutionPayloadEnvelope, _, trace)) = measured {
+            self.pending_envelopes.processing = Some(trace);
+        }
         let mut relayed_at = None;
 
         let source = if m.stream_id == LOCAL_GOSSIP_STREAM_ID {
@@ -3111,7 +3186,16 @@ impl BeaconStateTile {
                 self.handle_pq_gossip(&m, &acquired, data, producers)
             }
             GossipTopic::BeaconBlock if self.sync_target.is_syncing() => {
-                match self.admit_block(data, source, pre_verified) {
+                let verdict = self.admit_block(data, source, pre_verified);
+                if let Some(measured) = measured {
+                    let feedback = match &verdict {
+                        Ok(_) => Feedback::Accept,
+                        Err(err) => err.feedback(),
+                    };
+                    let relay = verdict.is_ok().then(IngestionTime::now);
+                    self.measure_attempt(measured, relay, data, &feedback, producers);
+                }
+                match verdict {
                     Ok(parsed) => Self::relay_gossip(&m, Some(parsed.block_root), producers),
                     Err(err) => match self.block_gossip_verdict(&m, err.feedback()) {
                         Feedback::Reject { reason, .. } => {
@@ -3125,20 +3209,25 @@ impl BeaconStateTile {
             GossipTopic::BeaconBlock => {
                 let relay_once_parsed = m.validation == BroadcastValidation::Gossip;
                 let mut relayed = false;
-                let feedback = self.apply_block(
+                let mut trace = measured.map(|(_, _, trace)| trace);
+                let feedback = self.apply_traced_block(
                     data,
                     &acquired,
                     source,
                     pre_verified,
+                    &mut trace,
                     producers,
                     |block_root, p| {
                         if relay_once_parsed {
+                            relayed_at = measured.map(|_| IngestionTime::now());
                             Self::relay_gossip(&m, Some(block_root), p);
                             relayed = true;
-                            relayed_at = measured.map(|_| IngestionTime::now());
                         }
                     },
                 );
+                if let Some((_, _, t)) = &mut measured {
+                    t.decision = trace.and_then(|t| t.decision);
+                }
                 if !relayed && m.stream_id == LOCAL_GOSSIP_STREAM_ID {
                     self.relay_once_applied(&m, data, feedback, producers);
                 }
@@ -3172,7 +3261,8 @@ impl BeaconStateTile {
             _ => return true,
         };
         if let Some(measured) = measured {
-            self.measure_attempt(measured, relayed_at, &m, data, &feedback, producers);
+            self.pending_envelopes.processing = None;
+            self.measure_attempt(measured, relayed_at, data, &feedback, producers);
         }
         let feedback = if m.topic == GossipTopic::BeaconBlock {
             self.block_gossip_verdict(&m, feedback)
@@ -3216,14 +3306,13 @@ impl BeaconStateTile {
 
     fn measure_attempt(
         &self,
-        (kind, started): (ClObjectKind, IngestionTime),
+        (kind, started, trace): (ClObjectKind, IngestionTime, AttemptTrace),
         relayed: Option<IngestionTime>,
-        m: &NewGossipMsg,
         data: &[u8],
         feedback: &Feedback,
         producers: &mut Producers,
     ) {
-        let finished = IngestionTime::now();
+        let finished = trace.decision.unwrap_or_else(IngestionTime::now);
         let outcome = match feedback {
             Feedback::Accept | Feedback::BlockImported(_) | Feedback::AwaitData(_) => {
                 ClOutcome::Accepted
@@ -3259,10 +3348,12 @@ impl BeaconStateTile {
             ClObjectKind::ExecutionPayloadEnvelope => envelope_object(data),
         };
         producers.produce(PqMeasurement::Object(ClAttempt {
+            id: trace.id,
+            submitted: trace.submitted,
             kind,
-            message: m.msg_hash,
-            fork_digest: m.domain.digest(),
-            local: m.stream_id == LOCAL_GOSSIP_STREAM_ID,
+            message: trace.message,
+            fork_digest: trace.digest,
+            local: trace.local,
             started,
             finished,
             relayed,

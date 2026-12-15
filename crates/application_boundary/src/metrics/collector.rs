@@ -244,6 +244,10 @@ impl Collector {
     /// per epoch and only new sources are opened.
     pub fn on_status(&mut self, ssz: &[u8; STATUS_V2_SIZE], wall_slot: u64) {
         self.head_slot = Some(StatusView::head_slot(ssz));
+        self.discover(wall_slot);
+    }
+
+    pub(super) fn discover(&mut self, wall_slot: u64) {
         let epoch = wall_slot / SLOTS_PER_EPOCH;
         if self.scanned_epoch != Some(epoch) && self.entries.is_none() {
             self.scanned_epoch = Some(epoch);

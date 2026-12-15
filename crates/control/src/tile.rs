@@ -11,14 +11,14 @@ use flux::{
 };
 use silver_chain_spec::SpecConfig;
 use silver_common::{
-    BeaconApiRequest, BeaconStateEvent, BroadcastValidation, DataColumnsEvent, Error, GossipDomain,
-    GossipTopic, IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, Nanos, P2pSend,
-    PeerControl, PeerEvent, PeerStats, PqMeasurement, RpcInbound, RpcOutbound, RpcRequest,
+    BeaconApiRequest, BeaconStateEvent, BroadcastValidation, ClObjectKind, DataColumnsEvent, Error,
+    GossipDomain, GossipTopic, IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, Nanos,
+    P2pSend, PeerControl, PeerEvent, PeerStats, PqMeasurement, RpcInbound, RpcOutbound, RpcRequest,
     RpcRequestOutbound, RpcResponse, RpcResponseInbound, SLOTS_PER_EPOCH, SilverSpine,
     SilverSpineProducers, SlotSubnets, SyncNeed, SyncUpdate, TCacheError, TCacheProducer,
     TCacheRead, TCacheTable, TILE_IDLE_WAIT, TProducer,
     cell_store::{CellStoreConfig, CellStoreEvent, PartialColumnsMode, StoreError},
-    routes,
+    measurement, routes,
     ssz_view::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, METADATA_SIZE,
         PayloadAttestationDataView, PayloadAttestationMessagePqView, PayloadAttestationMessageView,
@@ -722,6 +722,14 @@ impl Tile<SilverSpine> for Controller {
         let now = Instant::now();
         self.advance_gossip_domains(now, &mut adapter.producers);
         self.refresh_announced_subscriptions();
+        if measurement::votes() &&
+            let Some(schedule) = &self.gossip_schedule
+        {
+            let epoch = schedule.ticker.current_slot() / silver_common::SLOTS_PER_EPOCH;
+            self.peer_manager.observe_subscriptions(epoch, |sub| {
+                adapter.produce(PqMeasurement::Subscription(sub))
+            });
+        }
         self.reader.free();
 
         if let Some(ingress) = &mut self.cell_ingress {
@@ -912,16 +920,12 @@ impl Tile<SilverSpine> for Controller {
             }
             let partial_serving = serving_column.is_some();
             let local_publication = match event {
-                PeerEvent::SendGossip {
-                    originator_stream_id,
-                    topic:
-                        topic @ (GossipTopic::BeaconAggregateAndProof |
-                        GossipTopic::BeaconBlock |
-                        GossipTopic::ExecutionPayload),
-                    domain,
-                    msg_hash,
-                    ..
-                } if originator_stream_id == LOCAL_GOSSIP_STREAM_ID => {
+                PeerEvent::SendGossip { originator_stream_id, topic, domain, msg_hash, .. }
+                    if originator_stream_id == LOCAL_GOSSIP_STREAM_ID &&
+                        (ClObjectKind::measured(topic).is_some() ||
+                            (measurement::votes() &&
+                                matches!(topic, GossipTopic::BeaconAttestation(_)))) =>
+                {
                     Some((topic, msg_hash, domain.digest(), IngestionTime::now()))
                 }
                 _ => None,
@@ -1128,9 +1132,16 @@ impl Tile<SilverSpine> for Controller {
                         },
                     );
                 }
+                GossipHandlerEvent::VoteReceived(vote) => {
+                    adapter.produce(PqMeasurement::Vote(vote))
+                }
                 GossipHandlerEvent::NewGossip(new_gossip_msg) => {
                     if let Some(received) = PqMeasurement::received(&new_gossip_msg) {
                         adapter.produce(received);
+                    }
+                    // Flux carries the paired source clock through to the worker.
+                    if ClObjectKind::measured(new_gossip_msg.topic).is_some() {
+                        adapter.set_ingestion_time(IngestionTime::now());
                     }
                     adapter.produce(new_gossip_msg)
                 }

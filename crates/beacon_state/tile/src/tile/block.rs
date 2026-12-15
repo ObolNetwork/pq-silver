@@ -12,6 +12,7 @@ use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, ClObject, ClObjectKind, EngineFcuReq,
     EngineNewPayloadReq, EngineReq, PqMeasurement, SignedBlockLayout, StfGate, StfStamp, SyncNeed,
     SyncUpdate, TCacheRead, hex32,
+    measurement::{self, AttemptTrace, StageOwner, StageResult, Verification, VerificationResult},
     routes::{BlockPin, BlockRead, EnvelopePin, PayloadCaches, StorageDelivery},
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{self, SignedBeaconBlockPqView, SignedBeaconBlockView},
@@ -38,6 +39,7 @@ pub(super) fn lookahead_proposer(rv: &StateView<'_>, block_slot: Slot) -> Option
 }
 
 pub(super) struct ParsedBlock {
+    pub(super) trace: Option<AttemptTrace>,
     pub(super) layout: SignedBlockLayout,
     pub(super) header: BeaconBlockHeader,
     pub(super) block_root: B256,
@@ -164,9 +166,6 @@ impl BeaconStateTile {
         }
     }
 
-    /// The timer spans the post-publication work too, so it is not the
-    /// tick-to-attestable latency.
-    #[timed]
     pub(super) fn apply_block(
         &mut self,
         data: &[u8],
@@ -174,7 +173,24 @@ impl BeaconStateTile {
         source: BlockSource,
         pre_verified: bool,
         producers: &mut Producers,
-        mut send_gossip: impl FnMut(B256, &mut Producers),
+        send_gossip: impl FnMut(B256, &mut Producers),
+    ) -> Feedback {
+        self.apply_traced_block(data, ssz, source, pre_verified, &mut None, producers, send_gossip)
+    }
+
+    /// The timer spans the post-publication work too, so it is not the
+    /// tick-to-attestable latency.
+    #[timed]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_traced_block(
+        &mut self,
+        data: &[u8],
+        ssz: &BlockPin,
+        source: BlockSource,
+        pre_verified: bool,
+        trace: &mut Option<AttemptTrace>,
+        producers: &mut Producers,
+        send_gossip: impl FnMut(B256, &mut Producers),
     ) -> Feedback {
         let layout = match self.block_layout(data) {
             Ok(layout) => layout,
@@ -185,9 +201,72 @@ impl BeaconStateTile {
         };
 
         let slot = layout.slot(data);
+        let enclosing = self.stf_scratch.verification.take();
+        let cl_attempt = trace.map(|t| t.id);
+        if layout == SignedBlockLayout::Pq && measurement::orbit() {
+            self.stf_scratch.verification = Some(Verification {
+                id: measurement::attempt_id(),
+                cl_attempt,
+                slot,
+                root: None,
+                input: None,
+                fresh: 0,
+                started: None,
+                finished: None,
+                result: VerificationResult::EarlyGate,
+                closed: IngestionTime::now(),
+            });
+        }
+        let feedback = self.apply_decoded_block(
+            data,
+            ssz,
+            source,
+            pre_verified,
+            producers,
+            send_gossip,
+            slot,
+            trace,
+        );
+        if let Some(mut v) = self.stf_scratch.verification.take() {
+            if v.started.is_none() && matches!(v.result, VerificationResult::EarlyGate) {
+                v.closed = IngestionTime::now();
+                match feedback {
+                    Feedback::RequestParent { block_root, .. } |
+                    Feedback::AwaitParentPayload { block_root, .. } |
+                    Feedback::AwaitData(block_root) => {
+                        v.root = Some(block_root);
+                        v.result = VerificationResult::Deferred;
+                    }
+                    Feedback::Reject { block_root, .. } => v.root = v.root.or(block_root),
+                    Feedback::BlockKnown(root) => v.root = Some(root),
+                    _ => {}
+                }
+            }
+            producers.produce(PqMeasurement::OrbitVerification(v));
+        }
+        self.stf_scratch.verification = enclosing;
+        feedback
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_decoded_block(
+        &mut self,
+        data: &[u8],
+        ssz: &BlockPin,
+        source: BlockSource,
+        pre_verified: bool,
+        producers: &mut Producers,
+        mut send_gossip: impl FnMut(B256, &mut Producers),
+        slot: Slot,
+        trace: &mut Option<AttemptTrace>,
+    ) -> Feedback {
         let validated_at;
         let parsed = match self.admit_block(data, source, pre_verified) {
-            Ok(parsed) => {
+            Ok(mut parsed) => {
+                parsed.trace = *trace;
+                if let Some(v) = &mut self.stf_scratch.verification {
+                    v.root = Some(parsed.block_root);
+                }
                 validated_at = Nanos::now();
                 send_gossip(parsed.block_root, producers);
                 parsed
@@ -250,7 +329,7 @@ impl BeaconStateTile {
         }
 
         let block_root = parsed.block_root;
-        let f = match self.apply_and_import(parsed, data, gate, producers) {
+        let f = match self.apply_and_import(parsed, data, gate, trace, producers) {
             Ok(StfDone { at, gate: StfGate::Data }) => {
                 let stf = Some(StfStamp { validated_at, applied_at: at, gate: StfGate::Data });
                 let stage = BlockStage::AwaitData;
@@ -538,9 +617,14 @@ impl BeaconStateTile {
         parsed: ParsedBlock,
         data: &[u8],
         gate: ImportGate,
+        trace: &mut Option<AttemptTrace>,
         producers: &mut Producers,
     ) -> Result<StfDone, Feedback> {
-        let (applied, done) = self.apply_or_reject(&parsed, data)?;
+        let result = self.apply_or_reject(&parsed, data);
+        if let Some(t) = trace {
+            t.decision = Some(IngestionTime::now());
+        }
+        let (applied, done) = result?;
         match gate {
             ImportGate::Now => {
                 self.import_measured(parsed, applied, data, producers);
@@ -719,9 +803,10 @@ impl BeaconStateTile {
             index: parsed.header.proposer_index,
             execution_block_hash: None,
         };
+        let attempt = parsed.trace;
         let imported = self.import_block(parsed, applied, data, |event| producers.produce(event));
         if let Some(at) = imported {
-            producers.produce(PqMeasurement::BlockImported { object, at });
+            producers.produce(StageOwner { object, attempt }.at(StageResult::Imported, at));
         }
     }
 
@@ -852,7 +937,7 @@ impl BeaconStateTile {
     }
 
     pub(super) fn decode_body<'a>(
-        &self,
+        &mut self,
         layout: SignedBlockLayout,
         data: &'a [u8],
     ) -> Result<BodyOffsets<'a>, PrecheckError> {
@@ -860,11 +945,23 @@ impl BeaconStateTile {
         let body = layout.body(data);
         let body_fork = self.spec.body_fork_at_slot(block_slot);
         if !body_fork.check_canonical(body) {
+            // No decoded block reached signature processing.
+            self.stf_scratch.verification = None;
             return Err(PrecheckError::NonCanonicalBody { block_slot, body_len: body.len() });
         }
 
-        BodyOffsets::validated(body, body_fork)
-            .map_err(|kind| PrecheckError::BodyOverLimits { block_slot, kind })
+        let invalid = |kind| PrecheckError::BodyOverLimits { block_slot, kind };
+        let offsets = BodyOffsets::new(body, body_fork).map_err(invalid)?;
+        if body_fork == BodyFork::Pq &&
+            let Some(v) = &mut self.stf_scratch.verification
+        {
+            // Reuse the consensus budget pass, even when the produced-state
+            // cache later bypasses the entire signature phase.
+            v.input = Some(offsets.validate_pq().map_err(invalid)? as u64);
+        } else {
+            offsets.validate().map_err(invalid)?;
+        }
+        Ok(offsets)
     }
 
     fn precheck_block(&mut self, data: &[u8]) -> Result<ParsedBlock, PrecheckError> {
@@ -891,6 +988,9 @@ impl BeaconStateTile {
         };
 
         let block_root = hash_tree_root_block_header(&block_header);
+        if let Some(v) = &mut self.stf_scratch.verification {
+            v.root = Some(block_root);
+        }
         if self.fork_choice.find_node_idx(&block_root).is_some() {
             return Err(PrecheckError::BlockKnown { block_root });
         }
@@ -995,6 +1095,7 @@ impl BeaconStateTile {
         let has_data_columns = layout != SignedBlockLayout::Pq && offsets.has_blob_commitments();
 
         Ok(ParsedBlock {
+            trace: None,
             layout,
             header: block_header,
             block_root,

@@ -319,6 +319,16 @@ pub fn verify_attestation_pq(
     att: &[u8],
     indices: &mut Vec<u32>,
 ) -> Result<(), AttestationError> {
+    verify_counted_attestation(rv, shuffling, att, indices, None)
+}
+
+pub(super) fn verify_counted_attestation(
+    rv: &StateView,
+    shuffling: &ShufflingRef<'_>,
+    att: &[u8],
+    indices: &mut Vec<u32>,
+    fresh: Option<&mut u64>,
+) -> Result<(), AttestationError> {
     if !AttestationPqView::check_canonical(att) {
         return Err(AttestationError::Malformed { len: att.len() });
     }
@@ -332,6 +342,7 @@ pub fn verify_attestation_pq(
         data,
         indices.iter().copied().map(u64::from),
         AttestationPqView::signatures(att),
+        fresh,
     ) {
         return Err(AttestationError::BadSignature);
     }
@@ -347,6 +358,7 @@ pub(super) fn verify_attesters_pq(
     data: AttestationDataView,
     indices: impl ExactSizeIterator<Item = u64>,
     signatures: &[XMSSSignature],
+    mut fresh: Option<&mut u64>,
 ) -> bool {
     if signatures.is_empty() || indices.len() != signatures.len() {
         return false;
@@ -368,6 +380,9 @@ pub(super) fn verify_attesters_pq(
     let mut valid = [false; LANES];
     while checks.len() != 0 {
         let batch = &mut valid[..checks.len().min(LANES)];
+        if let Some(count) = fresh.as_deref_mut() {
+            *count += batch.len() as u64;
+        }
         SignatureCheck::verify_batch(checks.by_ref().take(batch.len()), batch);
         if batch.contains(&false) {
             return false;

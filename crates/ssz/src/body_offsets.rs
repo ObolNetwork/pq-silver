@@ -461,17 +461,22 @@ impl<'a> BodyOffsets<'a> {
         })
     }
 
+    /// Validate a PQ body and return its ordinary attestation signature count.
+    pub fn validate_pq(&self) -> Result<usize, BlockBodyError> {
+        let body = self.serialized.expect("a PQ body is parsed whole");
+        if !BeaconBlockBodyPqView::check_canonical(body) {
+            return Err(BlockBodyError::NotCanonical { fork: self.fork, len: body.len() });
+        }
+        BeaconBlockBodyPqView::checked_signature_positions(body)
+    }
+
     /// Offset-table (in-bounds + monotone) and operation-count validation. The
     /// structural and shared-cap checks run for every pre-PQ fork; Gloas
     /// additionally caps payload attestations. A PQ body is checked whole,
     /// including the layout of its operations.
     pub fn validate(&self) -> Result<(), BlockBodyError> {
         if self.fork == BodyFork::Pq {
-            let body = self.serialized.expect("a PQ body is parsed whole");
-            if !BeaconBlockBodyPqView::check_canonical(body) {
-                return Err(BlockBodyError::NotCanonical { fork: self.fork, len: body.len() });
-            }
-            return BeaconBlockBodyPqView::check_operation_limits(body);
+            return self.validate_pq().map(drop);
         }
 
         let body_len = self.len;

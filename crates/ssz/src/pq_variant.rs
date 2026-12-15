@@ -92,17 +92,25 @@ impl BeaconBlockBodyPqView {
         Self::check_signature_counts(body).is_ok()
     }
 
-    pub(crate) fn check_signature_counts(body: &[u8]) -> Result<(), BlockBodyError> {
+    pub(crate) fn check_signature_counts(body: &[u8]) -> Result<usize, BlockBodyError> {
         let slashings = variable_list_items(Self::attester_slashings(body))
             .map(AttesterSlashingPqView::signature_count)
             .sum::<usize>();
         OperationKind::AttesterSlashingSignatures
             .check_count(slashings, MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK)?;
-        let votes = variable_list_items(Self::attestations(body))
-            .map(AttestationPqView::signature_count)
-            .sum::<usize>();
+        // On invalid input the signature list can disagree with the participation bits.
+        // Only the latter determine the consensus budget.
+        let (votes, positions) = variable_list_items(Self::attestations(body))
+            .map(|vote| {
+                (
+                    AttestationPqView::signature_count(vote),
+                    AttestationPqView::signatures(vote).len(),
+                )
+            })
+            .fold((0, 0), |(v, p), (bits, signatures)| (v + bits, p + signatures));
         OperationKind::AttestationSignatures
-            .check_count(slashings + votes, MAX_ATTESTATION_SIGNATURES_PER_BLOCK)
+            .check_count(slashings + votes, MAX_ATTESTATION_SIGNATURES_PER_BLOCK)?;
+        Ok(positions)
     }
 
     pub(crate) fn hash_with_tail(_body: &[u8], common: [B256; 7]) -> B256 {

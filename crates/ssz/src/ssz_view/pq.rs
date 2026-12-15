@@ -205,6 +205,10 @@ impl BeaconBlockBodyPqView {
     /// Spec `verify_block_body_operation_limits`, `has_valid_signature_counts`
     /// and `verify_execution_requests_limits` on the parent requests.
     pub fn check_operation_limits(body: &[u8]) -> Result<(), BlockBodyError> {
+        Self::checked_signature_positions(body).map(drop)
+    }
+
+    pub fn checked_signature_positions(body: &[u8]) -> Result<usize, BlockBodyError> {
         debug_assert!(Self::check_canonical(body));
         OperationKind::ProposerSlashings.check_count(
             Self::proposer_slashings(body).len() / PROPOSER_SLASHING_PQ_SIZE,
@@ -216,9 +220,9 @@ impl BeaconBlockBodyPqView {
         )?;
         OperationKind::Attestations
             .check_count(variable_list_len(Self::attestations(body)), MAX_ATTESTATIONS_PQ)?;
-        Self::check_signature_counts(body)?;
+        let positions = Self::check_signature_counts(body)?;
         ExecutionRequestsPqView::check_counts(Self::parent_execution_requests(body))?;
-        Ok(())
+        Ok(positions)
     }
 }
 

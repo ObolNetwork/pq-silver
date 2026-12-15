@@ -30,6 +30,7 @@ pub(crate) mod mesh;
 mod partial;
 pub(crate) mod peers;
 pub(crate) mod promises;
+mod subscription_history;
 pub use partial::PartialPeer;
 mod peer_slots;
 mod pending_announcements;
@@ -99,6 +100,7 @@ pub struct PeerManager {
     our_topics: Vec<GossipTopic>,
     /// Bumped whenever `our_subscriptions` changes.
     subscriptions_generation: u64,
+    history: subscription_history::History,
 
     /// Our mesh per topic: connections we've grafted onto. May exceed d_high
     /// between heartbeats; trimmed back to d by `ensure_mesh_capped`. Split
@@ -273,6 +275,7 @@ impl PeerManager {
             local_peer_id,
             our_topics,
             subscriptions_generation: 0,
+            history: Default::default(),
             mesh,
             promises: MsgIdMap::with_capacity_and_hasher(4096, Default::default()),
             recent_deliveries: MsgIdMap::with_capacity_and_hasher(4096, Default::default()),

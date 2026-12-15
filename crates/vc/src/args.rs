@@ -1,11 +1,11 @@
-use std::{num::NonZeroUsize, ops::Range, path::PathBuf, thread};
+use std::{net::SocketAddr, num::NonZeroUsize, ops::Range, path::PathBuf, thread};
 
 use clap::{ArgGroup, Parser};
 use silver_common::Error;
 use silver_config::{BootSource, Network};
 
 use crate::{
-    config::{Config, ProposalConfig, SignerConfig},
+    config::{Config, DutyTelemetry, ProposalConfig, SignerConfig},
     keys::HARDENED_OFFSET,
 };
 
@@ -19,6 +19,17 @@ pub struct Args {
     network: Network,
     #[arg(long)]
     beacon_node: String,
+    /// Export proposer duties over OTLP gRPC. The VC owns only the orbit group.
+    #[arg(long, value_delimiter=',', action=clap::ArgAction::Set, value_parser=["orbit"])]
+    telemetry_events: Option<Vec<String>>,
+    #[arg(long, default_value = "http://localhost:4317")]
+    telemetry_endpoint: String,
+    #[arg(long, default_value = "unknown")]
+    telemetry_deployment_ref: String,
+    /// Private Prometheus bind address for exporter health. Requires the
+    /// metrics feature.
+    #[arg(long, requires = "telemetry_events")]
+    telemetry_metrics_bind: Option<SocketAddr>,
     /// One owner-only JSON file per validator with a 40-byte `pubkey` and
     /// 32-byte `privkey` and `vrf_seed`, all 0x-prefixed hex.
     #[arg(long, group = "keys")]
@@ -91,7 +102,21 @@ impl Args {
             gas_limit: self.gas_limit,
         });
         let spec = self.network.spec()?;
+        let telemetry = if self.telemetry_events.is_some() {
+            let genesis = self.network.devnet_genesis()?.ok_or_else(|| {
+                Error::ConfigError("Orbit duties require a PQ devnet genesis".into())
+            })?;
+            Some(DutyTelemetry {
+                genesis,
+                endpoint: self.telemetry_endpoint,
+                deployment: self.telemetry_deployment_ref,
+                metrics_bind: self.telemetry_metrics_bind,
+            })
+        } else {
+            None
+        };
         Ok(Config {
+            telemetry,
             genesis_validators_root: self.network.genesis_validators_root()?,
             beacon_node: self.beacon_node,
             signer: SignerConfig {
@@ -150,13 +175,33 @@ fn parse_graffiti(text: &str) -> Result<[u8; 32], String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use silver_preset::PRESET_BASE;
+
     use super::*;
 
     const REQUIRED: [&str; 4] =
         ["silver-vc", "--beacon-node=http://bn:5052", "--keys-dir=/keys", "--data-dir=/data"];
 
+    fn configured(mut args: Args) -> Config {
+        if PRESET_BASE == "mainnet" {
+            return args.config().unwrap();
+        }
+        // Public networks require the mainnet preset.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.yaml"),
+            "CONFIG_NAME: minimal\nPRESET_BASE: minimal\nPQ_FORK_EPOCH: 0\nDEPOSIT_CHAIN_ID: 1\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("genesis.ssz"), [0u8; 40]).unwrap();
+        args.network = Network::Devnet(dir.path().into());
+        args.config().unwrap()
+    }
+
     fn config(extra: &[&str]) -> Config {
-        Args::try_parse_from([&REQUIRED[..], extra].concat()).unwrap().config().unwrap()
+        configured(Args::try_parse_from([&REQUIRED[..], extra].concat()).unwrap())
     }
 
     #[test]
@@ -169,7 +214,7 @@ mod tests {
     #[test]
     fn proposes_only_with_a_fee_recipient() {
         let config = config(&[]);
-        assert_eq!(config.spec.network_name(), "mainnet");
+        assert_eq!(config.spec.network_name(), PRESET_BASE);
         assert_eq!(config.proposals, None);
 
         let proposals =
@@ -207,10 +252,9 @@ mod tests {
     fn keystores_need_their_secrets() {
         let keystores = [REQUIRED[0], REQUIRED[1], REQUIRED[3], "--keystores-dir=/k"];
         assert!(Args::try_parse_from(keystores).is_err());
-        let config = Args::try_parse_from([&keystores[..], &["--secrets-dir=/s"]].concat())
-            .unwrap()
-            .config()
-            .unwrap();
+        let config = configured(
+            Args::try_parse_from([&keystores[..], &["--secrets-dir=/s"]].concat()).unwrap(),
+        );
         assert_eq!(config.signer.keys_dir, None);
         assert_eq!(config.signer.secrets_dir.as_deref(), Some(std::path::Path::new("/s")));
     }
@@ -222,7 +266,7 @@ mod tests {
         let parse = |accounts: &str| {
             Args::try_parse_from([&mnemonic[..], &[&format!("--accounts={accounts}")]].concat())
         };
-        let signer = parse("4..8").unwrap().config().unwrap().signer;
+        let signer = configured(parse("4..8").unwrap()).signer;
         assert_eq!((signer.accounts, signer.deposit_chain_id), (4..8, 1));
         for refused in ["8..4", "4..4", "4", "0..2147483649", "a..b"] {
             assert!(parse(refused).is_err(), "{refused}");

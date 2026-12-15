@@ -6,6 +6,7 @@ use silver_common::{
     BeaconApiResponse, BroadcastValidation, ClObjectKind, GossipTopic, IngestionTime,
     LocalGossipFailure, LocalGossipResult, MessageId, Nanos, PqMeasurement, SilverSpineProducers,
     TCacheRead,
+    measurement::{self, Vote},
 };
 use silver_gossip::GossipHandler;
 
@@ -69,10 +70,28 @@ impl LocalGossipHandler {
         producers: &mut SilverSpineProducers,
     ) -> Option<MessageId> {
         let LocalMessage { request_id, topic, ssz, ssz_read, slot, validation } = message;
-        let handoff = IngestionTime::now();
-        match gossip_handler.inject_local(topic, ssz, ssz_read, validation, Nanos::now()) {
+        let measured = ClObjectKind::measured(topic).map(|kind| (kind, IngestionTime::now()));
+        let vote = Vote::capture(topic, gossip_handler.current_domain(), ssz, true);
+        let result = gossip_handler.inject_local(topic, ssz, ssz_read, validation, Nanos::now());
+        if let Some(mut vote) = vote {
+            vote.message = result.as_ref().ok().copied().flatten();
+            if vote.message.is_none() {
+                vote.failed_at = Some(IngestionTime::now());
+            }
+            producers.produce(PqMeasurement::Vote(vote));
+        }
+        if let Some((kind, handoff)) = measured &&
+            !matches!(&result, Ok(Some(_)))
+        {
+            producers.produce(PqMeasurement::HandoffFailed {
+                kind,
+                handoff,
+                at: IngestionTime::now(),
+            });
+        }
+        match result {
             Ok(Some(message)) => {
-                if let Some(kind) = ClObjectKind::attempted(topic) {
+                if let Some((kind, handoff)) = measured {
                     producers.produce(PqMeasurement::LocalSubmitted {
                         kind,
                         message,
@@ -112,7 +131,7 @@ impl LocalGossipHandler {
         producers: &mut SilverSpineProducers,
     ) {
         if let Some(requests) = self.pending.remove(&msg_id) {
-            if response.is_err() {
+            if response.is_err() && (ClObjectKind::measuring() || measurement::votes()) {
                 let at = IngestionTime::now();
                 producers.produce(PqMeasurement::LocalRefused { message: msg_id, at });
             }

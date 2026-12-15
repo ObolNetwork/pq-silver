@@ -131,6 +131,7 @@ impl Proposal {
 }
 
 pub struct Proposer {
+    pub(super) observations: Option<super::observations::Observations>,
     config: ProposalConfig,
     slot: u64,
     proposal: Proposal,
@@ -147,6 +148,7 @@ impl Proposer {
     pub fn new(config: ProposalConfig) -> Self {
         Self {
             config,
+            observations: None,
             slot: 0,
             proposal: Proposal::Idle,
             validator_index: 0,
@@ -162,6 +164,13 @@ impl Proposer {
     }
 
     pub fn slot_started(&mut self, slot: u64) {
+        if let Some(obs) = &mut self.observations {
+            let unfinished = matches!(
+                self.proposal,
+                Proposal::Due | Proposal::Producing(_) | Proposal::SigningBlock { .. }
+            );
+            obs.advance(slot, unfinished.then_some(self.slot));
+        }
         self.slot = slot;
         self.sent_preferences.retain(|&(at, _)| at > slot);
         self.proposal = Proposal::Idle;
@@ -267,6 +276,9 @@ impl Proposer {
         self.proposal = Proposal::Due;
         match &duty.randao {
             Reveal::Proved(randao) => {
+                if let Some(obs) = &mut self.observations {
+                    obs.attempted(slot);
+                }
                 let id = requests.produce_block(slot, randao, &self.config.graffiti);
                 self.proposal = Proposal::Producing(id);
             }
@@ -344,6 +356,9 @@ impl Proposer {
         }
         match signature {
             Some(signature) => {
+                if let Some(obs) = &mut self.observations {
+                    obs.signed(slot, self.block_root);
+                }
                 let id = requests.publish_block(self.produced.block(), signature);
                 self.proposal = Proposal::PublishingBlock { id, key };
             }
@@ -427,6 +442,18 @@ impl Proposer {
     }
 
     fn missed(&mut self, reason: &'static str) {
+        if let Some(obs) = &mut self.observations {
+            match self.proposal {
+                Proposal::Due | Proposal::SigningBlock { .. } => {
+                    obs.failed(self.slot, silver_application_boundary::Disposition::SigningFailed)
+                }
+                Proposal::Producing(_) => obs.failed(
+                    self.slot,
+                    silver_application_boundary::Disposition::ConstructionFailed,
+                ),
+                _ => {}
+            }
+        }
         silver_log::warn!(slot = self.slot, reason, "proposal missed");
         self.proposal = Proposal::Missed { at: self.proposal.stage() };
     }

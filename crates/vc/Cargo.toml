@@ -1,5 +1,6 @@
 [package]
 name = "silver_vc"
+build = "../bin/build.rs"
 edition.workspace = true
 repository.workspace = true
 rust-version.workspace = true
@@ -25,16 +26,21 @@ mio.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
+silver_application_boundary.workspace = true
 silver_beacon_state_data.workspace = true
 silver_chain_spec.workspace = true
 silver_common.workspace = true
 silver_config.workspace = true
 silver_crypto_simd.workspace = true
 silver_log.workspace = true
+silver_preset.workspace = true
 tempfile = "3"
 unicode-normalization.workspace = true
 ureq = { workspace = true, features = ["tls"] }
 zeroize.workspace = true
+
+[build-dependencies]
+build-info-build.workspace = true
 
 [dev-dependencies]
 silver_common = { workspace = true, features = ["test-util"] }
@@ -42,6 +48,8 @@ silver_common = { workspace = true, features = ["test-util"] }
 [features]
 default = ["thread_park"]
 thread_park = ["flux/park"]
+metrics = ["silver_application_boundary/metrics"]
+minimal = ["silver_preset/minimal"]
 
 [lints]
 workspace = true

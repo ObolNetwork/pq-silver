@@ -9,7 +9,7 @@ use silver_common::{
     BroadcastValidation, Error, ForkName, GossipDomain, GossipTopic,
     MAX_GOSSIP_COMPRESSED_PAYLOAD_SIZE, MAX_GOSSIP_FRAME_SIZE, MessageId, NewGossipMsg,
     P2pStreamId, PeerEvent, SszCache, TCacheProducer, TCacheRead, TProducer, TReservation,
-    msg_id_invalid_snappy, msg_id_valid_snappy,
+    measurement::Vote, msg_id_invalid_snappy, msg_id_valid_snappy,
 };
 
 use crate::{GossipHandlerEvent, control::copy_idontwants_to_protobuf_output, dedup::DedupCache};
@@ -94,29 +94,30 @@ pub(super) fn handle_incoming(
         }
     };
 
-    let decompressed =
-        decompress_to_reservation(publish, snappy_data, &mut reservation, topic_string)
-            .inspect_err(|e| {
-                if !matches!(e, Error::SnappyError(_)) {
-                    silver_log::error!(
-                        ?stream_id,
-                        ?e,
-                        topic_string,
-                        "failed to decompress gossip msg"
-                    );
-                    return;
-                }
-                let hash = msg_id_invalid_snappy(topic_string, snappy_data);
-                if dedup_cache.insert(fast_id, hash) {
-                    silver_log::warn!(?stream_id, ?topic, ?e, "gossip rejected: bad snappy body");
-                    emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidMsg {
-                        p2p_peer: stream_id.peer(),
-                        topic,
-                        hash,
-                    }));
-                }
-            });
-    let msg_id = match decompressed {
+    let decompressed = decompress_to_reservation(
+        publish,
+        snappy_data,
+        &mut reservation,
+        topic_string,
+        topic,
+        domain,
+    )
+    .inspect_err(|e| {
+        if !matches!(e, Error::SnappyError(_)) {
+            silver_log::error!(?stream_id, ?e, topic_string, "failed to decompress gossip msg");
+            return;
+        }
+        let hash = msg_id_invalid_snappy(topic_string, snappy_data);
+        if dedup_cache.insert(fast_id, hash) {
+            silver_log::warn!(?stream_id, ?topic, ?e, "gossip rejected: bad snappy body");
+            emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidMsg {
+                p2p_peer: stream_id.peer(),
+                topic,
+                hash,
+            }));
+        }
+    });
+    let (msg_id, vote) = match decompressed {
         Ok(msg_id) => msg_id,
         Err(e) => {
             publish.abort(reservation);
@@ -166,6 +167,9 @@ pub(super) fn handle_incoming(
     reservation.flush()?;
     let ssz_read = reservation.read();
 
+    if let Some(vote) = vote {
+        emit(GossipHandlerEvent::VoteReceived(vote));
+    }
     emit(GossipHandlerEvent::NewGossip(NewGossipMsg {
         stream_id: *stream_id,
         topic,
@@ -208,14 +212,21 @@ fn decompress_to_reservation(
     data: &[u8],
     reservation: &mut TReservation,
     topic: &str,
-) -> Result<MessageId, Error> {
+    route: GossipTopic,
+    domain: GossipDomain,
+) -> Result<(MessageId, Option<Vote>), Error> {
     let mut snap_decoder = snap::raw::Decoder::new();
     let output_buffer = producer.reservation_buffer(reservation)?;
 
     let decompressed_len = snap_decoder.decompress(data, output_buffer)?;
-    let msg_id = msg_id_valid_snappy(topic, &output_buffer[..decompressed_len]);
+    let bytes = &output_buffer[..decompressed_len];
+    let mut vote = Vote::capture(route, Some(domain), bytes, false);
+    let msg_id = msg_id_valid_snappy(topic, bytes);
+    if let Some(v) = &mut vote {
+        v.message = Some(msg_id);
+    }
     reservation.increment_offset(decompressed_len);
-    Ok(msg_id)
+    Ok((msg_id, vote))
 }
 
 pub(crate) fn copy_compressed_to_protobuf_output(

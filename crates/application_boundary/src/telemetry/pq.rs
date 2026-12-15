@@ -254,11 +254,16 @@ impl PqEvents {
             // Local failures and duties are declared unavailable in the context.
             PqMeasurement::Aggregate(_) |
             PqMeasurement::LocalSent { .. } |
+            PqMeasurement::Vote(_) |
+            PqMeasurement::OrbitProposal(_) |
+            PqMeasurement::OrbitVerification(_) |
+            PqMeasurement::NativeStage(_) |
+            PqMeasurement::Subscription(_) |
+            PqMeasurement::HandoffFailed { .. } |
             PqMeasurement::LocalSubmitted { .. } |
             PqMeasurement::LocalRefused { .. } |
             PqMeasurement::Received { .. } |
             PqMeasurement::Object(_) |
-            PqMeasurement::BlockImported { .. } |
             PqMeasurement::AggregateDuty { .. } |
             PqMeasurement::AggregateDutyExpired { .. } |
             PqMeasurement::BlockDutyExpired { .. } |
@@ -371,7 +376,7 @@ impl PqEvents {
         match self.receipts.observe(id, at, self.attempts) {
             Observed::New => {}
             Observed::Known => return,
-            Observed::Lost => return PqMeasurementCounters::DroppedAggregateReceived.inc(),
+            Observed::Lost => return PqMeasurementCounters::CaptureLost.inc(),
             Observed::Withheld => return PqMeasurementCounters::ReceiptsWithheld.inc(),
         }
         let attempt = format!("attempt-{}", self.attempts);

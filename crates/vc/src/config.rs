@@ -1,9 +1,18 @@
-use std::{ops::Range, path::PathBuf};
+use std::{net::SocketAddr, ops::Range, path::PathBuf};
 
 use silver_chain_spec::SpecConfig;
 
 #[derive(Debug)]
+pub struct DutyTelemetry {
+    pub genesis: silver_config::Genesis,
+    pub endpoint: String,
+    pub deployment: String,
+    pub metrics_bind: Option<SocketAddr>,
+}
+
+#[derive(Debug)]
 pub struct Config {
+    pub telemetry: Option<DutyTelemetry>,
     pub spec: SpecConfig,
     pub genesis_validators_root: [u8; 32],
     pub beacon_node: String,

@@ -309,6 +309,7 @@ pub fn verify_indexed_attestation_pq(
         IndexedAttestationPqView::data(indexed),
         IndexedAttestationPqView::indices(indexed),
         IndexedAttestationPqView::signatures(indexed),
+        None,
     ) {
         return Err(AttesterSlashingError::BadSignature);
     }

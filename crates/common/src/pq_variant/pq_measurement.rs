@@ -4,7 +4,7 @@ use flux::{
 };
 
 use crate::{
-    ClAttempt, ClObject, ClObjectKind, ForkName, GossipTopic, LOCAL_GOSSIP_STREAM_ID, MessageId,
+    ClAttempt, ClObjectKind, ForkName, GossipTopic, LOCAL_GOSSIP_STREAM_ID, MessageId,
     NewGossipMsg, PqMergeFailure, PqTarget, declare_counters, merkle::bitlist_len,
 };
 
@@ -14,10 +14,6 @@ pub const PQ_SAMPLE_BITS: usize = 2048;
 /// What the measurement exporter reports. A time is read where its event
 /// happens, on the wall clock and on the TSC, so tiles share one monotonic
 /// origin.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one queue orders a sample before the measurements that join it"
-)]
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub enum PqMeasurement {
@@ -29,6 +25,16 @@ pub enum PqMeasurement {
         at: IngestionTime,
     },
     Aggregate(PqAggregateSample),
+    OrbitProposal(crate::measurement::ProposalAttempt),
+    OrbitVerification(crate::measurement::Verification),
+    Vote(crate::measurement::Vote),
+    Subscription(crate::measurement::Subscription),
+    NativeStage(crate::measurement::NativeStage),
+    HandoffFailed {
+        kind: ClObjectKind,
+        handoff: IngestionTime,
+        at: IngestionTime,
+    },
     /// The peer manager fanned out an aggregate, block or envelope the beacon
     /// API submitted.
     LocalSent {
@@ -47,11 +53,6 @@ pub enum PqMeasurement {
         handoff: IngestionTime,
     },
     Object(ClAttempt),
-    /// A block entered fork choice.
-    BlockImported {
-        object: ClObject,
-        at: IngestionTime,
-    },
     /// Validation refused a message the beacon API submitted.
     LocalRefused {
         message: MessageId,
@@ -258,7 +259,7 @@ impl PqVoteSlots {
     }
 }
 
-// Served as `silver_events_total{group="pq_measurement"}`: the node's form of
+// Served as `silver_events_total{source="pq_measurement"}`: the node's form of
 // `pq_measurement_generated_total{event}`,
 // `pq_measurement_dropped_total{event}`
 // and `pq_measurement_export_errors_total`.
@@ -303,5 +304,23 @@ declare_counters! {
         DroppedObjectReceived,
         DroppedObjectProcessed,
         DroppedObjectStage,
+        GeneratedOrbitContext,
+        GeneratedOrbitScheduled,
+        GeneratedOrbitCompleted,
+        GeneratedOrbitProposal,
+        GeneratedOrbitVerification,
+        GeneratedSubscription,
+        DroppedOrbitContext,
+        DroppedOrbitScheduled,
+        DroppedOrbitCompleted,
+        DroppedOrbitProposal,
+        DroppedOrbitVerification,
+        DroppedSubscription,
+        CaptureLost,
+        SubscriptionGaps,
+        CorrelationLost,
+        // Aggregate OTLP acknowledgement counts include reannounced contexts.
+        RejectedSubmissions,
+        RejectionAttributionUnknown,
     }
 }

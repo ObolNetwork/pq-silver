@@ -10,7 +10,7 @@ use clap::Parser;
 use flux::utils::directories::shmem_dir_queues;
 use mimalloc::MiMalloc;
 use quinn_proto::{Endpoint, EndpointConfig};
-use silver_application_boundary::ApplicationBoundaryTile;
+use silver_application_boundary::{ApplicationBoundaryTile, OtelEnvironment};
 use silver_beacon_state::{BeaconStateTile, SlotTicker, ValidatorCustody};
 use silver_beacon_state_data::SLOTS_PER_EPOCH;
 use silver_columns::tile::DataColumnsTile;
@@ -446,7 +446,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let beacon_api_binds =
         config.beacon_api_bind().iter().map(String::as_str).map(Bind::parse).collect::<Vec<_>>();
-    let application_boundary_tile = ApplicationBoundaryTile::new(
+    let mut application_boundary_tile = ApplicationBoundaryTile::new(
         &beacon_api_binds,
         config.beacon_api_allowed_hosts(),
         config.beacon_api_max_connections(),
@@ -464,6 +464,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         CLIENT_VERSION,
     );
 
+    if !config.telemetry.events.is_empty() {
+        application_boundary_tile.export_telemetry(
+            &config,
+            &OtelEnvironment::read()?,
+            env!("SILVER_BUILD_COMMIT"),
+            0,
+            &spec,
+            beacon_state_tile.reader(),
+        )?;
+    }
     #[cfg(feature = "metrics")]
     let application_boundary_tile = {
         let mut tile = application_boundary_tile;
