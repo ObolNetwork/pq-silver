@@ -5,11 +5,13 @@
 mod lock;
 mod round1;
 mod signer;
+mod votes;
 pub mod wire;
 
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
 };
 
 use silver_common::{
@@ -26,6 +28,7 @@ use tlxmss::{
 
 use self::{
     lock::{ClusterLock, hex_array},
+    votes::VoteRecord,
     wire::{
         DUTY_ATTESTATION, PartialBlocks, Selection, SharesEntry, members, quorums, round1_context,
     },
@@ -106,6 +109,7 @@ pub struct DvKey {
     operator: usize,
     /// Every quorum holding this operator, ascending.
     quorums: Vec<u16>,
+    votes: Mutex<VoteRecord>,
 }
 
 impl DvKey {
@@ -145,6 +149,9 @@ impl DvKey {
                 mode,
             )?
         };
+        // Beside the leaf records, which tlxmss owns.
+        let votes = config.records_dir.join(format!("0x{}.votes", hex::encode(pubkey)));
+        let votes = VoteRecord::open(&votes, pubkey, mode == Mode::Provision)?;
         let share = signer.key();
         let operator = share.id();
         silver_log::info!(
@@ -162,7 +169,12 @@ impl DvKey {
             operator,
             layout: pinned.layout,
             signer,
+            votes: Mutex::new(votes),
         })
+    }
+
+    fn votes(&self) -> MutexGuard<'_, VoteRecord> {
+        self.votes.lock().expect("no panic while the vote record is held")
     }
 
     fn holds_quorum(&self, quorum: u16) -> bool {
@@ -214,7 +226,9 @@ impl DvKey {
         slot: u64,
         rounds: u32,
     ) -> Result<SharesEntry, String> {
-        let leaf = self.attestation_leaf(slot / SLOTS_PER_EPOCH)?;
+        let epoch = slot / SLOTS_PER_EPOCH;
+        let leaf = self.attestation_leaf(epoch)?;
+        self.votes().check_target(epoch)?;
         let rounds = (0..=rounds)
             .map(|round| {
                 let context = round1_context(&self.pubkey, DUTY_ATTESTATION, slot, round);
@@ -242,25 +256,29 @@ impl DvKey {
     }
 
     /// The partials of the attestation at `slot` over `signing_root`: every
-    /// selected quorum's block, as many per partial as fit. tlxmss checks ρ
-    /// against the leaf's commitment and records the root at the leaf before
-    /// it releases the first block.
+    /// selected quorum's block, as many per partial as fit. The vote is
+    /// recorded first. tlxmss then checks ρ against the leaf's commitment and
+    /// records the root at the leaf before it releases the first block.
     pub fn attestation_partials(
         &self,
         slot: u64,
+        source_epoch: u64,
         signing_root: &[u8; 32],
         selection: &DvSelection,
     ) -> Result<Vec<XMSSSignature>, String> {
-        let leaf = self.attestation_leaf(slot / SLOTS_PER_EPOCH)?;
+        let epoch = slot / SLOTS_PER_EPOCH;
+        let leaf = self.attestation_leaf(epoch)?;
         if selection.leaf != leaf {
             return Err(format!("selected leaf {} is not the layout's {leaf}", selection.leaf));
         }
+        if let Some(quorum) = selection.quorums().iter().find(|&&q| !self.holds_quorum(q)) {
+            return Err(format!("quorum {quorum} does not hold operator {}", self.operator));
+        }
+        self.votes().record(source_epoch, epoch, signing_root)?;
+
         let root = padded_signing_root(signing_root);
         let mut blocks = Vec::with_capacity(selection.quorums().len());
         for &quorum in selection.quorums() {
-            if !self.holds_quorum(quorum) {
-                return Err(format!("quorum {quorum} does not hold operator {}", self.operator));
-            }
             let shares = self
                 .signer
                 .round2_shares(leaf, &root, &members(quorum), &selection.rho)

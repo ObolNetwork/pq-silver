@@ -13,7 +13,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Value, json};
@@ -80,6 +80,7 @@ struct Middleware {
     proofs: bool,
     rho: Option<Digest>,
     posted_entries: usize,
+    data_calls: usize,
     partials: usize,
     signature: Option<Signature>,
 }
@@ -198,46 +199,69 @@ struct Chain {
     dir: PathBuf,
 }
 
-/// Starts at slot 33, an epoch in, so the client posts the current epoch's
-/// shares at once; the duty is at slot 36.
-fn chain(dir: &Path) -> (Chain, Duty) {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let genesis_time = now - 33 * SLOT_MS / 1000;
-    let network = dir.join("network");
-    fs::create_dir_all(&network).unwrap();
-    fs::write(
-        network.join("config.yaml"),
-        format!(
-            "CONFIG_NAME: dv-test\nPRESET_BASE: {}\nPQ_FORK_EPOCH: 0\nDEPOSIT_CHAIN_ID: 1\nSLOT_DURATION_MS: {SLOT_MS}\n",
-            silver_preset::PRESET_BASE
-        ),
-    )
-    .unwrap();
-    fs::write(network.join("genesis.ssz"), [&genesis_time.to_le_bytes()[..], &GVR].concat())
-        .unwrap();
+/// One client run. The default starts at slot 33, an epoch in, so the
+/// client posts the current epoch's shares at once; the duty is at slot 36.
+#[derive(Clone, Copy)]
+struct Scenario {
+    start_slot: u64,
+    duty_slot: u64,
+    source_epoch: u64,
+    proof_only: bool,
+    send_proofs: bool,
+}
 
-    let slot: u64 = 36;
-    let epoch = slot / 32;
-    let mut ssz = [0u8; ATTESTATION_DATA_SIZE];
-    ssz[0..8].copy_from_slice(&slot.to_le_bytes());
-    ssz[16..48].fill(0x11);
-    ssz[48..56].copy_from_slice(&(epoch - 1).to_le_bytes());
-    ssz[56..88].fill(0x22);
-    ssz[88..96].copy_from_slice(&epoch.to_le_bytes());
-    ssz[96..128].fill(0x33);
-    let data_json = json!({
-        "slot": slot.to_string(),
-        "index": "0",
-        "beacon_block_root": hex0x(&[0x11; 32]),
-        "source": {"epoch": (epoch - 1).to_string(), "root": hex0x(&[0x22; 32])},
-        "target": {"epoch": epoch.to_string(), "root": hex0x(&[0x33; 32])},
-    });
-    let spec = Network::Devnet(network.clone()).spec().unwrap();
-    let domain = compute_domain(DOMAIN_BEACON_ATTESTER, spec.fork_version_at(epoch), &GVR);
-    let mut root = [0u8; 40];
-    root[..32].copy_from_slice(&compute_signing_root(&hash_attestation_data(&ssz), &domain));
-    let leaf = ATTESTATION_BASE + epoch as u32;
-    (Chain { genesis_time, dir: network }, Duty { slot, leaf, root, data_json })
+impl Default for Scenario {
+    fn default() -> Self {
+        Self {
+            start_slot: 33,
+            duty_slot: 36,
+            source_epoch: 0,
+            proof_only: false,
+            send_proofs: false,
+        }
+    }
+}
+
+impl Scenario {
+    fn chain(&self, dir: &Path) -> (Chain, Duty) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let genesis_time = now - self.start_slot * SLOT_MS / 1000;
+        let network = dir.join("network");
+        fs::create_dir_all(&network).unwrap();
+        fs::write(
+            network.join("config.yaml"),
+            format!(
+                "CONFIG_NAME: dv-test\nPRESET_BASE: {}\nPQ_FORK_EPOCH: 0\nDEPOSIT_CHAIN_ID: 1\nSLOT_DURATION_MS: {SLOT_MS}\n",
+                silver_preset::PRESET_BASE
+            ),
+        )
+        .unwrap();
+        fs::write(network.join("genesis.ssz"), [&genesis_time.to_le_bytes()[..], &GVR].concat())
+            .unwrap();
+
+        let (slot, source) = (self.duty_slot, self.source_epoch);
+        let epoch = slot / 32;
+        let mut ssz = [0u8; ATTESTATION_DATA_SIZE];
+        ssz[0..8].copy_from_slice(&slot.to_le_bytes());
+        ssz[16..48].fill(0x11);
+        ssz[48..56].copy_from_slice(&source.to_le_bytes());
+        ssz[56..88].fill(0x22);
+        ssz[88..96].copy_from_slice(&epoch.to_le_bytes());
+        ssz[96..128].fill(0x33);
+        let data_json = json!({
+            "slot": slot.to_string(),
+            "index": "0",
+            "beacon_block_root": hex0x(&[0x11; 32]),
+            "source": {"epoch": source.to_string(), "root": hex0x(&[0x22; 32])},
+            "target": {"epoch": epoch.to_string(), "root": hex0x(&[0x33; 32])},
+        });
+        let spec = Network::Devnet(network.clone()).spec().unwrap();
+        let domain = compute_domain(DOMAIN_BEACON_ATTESTER, spec.fork_version_at(epoch), &GVR);
+        let mut root = [0u8; 40];
+        root[..32].copy_from_slice(&compute_signing_root(&hash_attestation_data(&ssz), &domain));
+        let leaf = ATTESTATION_BASE + epoch as u32;
+        (Chain { genesis_time, dir: network }, Duty { slot, leaf, root, data_json })
+    }
 }
 
 fn route(
@@ -263,24 +287,27 @@ fn route(
         ("POST", "/eth/v1/beacon/states/head/validators") => ok(json!({"data": [
             {"index": VALIDATOR_INDEX.to_string(), "validator": {"pubkey": pubkey}},
         ]})),
-        ("POST", "/eth/v1/validator/duties/attester/1") => ok(json!({
-            "dependent_root": hex0x(&[0xd0; 32]),
-            "execution_optimistic": false,
-            "data": [{
-                "pubkey": pubkey,
-                "validator_index": VALIDATOR_INDEX.to_string(),
-                "committee_index": "0",
-                "committee_length": "128",
-                "committees_at_slot": "1",
-                "slot": m.duty.slot.to_string(),
-            }],
-        })),
+        ("POST", p) if p == format!("/eth/v1/validator/duties/attester/{}", m.duty.slot / 32) => {
+            ok(json!({
+                "dependent_root": hex0x(&[0xd0; 32]),
+                "execution_optimistic": false,
+                "data": [{
+                    "pubkey": pubkey,
+                    "validator_index": VALIDATOR_INDEX.to_string(),
+                    "committee_index": "0",
+                    "committee_length": "128",
+                    "committees_at_slot": "1",
+                    "slot": m.duty.slot.to_string(),
+                }],
+            }))
+        }
         ("POST", p) if p.starts_with("/eth/v1/validator/duties/") => ok(json!({
             "dependent_root": hex0x(&[0xd0; 32]), "execution_optimistic": false, "data": [],
         })),
         ("POST", "/eth/v1/validator/beacon_committee_subscriptions") => ok(json!({})),
         ("POST", "/eth/v1/validator/distributed_validator_selections") => ok(m.selections(body)),
         ("GET", "/eth/v1/validator/attestation_data") => {
+            m.data_calls += 1;
             let header = m.header();
             Some((json!({"data": m.duty.data_json}).to_string(), Some(header)))
         }
@@ -383,22 +410,23 @@ fn one_client() -> fs::File {
 
 struct Outcome {
     posted_entries: usize,
+    data_calls: usize,
     partials: usize,
     signed: bool,
+    log: String,
 }
 
-/// Runs the client until the middleware combines a signature, or past the
-/// duty's slot.
-fn run(proof_only: bool, send_proofs: bool) -> Outcome {
+/// Runs the client in `dir` until the middleware combines a signature, or
+/// until two slots past the duty's.
+fn run_in(dir: &Path, scenario: Scenario) -> Outcome {
     let _one = one_client();
-    let dir = tempfile::tempdir().unwrap();
-    let (chain, duty) = chain(dir.path());
+    let (chain, duty) = scenario.chain(dir);
     let pubkey = fs::read_to_string(format!("{FIXTURES}/pubkey.hex")).unwrap().trim().to_owned();
 
     let cache = PathBuf::from(format!("{FIXTURES}/cache.ssz"));
     let others = [0, 2, 3]
         .map(|operator| {
-            let records = dir.path().join(format!("records-{operator}"));
+            let records = dir.join(format!("fake-{}/records-{operator}", scenario.start_slot));
             let keystore = PathBuf::from(format!("{FIXTURES}/keystore-{operator}.json"));
             (
                 operator,
@@ -413,9 +441,10 @@ fn run(proof_only: bool, send_proofs: bool) -> Outcome {
         combiner,
         others,
         duty,
-        proofs: send_proofs,
+        proofs: scenario.send_proofs,
         rho: None,
         posted_entries: 0,
+        data_calls: 0,
         partials: 0,
         signature: None,
     }));
@@ -433,37 +462,52 @@ fn run(proof_only: bool, send_proofs: bool) -> Outcome {
         });
     }
 
-    let dv = dv_dir(dir.path(), &pubkey);
+    let dv = dv_dir(dir, &pubkey);
     let mut command = Command::new(env!("CARGO_BIN_EXE_silver-vc"));
     command
         .arg(format!("--network={}", chain.dir.display()))
         .arg(format!("--beacon-node={url}"))
         .arg("--distributed")
         .arg(format!("--dv-keys={}", dv.display()))
-        .arg(format!("--data-dir={}", dir.path().join("data").display()))
+        .arg(format!("--data-dir={}", dir.join("data").display()))
         .arg("--init-leaf-records")
         .arg("--signer-tiles=1")
-        .env("LOG_PATH", dir.path().join("logs"))
+        .env("LOG_PATH", dir.join("logs"))
+        .env("RUST_LOG", "warn")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
-    if proof_only {
+    if scenario.proof_only {
         command.arg("--dv-proof-only");
     }
-    let _vc = Killed(command.spawn().unwrap());
+    let vc = Killed(command.spawn().unwrap());
 
-    let past_the_duty = Instant::now() + Duration::from_secs(20);
+    let past_the_duty = UNIX_EPOCH +
+        Duration::from_secs(chain.genesis_time) +
+        Duration::from_millis((scenario.duty_slot + 2) * SLOT_MS);
     loop {
         thread::sleep(Duration::from_millis(100));
         let m = middleware.lock().unwrap();
         // The supplementary partial follows the first at once.
-        if (m.signature.is_some() && m.partials >= 2) || Instant::now() > past_the_duty {
+        if (m.signature.is_some() && m.partials >= 2) || SystemTime::now() > past_the_duty {
+            drop(vc);
             return Outcome {
                 posted_entries: m.posted_entries,
+                data_calls: m.data_calls,
                 partials: m.partials,
                 signed: m.signature.is_some(),
+                log: client_log(&dir.join("logs")),
             };
         }
     }
+}
+
+fn client_log(dir: &Path) -> String {
+    let Ok(files) = fs::read_dir(dir) else { return String::new() };
+    files.map(|file| fs::read_to_string(file.unwrap().path()).unwrap_or_default()).collect()
+}
+
+fn run(scenario: Scenario) -> Outcome {
+    run_in(tempfile::tempdir().unwrap().path(), scenario)
 }
 
 fn assert_signed(outcome: Outcome) {
@@ -474,17 +518,32 @@ fn assert_signed(outcome: Outcome) {
 
 #[test]
 fn a_full_share_signs_through_the_middleware() {
-    assert_signed(run(false, false));
+    assert_signed(run(Scenario::default()));
 }
 
 #[test]
 fn a_proof_only_share_signs_through_the_middleware() {
-    assert_signed(run(true, true));
+    assert_signed(run(Scenario { proof_only: true, send_proofs: true, ..Scenario::default() }));
 }
 
 #[test]
 fn a_proof_only_share_releases_nothing_without_a_proof() {
-    let outcome = run(true, false);
+    let outcome = run(Scenario { proof_only: true, ..Scenario::default() });
     assert_eq!(outcome.posted_entries, 1);
+    assert_eq!((outcome.partials, outcome.signed), (0, false));
+}
+
+/// The vote record outlives the client: a later vote whose source is below
+/// the recorded one would surround it, and is refused at the signer.
+#[test]
+fn a_restarted_client_refuses_a_surrounding_vote() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_signed(run_in(dir.path(), Scenario { source_epoch: 1, ..Scenario::default() }));
+
+    let surrounding = Scenario { start_slot: 65, duty_slot: 68, ..Scenario::default() };
+    let outcome = run_in(dir.path(), surrounding);
+    assert_eq!(outcome.posted_entries, 1, "round 1 knows no source yet");
+    assert_eq!(outcome.data_calls, 1, "selected, then refused at the signer");
+    assert!(outcome.log.contains("surrounding vote"), "refused as a surrounding vote");
     assert_eq!((outcome.partials, outcome.signed), (0, false));
 }
