@@ -368,6 +368,11 @@ impl DutySchedule {
         &duties[entry.slot_range(duties, slot, |duty| duty.slot)]
     }
 
+    pub fn attesters_in_epoch(&self, epoch: u64) -> &[AttesterDuty] {
+        let entry = &self.epochs[(epoch % 2) as usize];
+        if entry.epoch == Some(epoch) { entry.attesters.fetched() } else { &[] }
+    }
+
     pub fn ptc_at(&self, slot: u64) -> &[PtcDuty] {
         let entry = &self.epochs[(slot / SLOTS_PER_EPOCH % 2) as usize];
         let duties = entry.ptc.fetched();

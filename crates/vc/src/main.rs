@@ -1,10 +1,13 @@
-use std::error::Error;
+use std::{error::Error, sync::Arc};
 
 use clap::Parser;
 use flux::tile::{TileConfig, attach_tile};
 use silver_common::{VcSpine, tracing::initialise_tracing_log};
 
-use crate::{args::Args, keys::Shard, signer::SignerTile, tile::ValidatorTile};
+use crate::{
+    args::Args, keys::Shard, pq_variant::distributed::DvKeys, signer::SignerTile,
+    tile::ValidatorTile,
+};
 
 mod args;
 mod beacon_link;
@@ -28,10 +31,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         "loaded config"
     );
 
-    let validator = ValidatorTile::new(&config)?;
+    let distributed = config.distributed.as_ref().map(DvKeys::load).transpose()?.map(Arc::new);
+    let validator = ValidatorTile::new(&config, distributed.clone())?;
     let count = config.signer_tiles;
     let signers = (0..count)
-        .map(|index| SignerTile::new(config.signer.clone(), Shard { index, count }))
+        .map(|index| {
+            let shard = Shard { index, count };
+            match &distributed {
+                Some(keys) => SignerTile::distributed(Arc::clone(keys), shard),
+                None => SignerTile::new(config.signer.clone(), shard),
+            }
+        })
         .collect::<Vec<_>>();
     VcSpine::new(None).start(None, None, |scoped_spine| {
         attach_tile(validator, scoped_spine, unpinned());

@@ -24,6 +24,7 @@ use crate::{
         },
     },
     block_contents::BlockContents,
+    pq_variant::distributed::wire::{HEADER_SELECTIONS, SELECTIONS_PATH, SharesEntry},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +47,8 @@ pub enum BeaconRequest {
         blobs: bool,
     },
     Publish(Batch),
+    /// A DV middleware's round-1 shares; its 400 carries results too.
+    DvSelections,
 }
 
 /// Signed objects of one kind and slot, published in one request.
@@ -85,7 +88,8 @@ impl BeaconRequest {
             Self::PublishBlock |
             Self::PtcDuties |
             Self::PublishEnvelope { .. } |
-            Self::Publish(_) => "POST",
+            Self::Publish(_) |
+            Self::DvSelections => "POST",
         }
     }
 
@@ -102,7 +106,8 @@ impl BeaconRequest {
             Self::ProposerDuties |
             Self::PrepareProposers |
             Self::PtcDuties |
-            Self::PayloadAttestationData => None,
+            Self::PayloadAttestationData |
+            Self::DvSelections => None,
         }
     }
 
@@ -119,6 +124,7 @@ impl BeaconRequest {
             Self::PtcDuties => BeaconCall::PtcDuties,
             Self::PayloadAttestationData => BeaconCall::PayloadAttestationData,
             Self::PublishEnvelope { .. } => BeaconCall::PublishEnvelope,
+            Self::DvSelections => BeaconCall::DvSelections,
             Self::Publish(Batch { kind, .. }) => match kind {
                 Published::Attestations => BeaconCall::PublishAttestations,
                 Published::PayloadAttestations => BeaconCall::PublishPayloadAttestations,
@@ -142,6 +148,11 @@ impl BeaconRequest {
         }
     }
 
+    /// A status whose body still answers the request.
+    pub fn answers_with(self, status: u16) -> bool {
+        status == 200 || (status == 400 && self == Self::DvSelections)
+    }
+
     pub fn extra_header(self) -> Option<(&'static str, &'static str)> {
         let Self::PublishEnvelope { blobs } = self else { return None };
         Some(("Eth-Blob-Data-Included", if blobs { "true" } else { "false" }))
@@ -157,7 +168,8 @@ impl BeaconRequest {
                 BeaconEvent::AttesterDuties { id, duties: AttesterDuties(body) }
             }
             Self::AttestationData => {
-                BeaconEvent::AttestationData { id, data: AttestationData(body) }
+                let selections = response.header(HEADER_SELECTIONS);
+                BeaconEvent::AttestationData { id, data: AttestationData(body), selections }
             }
             Self::ProposerDuties => BeaconEvent::ProposerDuties { id, duties: SlotDuties(body) },
             Self::PtcDuties => BeaconEvent::PtcDuties { id, duties: SlotDuties(body) },
@@ -171,6 +183,7 @@ impl BeaconRequest {
                 let block = ProducedBlock { payload_included, ssz: body };
                 BeaconEvent::ProducedBlock { id, block }
             }
+            Self::DvSelections => BeaconEvent::DvSelections { id, body },
             Self::CommitteeSubscriptions |
             Self::PrepareProposers |
             Self::PublishBlock |
@@ -251,6 +264,22 @@ impl BeaconRequests {
             this.push_hex(signature);
             this.bodies.push(b'}');
         });
+    }
+
+    pub fn dv_selections(&mut self, entries: &[SharesEntry]) -> RequestId {
+        let path = self.path(format_args!("{SELECTIONS_PATH}"));
+        let start = self.bodies.len();
+        self.push_array(entries, |this, entry| {
+            write!(
+                this.bodies,
+                "{{\"validator_index\":\"{}\",\"duty\":\"ATTESTATION\",\"slot\":\"{}\",\"leaf_index\":\"{}\",\"randomness_shares\":",
+                entry.validator_index, entry.slot, entry.leaf
+            )
+            .expect("writes to a Vec");
+            this.push_array(&entry.rounds, |this, shares| this.push_hex(shares));
+            this.bodies.push(b'}');
+        });
+        self.push(BeaconRequest::DvSelections, path, start)
     }
 
     pub fn committee_subscriptions(

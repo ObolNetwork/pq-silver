@@ -122,7 +122,7 @@ impl Signer {
         let leaf = match (request.purpose, request.work) {
             (SignPurpose::Randao { .. }, KeyWork::VrfProof) => None,
             (SignPurpose::Aggregate { .. } | SignPurpose::Randao { .. }, _) |
-            (_, KeyWork::VrfProof) => return Submitted::Refused,
+            (_, KeyWork::VrfProof | KeyWork::DvPartial { .. }) => return Submitted::Refused,
             (_, KeyWork::Sign { signing_root }) => {
                 let Some(leaf) = self.keys[key].guard.reserve(request, signing_root) else {
                     self.times.answered(request, false, Duration::ZERO, Duration::ZERO);
@@ -159,6 +159,7 @@ impl Signer {
                     }
                 }
             }
+            KeyWork::DvPartial { .. } => unreachable!("refused at submit"),
             KeyWork::VrfProof => match u32::try_from(request.slot)
                 .ok()
                 .and_then(|slot| loaded.vrf.proof(slot))

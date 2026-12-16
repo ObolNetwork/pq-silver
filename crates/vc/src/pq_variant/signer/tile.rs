@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, sync::Arc};
 
 use flux::{
     spine::{SpineAdapter, SpineProducers},
@@ -14,6 +14,7 @@ use super::{Signer, Submitted};
 use crate::{
     config::SignerConfig,
     keys::{Shard, load_keys},
+    pq_variant::distributed::{DvKeys, DvSigner},
 };
 
 /// Owns its shard of the keys: reads and expands them on its own thread, then
@@ -29,14 +30,25 @@ pub struct SignerTile {
 enum State {
     Loading(SignerConfig),
     Signing(Signer),
+    Distributed(DvSigner),
     Failed,
 }
 
 impl SignerTile {
     pub fn new(config: SignerConfig, shard: Shard) -> Self {
+        Self { shard, name: Self::name_of(shard), state: State::Loading(config) }
+    }
+
+    /// The DV keys are loaded before any tile starts, as the duty tile
+    /// shares them.
+    pub fn distributed(keys: Arc<DvKeys>, shard: Shard) -> Self {
+        let signer = DvSigner::new(keys, shard.index, shard.count);
+        Self { shard, name: Self::name_of(shard), state: State::Distributed(signer) }
+    }
+
+    fn name_of(shard: Shard) -> TileName {
         let name = format!("SignerTile{}", shard.index);
-        let name = TileName::try_from(name.as_str()).expect("a short tile name");
-        Self { shard, name, state: State::Loading(config) }
+        TileName::try_from(name.as_str()).expect("a short tile name")
     }
 }
 
@@ -49,6 +61,13 @@ impl Tile<VcSpine> for SignerTile {
     /// A key that cannot load stops the process, as no duty can be done
     /// with it.
     fn try_init(&mut self, adapter: &mut SpineAdapter<VcSpine>) -> bool {
+        if let State::Distributed(signer) = &self.state {
+            for pubkey in signer.pubkeys() {
+                adapter.produce(SignerEvent::KeyLoaded(*pubkey));
+            }
+            adapter.produce(SignerEvent::Ready);
+            return true;
+        }
         let State::Loading(config) = &self.state else { return true };
         self.state = match load(config, self.shard) {
             Ok(signer) => {
@@ -70,6 +89,9 @@ impl Tile<VcSpine> for SignerTile {
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<VcSpine>) {
         let Self { shard, state, .. } = self;
+        if let State::Distributed(signer) = state {
+            return Self::sign_distributed(signer, adapter);
+        }
         let State::Signing(signer) = state else { return };
         adapter.consume(|request: SignerRequest, producers| match request {
             SignerRequest::Sign(request) => {
@@ -94,6 +116,24 @@ impl Tile<VcSpine> for SignerTile {
 
     fn name(&self) -> TileName {
         self.name
+    }
+}
+
+impl SignerTile {
+    fn sign_distributed(signer: &mut DvSigner, adapter: &mut SpineAdapter<VcSpine>) {
+        adapter.consume(|request: SignerRequest, producers| {
+            if let SignerRequest::Sign(request) = request &&
+                signer.submit(&request) == Submitted::Refused
+            {
+                let answer = SignAnswer::Refused;
+                producers.produce(SignerEvent::Signed { request, answer });
+            }
+        });
+        if signer.work(|request, answer| {
+            adapter.produce(SignerEvent::Signed { request: *request, answer })
+        }) {
+            adapter.mark_work();
+        }
     }
 }
 

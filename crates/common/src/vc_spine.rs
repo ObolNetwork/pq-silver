@@ -144,6 +144,33 @@ pub enum KeyWork {
     /// The RANDAO reveal, which PQ makes a VRF proof of the slot rather than a
     /// signature.
     VrfProof,
+    /// A distributed validator's round-2 partial over `signing_root`, as the
+    /// DV middleware selected it. Answered by one or more `PQ_PARTIAL_V1`
+    /// partials in `SignAnswer::Signature`.
+    DvPartial {
+        signing_root: [u8; 32],
+        selection: DvSelection,
+    },
+}
+
+/// The quorums a partial carries at most; a 3-of-4 operator is in 3.
+pub const MAX_DV_QUORUMS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
+#[repr(C)]
+pub struct DvSelection {
+    pub leaf: u32,
+    /// ρ, the combined round-1 randomizer of the leaf.
+    pub rho: [u8; 20],
+    /// In the middleware's order of preference.
+    pub quorums: [u16; MAX_DV_QUORUMS],
+    pub quorum_count: u8,
+}
+
+impl DvSelection {
+    pub fn quorums(&self) -> &[u16] {
+        &self.quorums[..self.quorum_count as usize]
+    }
 }
 
 #[derive(Clone, Copy, Debug, TypeHash)]
@@ -312,10 +339,11 @@ pub enum BeaconCall {
     PublishPreferences,
     PublishBlock,
     PublishEnvelope,
+    DvSelections,
 }
 
 impl BeaconCall {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::ValidatorIndices,
         Self::AttesterDuties,
         Self::ProposerDuties,
@@ -332,6 +360,7 @@ impl BeaconCall {
         Self::PublishPreferences,
         Self::PublishBlock,
         Self::PublishEnvelope,
+        Self::DvSelections,
     ];
     pub const COUNT: usize = Self::ALL.len();
 
@@ -353,6 +382,7 @@ impl BeaconCall {
             Self::PublishPreferences => "pub preferences",
             Self::PublishBlock => "pub block",
             Self::PublishEnvelope => "pub envelope",
+            Self::DvSelections => "dv selections",
         }
     }
 }
