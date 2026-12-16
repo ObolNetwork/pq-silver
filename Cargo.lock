@@ -6220,6 +6220,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 [[package]]
 name = "tlxmss"
 version = "0.1.0"
+source = "git+https://github.com/ObolNetwork/tlxmss?rev=a3b038914#a3b0389148beb11c596762a05607b572d05cf248"
 dependencies = [
  "aes 0.9.4",
  "clap",
