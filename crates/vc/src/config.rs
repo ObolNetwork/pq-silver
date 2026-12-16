@@ -51,6 +51,8 @@ impl Identity {
     }
 }
 
+use crate::pq_variant::distributed::DvConfig;
+
 #[derive(Debug)]
 pub struct DutyTelemetry {
     pub genesis: silver_config::Genesis,
@@ -68,6 +70,7 @@ pub struct Config {
     pub signer: SignerConfig,
     pub signer_tiles: usize,
     pub proposals: Option<ProposalConfig>,
+    pub distributed: Option<DvConfig>,
 }
 
 /// Where the signer tile reads its keys and keeps their records.

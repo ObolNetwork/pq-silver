@@ -37,6 +37,7 @@ silver_crypto_simd.workspace = true
 silver_log.workspace = true
 silver_preset.workspace = true
 tempfile = "3"
+tlxmss.workspace = true
 unicode-normalization.workspace = true
 ureq = { workspace = true, features = ["tls"] }
 zeroize.workspace = true

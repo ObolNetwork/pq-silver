@@ -202,7 +202,9 @@ impl BeaconNode {
             let ok = matches!(answer, Ok(HttpResponse { status: 200 | 204, .. }));
             calls.record(request, ok, now.elapsed_since(sent));
             match answer {
-                Ok(response) if response.status == 200 => on_event(request.answered(id, &response)),
+                Ok(response) if request.answers_with(response.status) => {
+                    on_event(request.answered(id, &response))
+                }
                 Ok(HttpResponse { status: 204, .. }) => {
                     on_event(BeaconEvent::NoContent { id, request })
                 }

@@ -36,6 +36,8 @@ pub enum BeaconEvent<'a> {
     AttestationData {
         id: RequestId,
         data: AttestationData<'a>,
+        /// A DV middleware's `Eth-DV-Selections` header.
+        selections: Option<&'a [u8]>,
     },
     ProposerDuties {
         id: RequestId,
@@ -68,6 +70,11 @@ pub enum BeaconEvent<'a> {
     NoContent {
         id: RequestId,
         request: BeaconRequest,
+    },
+    /// A DV middleware's reply to round-1 shares, a 200 or a 400.
+    DvSelections {
+        id: RequestId,
+        body: &'a [u8],
     },
     Head(Head),
     /// The slot's payload envelope arrived.

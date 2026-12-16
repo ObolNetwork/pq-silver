@@ -7,6 +7,7 @@ use silver_config::{BootSource, Network};
 use crate::{
     config::{Config, DutyTelemetry, Identity, ProposalConfig, SignerConfig},
     keys::HARDENED_OFFSET,
+    pq_variant::distributed::DvConfig,
 };
 
 /// Silver validator client.
@@ -89,6 +90,36 @@ pub struct Args {
     /// thread. Half the cores, up to 4, when absent.
     #[arg(long)]
     signer_tiles: Option<NonZeroUsize>,
+    /// Sign as one operator of threshold leanXMSS distributed validators
+    /// behind a DV middleware (charon). Attestations only: proposals, PTC
+    /// votes and preferences are refused.
+    #[arg(
+        long,
+        requires = "dv_keys",
+        conflicts_with_all = [
+            "suggested_fee_recipient",
+            "pq_registrations",
+            "key_ranges",
+            "xmss_cache_url",
+            "vrf_state_url",
+            "validator_map",
+            "bls_secrets_dir",
+        ]
+    )]
+    distributed: bool,
+    /// charon's PQ ceremony output: `cluster-lock.json`, and per key a
+    /// `validator_*/` with `keystore.json`, `keystore.txt` and `cache.ssz`.
+    /// Leaf records go under `<data_dir>/dv/`.
+    #[arg(long, group = "keys", requires = "distributed", conflicts_with_all = ["keys_dir", "keystores_dir", "mnemonic_file"])]
+    dv_keys: Option<PathBuf>,
+    /// Open the key shares without `cache.ssz`: each leaf's commitment comes
+    /// by proof, against the lock's `cache_root`, in the middleware's reply.
+    #[arg(long, requires = "distributed")]
+    dv_proof_only: bool,
+    /// The QBFT rounds whose round-1 shares ride on COMMITs; the middleware
+    /// refuses any other count.
+    #[arg(long, requires = "distributed", default_value_t = 3)]
+    dv_attester_rounds: u32,
     /// Proposes only when set.
     #[arg(long, value_parser = parse_fee_recipient)]
     suggested_fee_recipient: Option<[u8; 20]>,
@@ -111,6 +142,9 @@ impl Args {
             gas_limit: self.gas_limit,
         });
         let spec = self.network.spec()?;
+        if self.distributed && spec.pq_fork_epoch != 0 {
+            return Err(Error::ConfigError("--distributed needs an Izar genesis".into()));
+        }
         let identities = match (&self.validator_map, spec.pq_fork_epoch) {
             (None, 0) => Default::default(),
             (Some(_), 0) => {
@@ -136,7 +170,15 @@ impl Args {
         } else {
             None
         };
+        let distributed = self.dv_keys.map(|dir| DvConfig {
+            dir,
+            proof_only: self.dv_proof_only,
+            records_dir: self.data_dir.join("dv"),
+            init_leaf_records: self.init_leaf_records,
+            attester_rounds: self.dv_attester_rounds,
+        });
         Ok(Config {
+            distributed,
             telemetry,
             genesis_validators_root: self.network.genesis_validators_root()?,
             beacon_node: self.beacon_node,
@@ -277,6 +319,27 @@ mod tests {
         );
         assert_eq!(config.signer.keys_dir, None);
         assert_eq!(config.signer.secrets_dir.as_deref(), Some(std::path::Path::new("/s")));
+    }
+
+    #[test]
+    fn distributed_mode_takes_dv_keys_and_never_proposes() {
+        let base = [REQUIRED[0], REQUIRED[1], REQUIRED[3]];
+        let parse = |extra: &[&str]| Args::try_parse_from([&base[..], extra].concat());
+        assert!(parse(&["--distributed"]).is_err(), "no --dv-keys");
+        assert!(parse(&["--dv-keys=/pq"]).is_err(), "no --distributed");
+        assert!(parse(&["--distributed", "--dv-keys=/pq", "--keys-dir=/k"]).is_err());
+        let fee = "--suggested-fee-recipient=0x1111111111111111111111111111111111111111";
+        assert!(parse(&["--distributed", "--dv-keys=/pq", fee]).is_err());
+
+        let distributed =
+            configured(parse(&["--distributed", "--dv-keys=/pq", "--dv-proof-only"]).unwrap())
+                .distributed
+                .unwrap();
+        assert_eq!(distributed.dir, std::path::Path::new("/pq"));
+        assert!(distributed.proof_only && !distributed.init_leaf_records);
+        assert_eq!(distributed.records_dir, std::path::Path::new("/data/dv"));
+        assert_eq!(distributed.attester_rounds, 3);
+        assert!(config(&[]).distributed.is_none());
     }
 
     #[test]

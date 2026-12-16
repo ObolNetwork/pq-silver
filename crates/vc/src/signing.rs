@@ -3,7 +3,7 @@ use silver_common::{
     SLOTS_PER_EPOCH,
     ssz_hash::{compute_domain, compute_signing_root},
     ssz_view::XMSSPubkey,
-    vc_spine::{KeyWork, SignPurpose, SignRequest},
+    vc_spine::{DvSelection, KeyWork, SignPurpose, SignRequest},
 };
 
 #[derive(Default)]
@@ -18,6 +18,18 @@ impl SignRequests {
         signing_root: [u8; 32],
     ) {
         let work = KeyWork::Sign { signing_root };
+        self.0.push(SignRequest { slot, purpose, pubkey: *pubkey, work });
+    }
+
+    pub fn dv_partial(
+        &mut self,
+        slot: u64,
+        purpose: SignPurpose,
+        pubkey: &XMSSPubkey,
+        signing_root: [u8; 32],
+        selection: DvSelection,
+    ) {
+        let work = KeyWork::DvPartial { signing_root, selection };
         self.0.push(SignRequest { slot, purpose, pubkey: *pubkey, work });
     }
 

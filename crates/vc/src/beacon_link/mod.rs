@@ -155,6 +155,7 @@ mod tests {
             signer: SignerConfig::default(),
             signer_tiles: 1,
             proposals: None,
+            distributed: None,
         })
         .unwrap()
     }

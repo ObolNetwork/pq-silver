@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use flux::{spine::SpineAdapter, tile::Tile};
 use silver_common::{
     Error, VcSpine,
@@ -9,6 +11,7 @@ use crate::{
     beacon_link::{BeaconEvent, BeaconLink, BeaconRequests},
     config::Config,
     duties::Duties,
+    pq_variant::distributed::DvKeys,
     signing::SignRequests,
 };
 
@@ -42,8 +45,11 @@ impl LoadingKeys {
 }
 
 impl ValidatorTile {
-    pub fn new(config: &Config) -> Result<Self, Error> {
+    pub fn new(config: &Config, distributed: Option<Arc<DvKeys>>) -> Result<Self, Error> {
         let mut duties = Duties::new(config, Vec::new());
+        if let Some(keys) = distributed {
+            duties.distributed(keys);
+        }
         if let Some(settings) = &config.telemetry {
             let tx = silver_application_boundary::DutySender::start(
                 &settings.endpoint,

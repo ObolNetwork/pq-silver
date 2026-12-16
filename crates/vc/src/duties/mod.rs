@@ -7,12 +7,14 @@ mod schedule;
 mod sync;
 mod validators;
 
+use std::sync::Arc;
+
 use silver_beacon_state_data::bls::{DOMAIN_BEACON_ATTESTER, DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO};
 use silver_common::{
     SLOTS_PER_EPOCH,
     merkle::uint64_chunk,
     ssz_hash::hash_attestation_data,
-    ssz_view::{AttestationDataView, PayloadAttestationDataView, XMSSPubkey},
+    ssz_view::{AttestationDataView, PayloadAttestationDataView, XMSSPubkey, padded_signing_root},
     vc_spine::{
         NextProposals, ProposalDuty, SignAnswer, SignPurpose, SignRequest, SlotDuties, SlotReport,
         Vote,
@@ -32,6 +34,7 @@ use crate::{
     },
     clock::{DutyClock, DutyPhase, Tick},
     config::Config,
+    pq_variant::distributed::{DvKeys, Round1Posts, wire::Selections},
     signing::{SignRequests, SigningDomains},
 };
 
@@ -47,6 +50,7 @@ pub struct Duties {
     payload_attestations: DataRound,
     proposer: Option<Proposer>,
     slot_report: Option<SlotReport>,
+    distributed: Option<Round1Posts>,
 }
 
 impl Duties {
@@ -70,7 +74,15 @@ impl Duties {
             payload_attestations: DataRound::new("payload attestations"),
             proposer: config.proposals.map(Proposer::new),
             slot_report: None,
+            distributed: None,
         }
+    }
+
+    /// Attestations then sign through a DV middleware: round-1 shares ahead,
+    /// partials over its selections. Proposals are off by configuration.
+    pub fn distributed(&mut self, keys: Arc<DvKeys>) {
+        debug_assert!(self.proposer.is_none(), "distributed mode does not propose");
+        self.distributed = Some(Round1Posts::new(keys));
     }
 
     pub fn observe(&mut self, tx: silver_application_boundary::DutySender) {
@@ -110,7 +122,14 @@ impl Duties {
                     signs,
                 );
             }
-            BeaconEvent::AttestationData { id, data } => self.sign_attestations(id, &data, signs),
+            BeaconEvent::AttestationData { id, data, selections } => {
+                self.sign_attestations(id, &data, selections, signs)
+            }
+            BeaconEvent::DvSelections { id, body } => {
+                if let Some(round1) = &mut self.distributed {
+                    round1.on_reply(id, body);
+                }
+            }
             BeaconEvent::ProposerDuties { id, duties } => {
                 if let Some((epoch, root, local)) =
                     self.schedule.on_proposer_duties(id, &duties, &self.validators, slot) &&
@@ -328,6 +347,11 @@ impl Duties {
         self.schedule.request_due(slot, &self.validators, requests);
         self.schedule.subscriptions_due(slot, &self.aggregates, requests);
         self.aggregates.fetch(slot, self.attestations.signed_root(slot), requests);
+        if let Some(round1) = &mut self.distributed {
+            let epoch = slot / SLOTS_PER_EPOCH;
+            let epochs = [epoch, epoch + 1].map(|e| (e, self.schedule.attesters_in_epoch(e)));
+            round1.post_due(slot, epochs, |key| *self.validators.pubkey(key), requests);
+        }
         self.fetch_due_data(slot, requests);
 
         let Self { domains, validators, schedule, proposer, .. } = self;
@@ -404,7 +428,11 @@ impl Duties {
         if self.attestations.is_due(slot) && !self.schedule.attesters_at(slot).is_empty() {
             self.attestations.fetching(requests.attestation_data(slot));
         }
-        if self.payload_attestations.is_due(slot) && !self.schedule.ptc_at(slot).is_empty() {
+        // A PTC vote needs a leaf class distributed mode does not run yet.
+        if self.payload_attestations.is_due(slot) &&
+            self.distributed.is_none() &&
+            !self.schedule.ptc_at(slot).is_empty()
+        {
             self.payload_attestations.fetching(requests.payload_attestation_data(slot));
         }
     }
@@ -467,6 +495,11 @@ impl Duties {
             BeaconRequest::CommitteeSubscriptions => self.schedule.on_subscription_failed(id, slot),
             BeaconRequest::AttestationData => self.attestations.on_fetch_failed(id),
             BeaconRequest::PayloadAttestationData => self.payload_attestations.on_fetch_failed(id),
+            BeaconRequest::DvSelections => {
+                if let Some(round1) = &mut self.distributed {
+                    round1.on_failed(id, slot);
+                }
+            }
             BeaconRequest::PrepareProposers => {
                 if let Some(proposer) = &mut self.proposer {
                     proposer.on_prepare_failed(id, slot);
@@ -502,9 +535,10 @@ impl Duties {
         &mut self,
         id: RequestId,
         data: &AttestationData<'_>,
+        selections: Option<&[u8]>,
         signs: &mut SignRequests,
     ) {
-        let Self { domains, validators, schedule, attestations, .. } = self;
+        let Self { domains, validators, schedule, attestations, distributed, .. } = self;
         attestations.on_data(id, data.parse(), |slot, data| {
             let view = AttestationDataView::new(data);
             let epoch = slot / SLOTS_PER_EPOCH;
@@ -513,13 +547,43 @@ impl Duties {
             }
             let data_root = hash_attestation_data(data);
             let signing_root = domains.signing_root(DOMAIN_BEACON_ATTESTER, slot, &data_root);
+            let selected = match distributed {
+                Some(round1) => {
+                    let header = selections.ok_or("no Eth-DV-Selections header")?;
+                    let selections = Selections::parse(header).map_err(|error| {
+                        silver_log::warn!(slot, error, "DV selections header refused");
+                        "malformed Eth-DV-Selections header"
+                    })?;
+                    if selections.signing_root != padded_signing_root(&signing_root) {
+                        return Err("Eth-DV-Selections names another signing root");
+                    }
+                    Some((round1.keys(), selections))
+                }
+                None => None,
+            };
             for duty in schedule.attesters_at(slot) {
                 let purpose = SignPurpose::Attestation {
                     validator_index: duty.validator_index,
                     committee_index: duty.committee_index,
                     source_epoch: view.source_epoch(),
                 };
-                signs.sign(slot, purpose, validators.pubkey(duty.key), signing_root);
+                let pubkey = validators.pubkey(duty.key);
+                let Some((keys, selections)) = &selected else {
+                    signs.sign(slot, purpose, pubkey, signing_root);
+                    continue;
+                };
+                let key = keys.get(pubkey).expect("distributed keys are DV keys");
+                match key.attestation_selection(epoch, selections.of(duty.validator_index)) {
+                    Ok(selection) => {
+                        signs.dv_partial(slot, purpose, pubkey, signing_root, selection)
+                    }
+                    Err(error) => silver_log::warn!(
+                        slot,
+                        validator_index = duty.validator_index,
+                        error,
+                        "no DV selection: attestation missed"
+                    ),
+                }
             }
             let block_root = *view.beacon_block_root();
             Ok(RoundSigned { data_root, block_root, payload_present: false })
@@ -625,6 +689,7 @@ mod tests {
                     graffiti: [0x67; 32],
                     gas_limit: 60_000_000,
                 }),
+                distributed: None,
             };
             let mut this = Self {
                 duties: Duties::new(&config, vec![PUBKEY_A, PUBKEY_B]),
@@ -721,7 +786,7 @@ mod tests {
                 format!("/eth/v1/validator/attestation_data?slot={SLOT}&committee_index=0")
             );
             let data = AttestationData(leaked(json!({"data": data})));
-            self.event(BeaconEvent::AttestationData { id: asked[0].0, data });
+            self.event(BeaconEvent::AttestationData { id: asked[0].0, data, selections: None });
             self.signing()
         }
 
@@ -863,7 +928,7 @@ mod tests {
         ]});
         harness.event(BeaconEvent::AttesterDuties { id, duties: AttesterDuties(leaked(answer)) });
         let data = AttestationData(leaked(json!({"data": data_json(SLOT, EPOCH)})));
-        harness.event(BeaconEvent::AttestationData { id: stale, data });
+        harness.event(BeaconEvent::AttestationData { id: stale, data, selections: None });
         assert!(harness.signing().is_empty());
         let signing = harness.attest(data_json(SLOT, EPOCH));
         assert_eq!(signing.len(), 1);
@@ -1227,6 +1292,7 @@ mod tests {
             beacon_node: String::new(),
             signer_tiles: 1,
             proposals: None,
+            distributed: None,
             signer: SignerConfig {
                 identities: vec![Identity {
                     validator_index: 7,
@@ -1288,6 +1354,7 @@ mod tests {
             h.event(BeaconEvent::AttestationData {
                 id,
                 data: AttestationData(leaked(json!({"data":data}))),
+                selections: None,
             });
             let signing = h.signing();
             assert_eq!(signing.len(), 1);
