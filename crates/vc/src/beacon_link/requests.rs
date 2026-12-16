@@ -174,9 +174,18 @@ impl BeaconRequest {
         }
     }
 
-    pub fn media_type(self) -> &'static str {
+    pub fn content_type(self) -> &'static str {
         match self {
             Self::ProduceBlock(_) | Self::PublishBlock(_) | Self::PublishEnvelope { .. } => SSZ,
+            _ => JSON,
+        }
+    }
+
+    /// An SSZ publish answers with no body, or with a JSON error. Prysm
+    /// refuses one whose `Accept` excludes JSON with a 406.
+    pub fn accept(self) -> &'static str {
+        match self {
+            Self::ProduceBlock(_) => SSZ,
             _ => JSON,
         }
     }
@@ -871,6 +880,22 @@ pub mod tests {
         assert_eq!(sent[1].1, Some(("Eth-Blob-Data-Included", "false")), "no blobs");
         let signed_envelope = [&at(signed_at)[..], &signatures[1], &envelope].concat();
         assert_eq!(sent[1].2, signed_envelope, "the signed envelope alone");
+    }
+
+    #[test]
+    fn only_block_production_asks_for_ssz_back() {
+        let fork = ForkName::Pq;
+        let publish = [BeaconRequest::PublishBlock(fork), BeaconRequest::PublishEnvelope {
+            fork,
+            blobs: true,
+        }];
+        for request in publish {
+            assert_eq!((request.content_type(), request.accept()), (SSZ, JSON));
+        }
+        let produce = BeaconRequest::ProduceBlock(fork);
+        assert_eq!((produce.content_type(), produce.accept()), (SSZ, SSZ));
+        let attestation_data = BeaconRequest::AttestationData;
+        assert_eq!((attestation_data.content_type(), attestation_data.accept()), (JSON, JSON));
     }
 
     #[test]
