@@ -292,6 +292,31 @@ mod tests {
         assert!(Selections::parse(b"{}").is_err());
     }
 
+    /// charon's `errorResponse` for a partly failed batch: the results stay
+    /// in `data`, so a proof survives a `LATE` entry.
+    #[test]
+    fn a_refused_batch_still_carries_its_proofs() {
+        let commitment = format!("0x{}", "c1".repeat(N));
+        let node = |byte: &str| format!("0x{}", byte.repeat(32));
+        let body = format!(
+            r#"{{"code":400,"message":"some entries failed","failures":[{{"index":1,"message":"LATE: past the duty's cutoff"}}],"data":[{{"validator_index":"7","leaf_index":"16777217","commitment":"{commitment}","proof":{{"rows_root":"{}","branch":["{}","{}"]}}}},{{"validator_index":"9","leaf_index":"16777217","commitment":null,"proof":null}}]}}"#,
+            node("aa"),
+            node("bb"),
+            node("cc")
+        );
+        let reply = SharesReply::parse(body.as_bytes()).unwrap();
+        assert_eq!(reply.failures.len(), 1);
+        assert_eq!(
+            (reply.failures[0].index, reply.failures[0].message.as_str()),
+            (1, "LATE: past the duty's cutoff")
+        );
+        let proof = reply.results[0].proof.as_ref().unwrap();
+        assert_eq!(proof.len(), N + 3 * 32);
+        assert_eq!((&proof[..N], &proof[N..N + 32]), (&[0xc1; N][..], &[0xaa; 32][..]));
+        assert!(reply.results[1].proof.is_none());
+        assert_eq!((reply.results[0].validator_index, reply.results[0].leaf), (7, 16777217));
+    }
+
     #[test]
     fn partials_hold_as_many_blocks_as_fit() {
         let chains = 46;

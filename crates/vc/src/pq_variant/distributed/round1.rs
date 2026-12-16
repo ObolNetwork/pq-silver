@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use silver_common::{SLOTS_PER_EPOCH, ssz_view::XMSSPubkey};
 
@@ -20,19 +20,30 @@ struct Posted {
     leaf: u32,
 }
 
+/// What became of a key's attestation of an epoch. Every state but a failed
+/// post is final, so each duty costs shares and a log line once.
+enum Round1 {
+    Posted {
+        slot: u64,
+    },
+    Refused,
+    /// A reorg moved the duty: the leaf stays bound to the first slot.
+    Moved,
+}
+
 /// Each attestation's round-1 shares, posted to the middleware once per key
 /// and epoch: an epoch ahead from slot 20, and at once for the rest of the
 /// current epoch after a start.
 pub struct Round1Posts {
     keys: Arc<DvKeys>,
-    posted: Vec<Posted>,
+    epochs: HashMap<(XMSSPubkey, u64), Round1>,
     in_flight: Option<(RequestId, Vec<Posted>)>,
     retry_from: u64,
 }
 
 impl Round1Posts {
     pub fn new(keys: Arc<DvKeys>) -> Self {
-        Self { keys, posted: Vec::new(), in_flight: None, retry_from: 0 }
+        Self { keys, epochs: HashMap::new(), in_flight: None, retry_from: 0 }
     }
 
     pub fn keys(&self) -> &DvKeys {
@@ -51,7 +62,7 @@ impl Round1Posts {
             return;
         }
         let current = slot / SLOTS_PER_EPOCH;
-        self.posted.retain(|posted| posted.epoch >= current);
+        self.epochs.retain(|&(_, epoch), _| epoch >= current);
 
         let mut entries = Vec::new();
         let mut posting = Vec::new();
@@ -61,19 +72,18 @@ impl Round1Posts {
             }
             for duty in duties.iter().filter(|duty| duty.slot >= slot) {
                 let pubkey = pubkey_of(duty.key);
-                match self.posted.iter().find(|p| p.pubkey == pubkey && p.epoch == epoch) {
-                    Some(posted) if posted.slot == duty.slot => continue,
-                    // A reorg moved the duty: the leaf stays bound to the
-                    // first slot, so this epoch's attestation is missed.
-                    Some(posted) => {
+                match self.epochs.get_mut(&(pubkey, epoch)) {
+                    Some(Round1::Posted { slot: bound }) if *bound != duty.slot => {
                         silver_log::warn!(
                             epoch,
-                            bound = posted.slot,
+                            bound = *bound,
                             moved_to = duty.slot,
-                            "DV attestation leaf bound to another slot"
+                            "DV attestation leaf bound to another slot: missed"
                         );
+                        self.epochs.insert((pubkey, epoch), Round1::Moved);
                         continue;
                     }
+                    Some(_) => continue,
                     None => {}
                 }
                 let Some(key) = self.keys.get(&pubkey) else { continue };
@@ -90,7 +100,8 @@ impl Round1Posts {
                         entries.push(entry);
                     }
                     Err(error) => {
-                        silver_log::warn!(slot = duty.slot, error, "DV round-1 shares refused")
+                        silver_log::warn!(slot = duty.slot, error, "DV round-1 shares refused");
+                        self.epochs.insert((pubkey, epoch), Round1::Refused);
                     }
                 }
             }
@@ -99,7 +110,9 @@ impl Round1Posts {
             return;
         }
         silver_log::info!(slot, entries = entries.len(), "posting DV round-1 shares");
-        self.posted.extend_from_slice(&posting);
+        for posted in &posting {
+            self.epochs.insert((posted.pubkey, posted.epoch), Round1::Posted { slot: posted.slot });
+        }
         self.in_flight = Some((requests.dv_selections(&entries), posting));
     }
 
@@ -140,9 +153,9 @@ impl Round1Posts {
     /// Unsent or unanswered entries are posted again from the next slot.
     pub fn on_failed(&mut self, id: RequestId, slot: u64) {
         let Some((_, failed)) = self.in_flight.take_if(|(sent, _)| *sent == id) else { return };
-        self.posted.retain(|posted| {
-            !failed.iter().any(|f| (f.pubkey, f.epoch) == (posted.pubkey, posted.epoch))
-        });
+        for posted in failed {
+            self.epochs.remove(&(posted.pubkey, posted.epoch));
+        }
         self.retry_from = slot + 1;
     }
 }

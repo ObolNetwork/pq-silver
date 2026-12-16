@@ -277,3 +277,6 @@ impl DvKey {
         Ok(PartialBlocks { operator: self.operator as u8, leaf, chains, blocks: &blocks }.encode())
     }
 }
+
+#[cfg(test)]
+mod tests;

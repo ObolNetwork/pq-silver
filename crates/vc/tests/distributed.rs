@@ -374,8 +374,12 @@ impl Drop for Killed {
 }
 
 /// The client's VC spine is a named shared-memory region: one client at a
-/// time on a host.
-static ONE_CLIENT: Mutex<()> = Mutex::new(());
+/// time on a host, across test processes too.
+fn one_client() -> fs::File {
+    let lock = fs::File::create(concat!(env!("CARGO_TARGET_TMPDIR"), "/silver-vc.lock")).unwrap();
+    lock.lock().unwrap();
+    lock
+}
 
 struct Outcome {
     posted_entries: usize,
@@ -386,7 +390,7 @@ struct Outcome {
 /// Runs the client until the middleware combines a signature, or past the
 /// duty's slot.
 fn run(proof_only: bool, send_proofs: bool) -> Outcome {
-    let _one = ONE_CLIENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _one = one_client();
     let dir = tempfile::tempdir().unwrap();
     let (chain, duty) = chain(dir.path());
     let pubkey = fs::read_to_string(format!("{FIXTURES}/pubkey.hex")).unwrap().trim().to_owned();
