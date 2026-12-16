@@ -173,16 +173,96 @@ fn round_two_refuses_a_bad_selection_and_a_second_root() {
 
     let mut wrong = selection;
     wrong.rho[0] ^= 1;
-    assert!(key.attestation_partials(slot, &[0xa1; 32], &wrong).is_err(), "rho off the commitment");
+    assert!(
+        key.attestation_partials(slot, 0, &[0xa1; 32], &wrong).is_err(),
+        "rho off the commitment"
+    );
 
-    let partials = key.attestation_partials(slot, &[0xa1; 32], &selection).unwrap();
+    let partials = key.attestation_partials(slot, 0, &[0xa1; 32], &selection).unwrap();
     assert_eq!(partials.len(), 2);
-    assert_eq!(key.attestation_partials(slot, &[0xa1; 32], &selection).unwrap(), partials);
-    let second = key.attestation_partials(slot, &[0xa2; 32], &selection).err().unwrap();
-    assert!(second.contains("refused"), "{second}");
+    assert_eq!(key.attestation_partials(slot, 0, &[0xa1; 32], &selection).unwrap(), partials);
+    let second = key.attestation_partials(slot, 0, &[0xa2; 32], &selection).err().unwrap();
+    assert!(second.contains("double vote"), "{second}");
 
     let mut foreign = selection;
     foreign.quorums = [13; MAX_DV_QUORUMS];
-    assert!(key.attestation_partials(slot, &[0xa1; 32], &foreign).is_err());
+    assert!(key.attestation_partials(slot, 0, &[0xa1; 32], &foreign).is_err());
     let _: DvSelection = foreign;
+}
+
+/// Operators 0 and 2, who form ρ in `QUORUM` with the key under test.
+struct Peers {
+    others: [Signer; 2],
+    combiner: Combiner,
+}
+
+impl Peers {
+    fn new(dir: &Path) -> Self {
+        let combiner = Combiner::open(
+            Path::new(&format!("{FIXTURES}/keystore-0.json")),
+            Path::new(&format!("{FIXTURES}/cache.ssz")),
+        )
+        .unwrap();
+        Self { others: [other(dir, 0), other(dir, 2)], combiner }
+    }
+
+    /// Takes the key's round-0 share past its vote record, as a share
+    /// posted before a later vote would have been.
+    fn selection(&self, key: &DvKey, slot: u64) -> DvSelection {
+        let leaf = key.attestation_leaf(slot / SLOTS_PER_EPOCH).unwrap();
+        let context = round1_context(&key.pubkey, DUTY_ATTESTATION, slot, 0);
+        let share =
+            |signer: &Signer| signer.round1_share(leaf, &members(QUORUM), &context).unwrap();
+        let shares = [share(&self.others[0]), share(&key.signer), share(&self.others[1])];
+        let rho = self.combiner.combine_round1(leaf, &members(QUORUM), &shares).unwrap();
+        let mut quorums = [0; MAX_DV_QUORUMS];
+        quorums[0] = QUORUM;
+        DvSelection { leaf, rho, quorums, quorum_count: 1 }
+    }
+
+    fn sign(&self, key: &DvKey, source: u64, target: u64, root: u8) -> Result<(), String> {
+        let slot = target * SLOTS_PER_EPOCH + 4;
+        let selection = self.selection(key, slot);
+        key.attestation_partials(slot, source, &[root; 32], &selection).map(drop)
+    }
+}
+
+#[test]
+fn round_two_refuses_double_surrounding_and_surrounded_votes() {
+    let dir = tempfile::tempdir().unwrap();
+    let peers = Peers::new(dir.path());
+    let keys = DvKeys::load(&config(dir.path(), true)).unwrap();
+    let key = &keys.keys[0];
+
+    peers.sign(key, 2, 3, 0xa1).unwrap();
+    peers.sign(key, 2, 3, 0xa1).expect("the same vote again");
+    let double = peers.sign(key, 2, 3, 0xa2).unwrap_err();
+    assert!(double.contains("double vote"), "{double}");
+    let surrounding = peers.sign(key, 1, 4, 0xa3).unwrap_err();
+    assert!(surrounding.contains("surrounding vote"), "{surrounding}");
+
+    peers.sign(key, 3, 6, 0xa4).unwrap();
+    let surrounded = peers.sign(key, 4, 5, 0xa5).unwrap_err();
+    assert!(surrounded.contains("surrounded"), "{surrounded}");
+    let round1 = key.attestation_shares(7, 5 * SLOTS_PER_EPOCH + 4, 3).err().unwrap();
+    assert!(round1.contains("surrounded"), "no round-1 share either: {round1}");
+    key.attestation_shares(7, 6 * SLOTS_PER_EPOCH + 4, 3).expect("the signed target is harmless");
+
+    drop(keys);
+    let keys = DvKeys::load(&config(dir.path(), false)).unwrap();
+    let key = &keys.keys[0];
+    assert!(peers.sign(key, 4, 5, 0xa5).unwrap_err().contains("surrounded"), "after a restart");
+    assert!(peers.sign(key, 2, 7, 0xa6).unwrap_err().contains("surrounding"), "after a restart");
+    peers.sign(key, 6, 7, 0xa7).unwrap();
+}
+
+#[test]
+fn a_start_without_a_vote_record_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), true);
+    drop(DvKeys::load(&config).unwrap());
+    let pubkey = fs::read_to_string(format!("{FIXTURES}/pubkey.hex")).unwrap();
+    fs::remove_file(config.records_dir.join(format!("0x{}.votes", pubkey.trim()))).unwrap();
+    let refused = DvKeys::load(&config).err().unwrap();
+    assert!(refused.to_string().contains("no vote record"), "not re-made on resume: {refused}");
 }

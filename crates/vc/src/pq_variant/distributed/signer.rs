@@ -49,11 +49,15 @@ impl DvSigner {
     /// carries the preferred quorums, the rest follow at once.
     pub fn work(&mut self, mut answered: impl FnMut(&SignRequest, SignAnswer)) -> bool {
         let Some(request) = self.signs.pop_front() else { return false };
-        let KeyWork::DvPartial { signing_root, selection } = request.work else {
-            unreachable!("only partials are queued")
+        let (
+            SignPurpose::Attestation { source_epoch, .. },
+            KeyWork::DvPartial { signing_root, selection },
+        ) = (request.purpose, request.work)
+        else {
+            unreachable!("only attestation partials are queued")
         };
         let key = self.keys.get(&request.pubkey).expect("a key of this shard");
-        match key.attestation_partials(request.slot, &signing_root, &selection) {
+        match key.attestation_partials(request.slot, source_epoch, &signing_root, &selection) {
             Ok(partials) => {
                 for partial in partials {
                     answered(&request, SignAnswer::Signature(partial));
