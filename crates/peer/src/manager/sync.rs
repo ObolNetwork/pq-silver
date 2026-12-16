@@ -107,6 +107,14 @@ impl PeerManager {
         self.status.as_ref()
     }
 
+    pub fn set_wall_slot(&mut self, slot: u64) {
+        self.wall_slot = slot;
+    }
+
+    pub(super) fn metadata_grace(&self, protocol: StreamProtocol) -> bool {
+        protocol.is_metadata() && self.wall_slot < super::METADATA_GRACE_SLOTS
+    }
+
     pub fn metadata(&self) -> &[u8; METADATA_SIZE] {
         &self.metadata
     }

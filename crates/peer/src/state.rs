@@ -103,6 +103,8 @@ pub(crate) struct PeerState {
     /// completes.
     pub goodbye_sent: bool,
     pub late_attestations: u64,
+    /// Premature outbound RPC closes excused on this connection.
+    pub forgiven_resets: u8,
 
     // Graylisted but kept for data-column coverage; dedups the spare log.
     pub evict_spared: bool,
@@ -148,6 +150,7 @@ impl Default for PeerState {
             last_breakdown: ScoreBreakdown::default(),
             goodbye_sent: false,
             late_attestations: 0,
+            forgiven_resets: 0,
             evict_spared: false,
             is_trusted: false,
         }
@@ -191,6 +194,7 @@ impl PeerState {
         self.last_breakdown = ScoreBreakdown::default();
         self.goodbye_sent = false;
         self.late_attestations = 0;
+        self.forgiven_resets = 0;
         self.evict_spared = false;
         self.is_trusted = false;
     }

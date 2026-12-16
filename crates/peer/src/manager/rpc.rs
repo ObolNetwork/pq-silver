@@ -145,6 +145,15 @@ impl PeerManager {
         request_id: u64,
         protocol: StreamProtocol,
     ) -> bool {
+        // On a PQ devnet every peer can be missing the same backfill range.
+        // Retry elsewhere without banning all of our block sources.
+        if matches!(
+            protocol,
+            StreamProtocol::BeaconBlocksByRange | StreamProtocol::BeaconBlocksByRoot
+        ) && self.current_format() == silver_common::ForkName::Pq
+        {
+            return false;
+        }
         let Some(attempt) = self.outbound_attempts.iter().find(|attempt| {
             attempt.request_id == request_id &&
                 attempt.peer_id == peer &&
@@ -460,7 +469,10 @@ impl PeerManager {
                         let protocol = stream_id.protocol();
                         let owed = error != RPC_ERR_RESOURCE_UNAVAILABLE ||
                             self.owed_the_request(stream_id.peer(), application_id, protocol);
-                        if let Some(severity) = severity_for_error_response(error, protocol, owed) {
+                        if !self.metadata_grace(protocol) &&
+                            let Some(severity) =
+                                severity_for_error_response(error, protocol, owed)
+                        {
                             self.handle_event(
                                 PeerEvent::RpcMisbehaviour {
                                     p2p_peer: stream_id.peer(),
@@ -745,7 +757,9 @@ impl PeerManager {
 mod tests {
     use std::time::Duration;
 
-    use silver_common::{Enr, Identify, IpBytes, Keypair, P2pStreamId, RequestId};
+    use silver_common::{
+        Enr, ForkName, GossipDomain, Identify, IpBytes, Keypair, P2pStreamId, RequestId,
+    };
     use silver_config::ScoreParams;
 
     use super::*;
@@ -1319,6 +1333,87 @@ mod tests {
     }
 
     #[test]
+    fn metadata_startup_grace_does_not_spend_the_connection_reset_allowance() {
+        let now = Instant::now();
+        let peer = connection_id(1);
+        for protocol in [StreamProtocol::Metadata, StreamProtocol::MetadataV4] {
+            let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+            connect(&mut mgr, &mut cap, peer, 1, now);
+            let stream_id = P2pStreamId::new(peer, 13, protocol, false);
+            let close = |mgr: &mut PeerManager| {
+                mgr.handle_event(
+                    PeerEvent::P2pStreamClosed { stream_id, application_id: Some(7) },
+                    now,
+                    &mut |_| {},
+                );
+            };
+            let error = |mgr: &mut PeerManager| {
+                mgr.on_rpc_inbound(
+                    RpcInbound::Response(RpcResponseInbound {
+                        application_id: 7,
+                        stream_id,
+                        response: RpcResponse::Error {
+                            error: RPC_ERR_SERVER_ERROR,
+                            msg: [0; 256],
+                            len: 0,
+                        },
+                    }),
+                    now,
+                    &mut |_| {},
+                );
+            };
+
+            for slot in [0, 9] {
+                mgr.set_wall_slot(slot);
+                error(&mut mgr);
+                for _ in 0..5 {
+                    close(&mut mgr);
+                }
+                assert_eq!(mgr.peers[&peer].application_score, 0.0);
+                assert_eq!(mgr.peers[&peer].forgiven_resets, 0);
+            }
+            mgr.set_wall_slot(10);
+            error(&mut mgr);
+            let after_error = mgr.peers[&peer].application_score;
+            assert!(after_error < 0.0);
+            for _ in 0..3 {
+                close(&mut mgr);
+            }
+            assert_eq!(mgr.peers[&peer].application_score, after_error);
+            close(&mut mgr);
+            assert!(mgr.peers[&peer].application_score < after_error);
+        }
+    }
+
+    #[test]
+    fn pq_block_unavailable_finishes_the_chase_without_scoring_the_peer() {
+        let now = Instant::now();
+        let peer = connection_id(1);
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        mgr.set_active_gossip_domains(GossipDomain::new([0; 4], ForkName::Pq), None, &mut |_| {});
+        let id = u64::from(RequestId { kind: DataKind::Block, origin: Origin::Live, seq: 5 });
+        issue_by_root(&mut mgr, &mut cap, id, now);
+        send_status(&mut mgr, &mut cap, peer, make_status_v2([0; 4], [0; 32], 0, [3; 32], 1));
+        assert!(!mgr.owed_the_request(peer, id, StreamProtocol::BeaconBlocksByRange));
+        let before = mgr.peers[&peer].application_score;
+        mgr.on_rpc_inbound(
+            RpcInbound::Response(RpcResponseInbound {
+                application_id: id,
+                stream_id: P2pStreamId::new(peer, 13, StreamProtocol::BeaconBlocksByRoot, false),
+                response: RpcResponse::Error {
+                    error: RPC_ERR_RESOURCE_UNAVAILABLE,
+                    msg: [0; 256],
+                    len: 0,
+                },
+            }),
+            now,
+            &mut |_| {},
+        );
+        assert_eq!(mgr.peers[&peer].application_score, before);
+        assert_eq!(mgr.drain_finished_requests().collect::<Vec<_>>(), [(id, peer, false)]);
+    }
+
+    #[test]
     fn resource_unavailable_by_root_only_penalizes_an_advertised_head() {
         let now = Instant::now();
         let peer = connection_id(1);
@@ -1389,6 +1484,7 @@ mod tests {
             &mut |c| cap.0.push(c),
         );
 
+        assert_eq!(mgr.peers[&connection_id(1)].forgiven_resets, 1);
         assert!(mgr.outbound_attempts.is_empty());
         assert_eq!(
             mgr.drain_finished_requests().next(),
@@ -1451,6 +1547,7 @@ mod tests {
         assert_eq!(mgr.drain_finished_requests().collect::<Vec<_>>(), [(id, peer, false)]);
         assert_eq!(mgr.outbound_attempts[0].request_id, sibling_id);
         assert_eq!(mgr.peers[&peer].outbound_in_flight[ord], 1);
+        assert_eq!(mgr.peers[&peer].forgiven_resets, 0);
         assert_eq!(mgr.peers[&peer].application_score, -10.0);
     }
 

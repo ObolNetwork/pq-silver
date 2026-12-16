@@ -65,6 +65,10 @@ const SHORT_LIVED_DIAL_BACKOFF: Duration = Duration::from_secs(15 * 60);
 /// Goodbye reason shared with lighthouse/prysm: routine excess-peer shed,
 /// and the remote is expected back.
 const GOODBYE_TOO_MANY_PEERS: u64 = 129;
+/// A peer may reset requests before it is ready to serve them.
+const FORGIVEN_RESETS: u8 = 3;
+/// Some clients do not serve metadata until shortly after genesis.
+const METADATA_GRACE_SLOTS: u64 = 10;
 /// Deadweight shed: at most this many idle peers per tick, collected during
 /// the rescore pass so no extra walk of the population is needed.
 const MAX_IDLE_GOODBYES: usize = 32;
@@ -222,6 +226,8 @@ pub struct PeerManager {
     /// `BlocksByRange`.
     pub(crate) custody_columns: u128,
     column_retention_start: u64,
+    /// Zero before genesis. A manager without a clock gets no startup grace.
+    wall_slot: u64,
 
     pub(crate) outbound_attempts: Vec<attempts::OutboundAttempt>,
     /// `(request_id, peer, delivered)` per *logical* request that has ended —
@@ -316,6 +322,7 @@ impl PeerManager {
             earliest_available_slot: u64::MAX,
             custody_columns,
             column_retention_start: 0,
+            wall_slot: u64::MAX,
             outbound_attempts: Vec::with_capacity(PEERS_CAP),
             finished_requests: Vec::with_capacity(PEERS_CAP),
             column_candidates: Vec::with_capacity(PEERS_CAP),
@@ -397,30 +404,24 @@ impl PeerManager {
                 self.finish_rpc_cancellation(application_id, peer, protocol);
             }
             PeerEvent::P2pStreamClosed { stream_id, application_id } => {
-                // Premature close on an outgoing request-response stream —
-                // the peer FIN'd or RST'd before the response terminator
-                // (`Complete`/`Error`) was observed. `MidTolerance`
-                // accumulates a signal without fast-banning over a
-                // single flaky session. Gossip / identity streams don't
-                // have the same completion model — no penalty. `Unset`
-                // means multistream-select hadn't negotiated yet, also
-                // skipped (the close there is a protocol-negotiation
-                // failure, distinct from a premature RPC termination).
-                // Incoming closes are exempt: that's the requester's
-                // read-timeout giving up on our slow response — penalising
-                // it blames the wrong side.
                 let protocol = stream_id.protocol();
-                if protocol.is_request_response() && protocol != StreamProtocol::Unset {
-                    silver_log::warn!(
-                        ?protocol,
-                        incoming = stream_id.is_incoming(),
-                        "stream close misbehaviour"
-                    );
-                    if !stream_id.is_incoming() &&
-                        self.fail_outbound_request(application_id, stream_id.peer(), protocol)
+                let peer = stream_id.peer();
+                // Release the attempt even when the peer gets grace. Incoming
+                // streams and attempts we cancelled never spend the allowance.
+                if !stream_id.is_incoming() &&
+                    protocol.is_request_response() &&
+                    protocol != StreamProtocol::Unset &&
+                    self.fail_outbound_request(application_id, peer, protocol) &&
+                    !self.metadata_grace(protocol)
+                {
+                    if let Some(state) = self.peers.get_mut(&peer) &&
+                        state.forgiven_resets < FORGIVEN_RESETS
                     {
+                        state.forgiven_resets += 1;
+                        silver_log::debug!(?peer, ?protocol, "early rpc stream close excused");
+                    } else {
                         self.on_rpc_misbehaviour(
-                            stream_id.peer(),
+                            peer,
                             RpcSeverity::MidTolerance,
                             "premature rpc stream close",
                         );

@@ -6,7 +6,7 @@ use std::{
 
 use alloy_rlp::{Decodable, Encodable, decode_exact};
 use flux::utils::ArrayVec;
-use rand::RngCore as _;
+use rand::{Rng as _, RngCore as _};
 use rustc_hash::{FxHashMap, FxHashSet};
 use secp256k1::{SECP256K1, SecretKey};
 use silver_common::{Enr, NodeId};
@@ -932,10 +932,24 @@ impl DiscV5 {
         if include_self {
             distances.push(0);
         }
+        // Half of random node IDs are at distance 256, a quarter at 255,
+        // and so on. Each set bit is the weight of an available distance.
+        // Remove each pick so even a full request needs no duplicate retries.
+        let mut rng = rand::thread_rng();
+        let mut weights = u64::MAX;
         while distances.len() < n {
-            let d = rand::random::<u8>() as u64 + 1; // 1..=256
-            if !distances.iter().any(|&x| x == d) {
-                distances.push(d);
+            let mut ticket = rng.gen_range(0..weights);
+            let mut choices = weights;
+            loop {
+                let zeros = choices.leading_zeros();
+                let weight = (1u64 << 63) >> zeros;
+                if ticket < weight {
+                    distances.push(256 - u64::from(zeros));
+                    weights -= weight;
+                    break;
+                }
+                ticket -= weight;
+                choices -= weight;
             }
         }
         distances
@@ -1566,6 +1580,21 @@ mod tests {
             }
         });
         out
+    }
+
+    #[test]
+    fn lookup_samples_distinct_populated_distances_and_reserves_self() {
+        for include_self in [false, true] {
+            for count in [1, 6, NUM_DISTANCES_TO_REQUEST + 1] {
+                let distances = DiscV5::random_distances(count, include_self);
+                assert_eq!(distances.len(), count.min(NUM_DISTANCES_TO_REQUEST));
+                assert_eq!(distances.first() == Some(&0), include_self);
+                for (i, &distance) in distances.iter().enumerate().skip(usize::from(include_self)) {
+                    assert!((193..=256).contains(&distance));
+                    assert!(!distances.as_slice()[..i].contains(&distance));
+                }
+            }
+        }
     }
 
     fn collect_events(node: &mut DiscV5) -> Vec<DiscoveryEvent> {

@@ -810,6 +810,7 @@ impl Tile<SilverSpine> for Controller {
         if let Some(slot) =
             wall_slot.or_else(|| latest_status_event.as_ref().map(|status| status.2))
         {
+            self.peer_manager.set_wall_slot(slot);
             self.peer_manager
                 .set_column_retention_start(self.spec.data_column_retention_start_slot(slot));
         }

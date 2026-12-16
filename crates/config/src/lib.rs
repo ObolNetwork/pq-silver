@@ -804,6 +804,17 @@ mod tests {
     }
 
     #[test]
+    fn partial_peer_scoring_uses_defaults_and_validates_the_result() {
+        let config = |params: &str| {
+            Config::from_toml(&format!("[peer_score_params]\n{params}"), Overrides::default())
+        };
+        let configured = config("publish_threshold = -123.0").unwrap().peer_score_params();
+        assert_eq!(configured.publish_threshold, -123.0);
+        assert_eq!(configured.d, ScoreParams::default().d);
+        assert!(config("d_out = 99").is_err());
+    }
+
+    #[test]
     fn surround_detection_defaults_on_only_with_all_attestation_subnets() {
         let config = |toml: &str| Config::from_toml(toml, Overrides::default()).unwrap();
 
