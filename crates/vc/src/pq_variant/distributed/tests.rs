@@ -146,7 +146,7 @@ fn a_round_zero_post_repeats_the_batch_round_zero() {
     round1.on_reply(batch[0].0, br#"{"data":[]}"#);
 
     let mut requests = BeaconRequests::default();
-    let id = round1.post_round0(&[duty(36), duty(37)], |_| pubkey, &mut requests);
+    let id = round1.post_round0(34, &[duty(36), duty(37)], |_| pubkey, &mut requests);
     let mut sent = Vec::new();
     requests.drain(|sent_id, _, _, body| {
         sent.push((sent_id, serde_json::from_slice::<Vec<Value>>(body).unwrap()))
@@ -291,4 +291,76 @@ fn a_start_without_a_vote_record_is_refused() {
     fs::remove_file(config.records_dir.join(format!("0x{}.votes", pubkey.trim()))).unwrap();
     let refused = DvKeys::load(&config).err().unwrap();
     assert!(refused.to_string().contains("no vote record"), "not re-made on resume: {refused}");
+}
+
+/// The round-0 entries `round1` posts at `slot`, for no new duties.
+fn refetched(round1: &mut Round1Posts, slot: u64) -> Vec<(RequestId, Vec<Value>)> {
+    let pubkey = round1.keys().keys[0].pubkey;
+    let mut requests = BeaconRequests::default();
+    round1.post_due(slot, [(1, &[]), (2, &[])], |_| pubkey, &mut requests);
+    let mut sent = Vec::new();
+    requests.drain(|id, _, _, body| sent.push((id, serde_json::from_slice(body).unwrap())));
+    sent
+}
+
+#[test]
+fn a_missing_proof_is_refetched_twice_until_the_duty() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = DvConfig { proof_only: true, ..config(dir.path(), true) };
+    let keys = Arc::new(DvKeys::load(&config).unwrap());
+    let mut round1 = Round1Posts::new(Arc::clone(&keys));
+    let no_proof = br#"{"data":[]}"#;
+
+    let batch = post(&mut round1, 33, duty(70));
+    assert!(refetched(&mut round1, 33).is_empty(), "the batch is unanswered");
+    round1.on_reply(batch[0].0, no_proof);
+    assert!(refetched(&mut round1, 33).is_empty(), "from the next slot");
+    for slot in [34, 35] {
+        let sent = refetched(&mut round1, slot);
+        let [(id, entries)] = sent.as_slice() else { panic!("one refetch: {sent:?}") };
+        assert_eq!(entries[0]["slot"], "36");
+        assert_eq!(entries[0]["randomness_shares"].as_array().unwrap().len(), 1);
+        round1.on_reply(*id, no_proof);
+    }
+    assert!(refetched(&mut round1, 36).is_empty(), "two refetches at most");
+
+    let mut round1 = Round1Posts::new(keys);
+    let batch = post(&mut round1, 33, duty(70));
+    let combiner = Combiner::open(
+        Path::new(&format!("{FIXTURES}/keystore-0.json")),
+        Path::new(&format!("{FIXTURES}/cache.ssz")),
+    )
+    .unwrap();
+    let leaf = (1 << 24) + 1;
+    let proof = combiner.commitment_proof(leaf).unwrap();
+    let hex0x = |bytes: &[u8]| format!("0x{}", hex::encode(bytes));
+    let reply = json!({"data": [{
+        "validator_index": "7",
+        "leaf_index": leaf.to_string(),
+        "commitment": hex0x(&proof[..N]),
+        "proof": {
+            "rows_root": hex0x(&proof[N..N + 32]),
+            "branch": proof[N + 32..].chunks(32).map(hex0x).collect::<Vec<_>>(),
+        },
+    }]});
+    round1.on_reply(batch[0].0, reply.to_string().as_bytes());
+    assert!(refetched(&mut round1, 34).is_empty(), "the proof is held");
+}
+
+#[test]
+fn no_proof_is_refetched_after_the_duty_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = DvKeys::load(&DvConfig { proof_only: true, ..config(dir.path(), true) }).unwrap();
+    let pubkey = keys.keys[0].pubkey;
+    let mut round1 = Round1Posts::new(Arc::new(keys));
+    let mut requests = BeaconRequests::default();
+    round1.post_due(33, [(1, &[duty(34)]), (2, &[])], |_| pubkey, &mut requests);
+    let mut ids = Vec::new();
+    requests.drain(|id, _, _, _| ids.push(id));
+    round1.on_reply(ids[0], br#"{"data":[]}"#);
+
+    let sent = refetched(&mut round1, 34);
+    assert_eq!(sent.len(), 1, "in the duty's slot");
+    round1.on_reply(sent[0].0, br#"{"data":[]}"#);
+    assert!(refetched(&mut round1, 35).is_empty(), "past the duty's slot");
 }

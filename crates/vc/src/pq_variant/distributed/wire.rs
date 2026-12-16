@@ -199,6 +199,7 @@ pub struct SharesResult {
 }
 
 /// The reply to a selections POST, a 200 or a 400 that lists failed entries.
+#[derive(Default)]
 pub struct SharesReply {
     pub results: Vec<SharesResult>,
     pub failures: Vec<FailureJson>,

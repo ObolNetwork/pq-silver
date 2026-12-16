@@ -82,7 +82,7 @@ impl DvAttestations {
         }
         match retry.stage {
             RetryStage::Post => {
-                match self.round1.post_round0(&retry.attesters, pubkey_of, requests) {
+                match self.round1.post_round0(slot, &retry.attesters, pubkey_of, requests) {
                     Some(id) => retry.stage = RetryStage::Posting(id),
                     None => self.rho_retry = None,
                 }
