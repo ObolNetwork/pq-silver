@@ -127,8 +127,12 @@ impl BeaconNode {
             self.calls.unsent(request);
             return on_event(BeaconEvent::Failed { id, request, transient: true });
         }
-        let media = request.media_type();
-        let mut headers = [("Accept", media), ("Content-Type", media), ("", ""), ("", "")];
+        let mut headers = [
+            ("Accept", request.accept()),
+            ("Content-Type", request.content_type()),
+            ("", ""),
+            ("", ""),
+        ];
         let optional = [
             request.consensus_version().map(|v| ("Eth-Consensus-Version", v)),
             request.extra_header(),
