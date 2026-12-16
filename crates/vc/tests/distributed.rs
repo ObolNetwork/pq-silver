@@ -77,7 +77,9 @@ struct Middleware {
     combiner: Combiner,
     others: Vec<(usize, Signer)>,
     duty: Duty,
-    proofs: bool,
+    /// The first post, counting from 1, whose reply carries proofs.
+    proofs_from_post: Option<usize>,
+    posts: usize,
     /// Forms ρ only once a round-0 post arrives. charon instead forms it
     /// from its peers' round 0, and answers the post with a DUPLICATE.
     withhold_rho: bool,
@@ -99,6 +101,8 @@ impl Middleware {
     fn selections(&mut self, body: &[u8]) -> Value {
         let entries: Vec<Value> = serde_json::from_slice(body).unwrap();
         self.posted_entries += entries.len();
+        self.posts += 1;
+        let proofs = self.proofs_from_post.is_some_and(|first| self.posts >= first);
         let mut data = Vec::new();
         for entry in &entries {
             let slot: u64 = entry["slot"].as_str().unwrap().parse().unwrap();
@@ -137,7 +141,7 @@ impl Middleware {
                 "commitment": null,
                 "proof": null,
             });
-            if self.proofs {
+            if proofs {
                 let proof = self.combiner.commitment_proof(leaf).unwrap();
                 result["commitment"] = json!(hex0x(&proof[..N]));
                 result["proof"] = json!({
@@ -219,7 +223,7 @@ struct Scenario {
     duty_slot: u64,
     source_epoch: u64,
     proof_only: bool,
-    send_proofs: bool,
+    proofs_from_post: Option<usize>,
     withhold_rho: bool,
 }
 
@@ -230,7 +234,7 @@ impl Default for Scenario {
             duty_slot: 36,
             source_epoch: 0,
             proof_only: false,
-            send_proofs: false,
+            proofs_from_post: None,
             withhold_rho: false,
         }
     }
@@ -455,7 +459,8 @@ fn run_in(dir: &Path, scenario: Scenario) -> Outcome {
         combiner,
         others,
         duty,
-        proofs: scenario.send_proofs,
+        proofs_from_post: scenario.proofs_from_post,
+        posts: 0,
         withhold_rho: scenario.withhold_rho,
         round0: None,
         rho: None,
@@ -546,15 +551,24 @@ fn a_full_share_signs_through_the_middleware() {
 fn a_proof_only_share_signs_through_the_middleware() {
     assert_signed_once(run(Scenario {
         proof_only: true,
-        send_proofs: true,
+        proofs_from_post: Some(1),
         ..Scenario::default()
     }));
 }
 
 #[test]
+fn a_proof_only_share_refetches_a_missing_proof() {
+    let refetch = Scenario { proof_only: true, proofs_from_post: Some(2), ..Scenario::default() };
+    let outcome = run(refetch);
+    assert_signed(&outcome);
+    assert_eq!(outcome.posted_entries, 2, "the batch entry, then round 0 alone");
+    assert_eq!(outcome.data_calls, 1);
+}
+
+#[test]
 fn a_proof_only_share_releases_nothing_without_a_proof() {
     let outcome = run(Scenario { proof_only: true, ..Scenario::default() });
-    assert_eq!(outcome.posted_entries, 1);
+    assert_eq!(outcome.posted_entries, 3, "the batch entry, then two refetches");
     assert_eq!((outcome.partials, outcome.signed), (0, false));
 }
 

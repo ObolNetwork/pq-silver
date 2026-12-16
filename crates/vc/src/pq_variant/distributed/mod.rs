@@ -251,6 +251,10 @@ impl DvKey {
         Ok(SharesEntry { validator_index, slot, leaf, rounds })
     }
 
+    pub fn needs_proofs(&self) -> bool {
+        self.signer.proved()
+    }
+
     /// Takes a leaf's commitment proof from a selections reply. A share that
     /// reads the cache has the commitment already.
     pub fn add_proof(&self, leaf: u32, proof: &[u8]) -> Result<(), String> {
