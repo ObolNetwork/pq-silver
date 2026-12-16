@@ -18,8 +18,9 @@ use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, ClAttempt, ClObject, ClObjectKind,
     ClOutcome, EngineNewPayloadEnvelopeReq, EngineReq, ExecutionBlockHeader, GossipTopic,
     IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, MessageId,
-    NewGossipMsg, PayloadValidationStatus, PeerEvent, Pending, PqMeasurement, SignedBlockLayout,
-    SyncNeed, TCacheRead, VerdictStanding, compute_subnet_for_attestation, hex32,
+    NewGossipMsg, PayloadValidationStatus, PeerEvent, Pending, PqEvent, PqMeasurement,
+    SignedBlockLayout, SyncNeed, TCacheRead, VerdictStanding, compute_subnet_for_attestation,
+    hex32,
     measurement::{self, AttemptTrace, StageOwner, StageResult},
     metrics::timed,
     routes::{BeaconState, BlockPin, ControlSlot, EnvelopePin, PayloadCaches, PersistCaches},
@@ -181,6 +182,19 @@ pub(crate) struct PreparedPqAttestation {
     data_root: B256,
     subnet: u64,
     checked: CheckedAttestation,
+}
+
+impl PreparedPqAttestation {
+    fn event(&self) -> PqEvent {
+        PqEvent::Vote {
+            slot: self.checked.target.attestation_slot,
+            committee: SingleAttestationPqView::committee_index(&self.buf) as u16,
+            data: PqEvent::data_id(&self.data_root),
+            position: self.checked.committee_position as u16,
+            committee_len: self.checked.committee_len as u16,
+            validator: self.checked.attester,
+        }
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -819,7 +833,11 @@ impl BeaconStateTile {
                         let p2p_peer = m.stream_id.peer();
                         producers.produce(PeerEvent::LateAttestation { p2p_peer });
                     }
+                    let event = p.event();
                     let feedback = self.commit_pq_attestation(p);
+                    if feedback == Feedback::Accept {
+                        producers.produce(event);
+                    }
                     if m.stream_id == LOCAL_GOSSIP_STREAM_ID && feedback == Feedback::Accept {
                         producers.produce(BeaconStateEvent::LocalAttestation {
                             slot: target.attestation_slot,

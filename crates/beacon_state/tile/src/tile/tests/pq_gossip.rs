@@ -3,7 +3,7 @@ use silver_beacon_state_data::{
     pq_variant::test_signing::SecretKey, xmss::SignatureCheck,
 };
 use silver_common::{
-    ClObjectKind, ForkName, GossipDomain, compute_subnet_for_attestation,
+    ClObjectKind, ForkName, GossipDomain, PqEvent, compute_subnet_for_attestation,
     ssz_hash::hash_attestation_data,
     ssz_view::{
         BEACON_BLOCK_HEADER_SIZE, EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_FIXED_GLOAS,
@@ -187,6 +187,7 @@ fn accepted_local_vote_is_announced_with_its_slot_and_block() {
         pq_tile(&key.public_key(), 0, SLOTS_PER_EPOCH - 1);
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     sink.consume(|_: BeaconStateEvent, _| {});
+    sink.consume(|_: PqEvent, _| {});
     let root = tile.head_block_root();
 
     let mut local_slot = 0;
@@ -202,6 +203,14 @@ fn accepted_local_vote_is_announced_with_its_slot_and_block() {
     }
     tile.flush_votes(&mut adapter.producers);
 
+    let mut votes = Vec::new();
+    sink.consume(|event: PqEvent, _| {
+        if let PqEvent::Vote { slot, validator, position, committee_len, .. } = event {
+            assert!(position < committee_len);
+            votes.push((slot, validator));
+        }
+    });
+    assert_eq!(votes, [(find_committee_for(&tile, 0).0, 0), (local_slot, 1)]);
     let mut announced = Vec::new();
     sink.consume(|event: BeaconStateEvent, _| {
         if let BeaconStateEvent::LocalAttestation { slot, block_root } = event {

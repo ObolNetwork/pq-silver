@@ -13,6 +13,30 @@ Take it from the same release as `silver`; another version may misread the
 node. `Tab` / `Shift-Tab` switch tabs, `↑` / `↓` select a row, `Enter` opens
 it, `/` searches, and `q` quits.
 
+## VC
+
+Run Surfer on the validator client host with the same data directory. The VC tab
+shows the latest key coverage, node health and signer count. Select a slot with
+`↑` or `↓` and press `Enter` for duty outcomes, signing times and beacon node
+calls. `Esc` returns to the table. The last 64 slots are available individually.
+The **all** row covers reports observed since Surfer attached.
+
+Duties belong to the scheduled slot. Jobs include signing and VRF requests that
+finished during the slot, including refusals. A vote means the validator client
+sent data for signing. Check the signed count and publication results separately.
+
+## Attestations
+
+This tab shows individual PQ votes the node accepted from peers or the local
+validator client. Times are milliseconds from the duty slot start to the node
+publishing the validation result. They include validation time. The chart groups
+early and post-slot observations into the first and last bars.
+
+Use `←` and `→` to browse 64 slots and `Home` to return to live updates.
+Select a committee and press `Enter` for its votes. `v` shows every vote in the
+slot and `c` returns to committees. Each vote lists the validator, committee,
+position, acceptance time and the first four bytes of the attestation data root.
+
 ## Events
 
 This tab shows how fast Silver makes each block ready to attest to.
@@ -58,6 +82,7 @@ the node, and the title names its client.
 | `age`, `rtt`, `lost` | Connection age, round-trip time, lost packets |
 | `mesh` | Topics where the peer is in the node's gossip mesh |
 | `p1`…`p7`, `total` | Gossipsub score parts and their sum |
+| `late` | PQ singles verified after their slot midpoint since this peer connected. These counts do not affect its score. |
 
 The score parts:
 

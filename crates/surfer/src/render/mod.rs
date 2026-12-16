@@ -1,13 +1,17 @@
+pub mod attestations;
 pub mod cluster_pane;
 pub mod counters_pane;
 pub mod events;
 pub mod flamegraph_pane;
 pub mod fmt;
 pub mod gossip_pane;
+#[cfg(test)]
+mod orbit_tests;
 pub mod peers_pane;
 pub mod tcaches_pane;
 pub mod tiles_pane;
 pub mod timings_pane;
+pub mod vc_pane;
 
 use ratatui::{
     Frame,
@@ -34,6 +38,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Pane::Peers => peers_pane::draw(f, chunks[1], app),
         Pane::Cluster => cluster_pane::draw(f, chunks[1], app),
         Pane::Gossip => gossip_pane::draw(f, chunks[1], app),
+        Pane::Attestations => app.attestations.draw(f, chunks[1]),
+        Pane::Vc => vc_pane::draw(f, chunks[1], app),
         Pane::Events => app.events.draw(f, chunks[1]),
         Pane::Flamegraph => flamegraph_pane::draw(f, chunks[1], app),
     }
@@ -53,7 +59,17 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
             [Span::styled(format!(" {} ", p.label()), style), Span::raw(" ")]
         })
         .collect();
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    let mut line = Line::from(spans);
+    if line.width() > usize::from(area.width) {
+        line = Line::from(vec![
+            Span::styled(
+                format!(" {} ", app.pane.label()),
+                Style::new().fg(Color::Black).bg(Color::Cyan),
+            ),
+            Span::raw("  Tab next · q quit"),
+        ]);
+    }
+    f.render_widget(Paragraph::new(line), area);
 }
 
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
@@ -64,6 +80,28 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
+    let controls = match app.pane {
+        Pane::Attestations if area.width < 90 => Some("←→ slot ↑↓ row ↵ open/back v/c view"),
+        Pane::Attestations => Some(
+            "Tab pane   ←/→ slot   Home live   ↑/↓ select   Enter filter/back   c committees   v votes",
+        ),
+        Pane::Vc if area.width < 90 && app.drilled_in => Some("↑↓ slot · Esc back · / search"),
+        Pane::Vc if area.width < 90 => Some("↑↓ slot · Enter details · / search"),
+        Pane::Peers if area.width < 110 => Some("←→ sort · r reverse · ↑↓ peer · t top"),
+        Pane::Peers => Some(
+            "Tab pane   ←/→ sort column   r reverse   ↑/↓ peer   t top   / search   n/N next/prev   q quit",
+        ),
+        _ => None,
+    };
+    if let Some(controls) = controls {
+        if app.search.not_found {
+            let message = format!("/{} not found", app.search.pattern());
+            f.render_widget(Paragraph::new(message).style(Style::new().fg(Color::Red)), area);
+        } else {
+            f.render_widget(Paragraph::new(controls), area);
+        }
+        return;
+    }
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let mut spans = vec![
         Span::styled("TAB", bold),
@@ -80,9 +118,13 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         }
     } else if app.drilled_in {
         spans.push(Span::styled("Esc", bold));
-        spans.push(Span::raw(" close plot  "));
+        spans.push(Span::raw(if app.pane == Pane::Vc { " back  " } else { " close plot  " }));
     } else {
-        let enter_action = if app.pane == Pane::Events { " expand  " } else { " expand plot  " };
+        let enter_action = if matches!(app.pane, Pane::Events | Pane::Vc) {
+            " expand  "
+        } else {
+            " expand plot  "
+        };
         spans.push(Span::styled("Enter", bold));
         spans.push(Span::raw(enter_action));
         spans.push(Span::styled("[/]", bold));
@@ -105,6 +147,10 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
 
     let dim = Style::default().fg(Color::DarkGray);
     let build_info = Line::from(app.build_info.as_deref().unwrap_or_default());
+    if spans.iter().map(Span::width).sum::<usize>() + build_info.width() >= area.width as usize {
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
     let [keys, build] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(build_info.width() as u16 + 1)])
             .areas(area);

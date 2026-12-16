@@ -10,10 +10,12 @@ use ratatui::{
 use crate::{app::App, sources::peers::PeerRow};
 
 const NET_COLS: usize = 11;
-pub const COLUMNS: [&str; 21] = [
+pub const COLUMNS: [&str; 22] = [
     "conn", "peer", "addr", "age", "rtt", "lost", "rxb", "txb", "rxdg", "txdg", "strm", "mesh",
-    "p1", "p2", "p3", "p3b", "p4", "p5", "p6", "p7", "total",
+    "p1", "p2", "p3", "p3b", "p4", "p5", "p6", "p7", "total", "late",
 ];
+/// Single votes verified after the slot midpoint, counted since connection.
+const LATE_COL: usize = 21;
 
 const SCORE_COLOR: Color = Color::Magenta;
 
@@ -48,7 +50,8 @@ fn sort_key(row: &PeerRow, col: usize) -> Key {
         })
     } else {
         let Some(s) = &row.scores else {
-            return if col == NET_COLS { Key::Int(0) } else { Key::Float(0.0) };
+            let counted = col == NET_COLS || col == LATE_COL;
+            return if counted { Key::Int(0) } else { Key::Float(0.0) };
         };
         match col {
             11 => Key::Int(s.mesh_count as u128),
@@ -60,6 +63,7 @@ fn sort_key(row: &PeerRow, col: usize) -> Key {
             17 => Key::Float(s.p5_application),
             18 => Key::Float(s.p6_ip_colocation),
             19 => Key::Float(s.p7_behaviour),
+            LATE_COL => Key::Int(s.late_attestations as u128),
             _ => Key::Float(s.total),
         }
     }
@@ -78,33 +82,49 @@ fn compare(a: &Key, b: &Key) -> Ordering {
 }
 
 pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
+    let compact = area.width < 110;
+    let title = if compact {
+        " peers · late > ½ slot "
+    } else {
+        " peers · late = verified after the slot midpoint "
+    };
     if app.peers.is_empty() {
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(" peers — ←/→ sort column · r reverse · t top ");
+        let block = Block::default().borders(Borders::ALL).title(title);
         let inner = block.inner(area);
         f.render_widget(block, area);
         f.render_widget(
-            Paragraph::new("no peer stats yet (connections report after 30s)")
+            Paragraph::new("Waiting for peer stats (up to 30s)")
                 .style(Style::default().fg(Color::DarkGray)),
             inner,
         );
         return;
     }
 
-    let header = Row::new(COLUMNS.iter().enumerate().map(|(i, name)| {
-        let mut style = Style::default().add_modifier(Modifier::BOLD);
-        if i >= NET_COLS {
-            style = style.fg(SCORE_COLOR);
-        }
-        if i == app.peers_sort_col {
-            let arrow = if app.peers_sort_desc { "▼" } else { "▲" };
-            Cell::from(format!("{name}{arrow}")).style(style.fg(Color::Cyan))
-        } else {
-            Cell::from(*name).style(style)
-        }
-    }))
-    .height(1);
+    // Keep the selected sort key visible alongside peer identity, score and late
+    // votes.
+    let sort = app.peers_sort_col;
+    let visible = |i| {
+        i == sort ||
+            match area.width {
+                0..110 => matches!(i, 1 | 20 | LATE_COL),
+                110..180 => matches!(i, 1 | 2 | 11..),
+                _ => true,
+            }
+    };
+    let header =
+        Row::new(COLUMNS.iter().enumerate().filter(|(i, _)| visible(*i)).map(|(i, name)| {
+            let mut style = Style::default().add_modifier(Modifier::BOLD);
+            if i >= NET_COLS {
+                style = style.fg(SCORE_COLOR);
+            }
+            if i == app.peers_sort_col {
+                let arrow = if app.peers_sort_desc { "▼" } else { "▲" };
+                Cell::from(format!("{name}{arrow}")).style(style.fg(Color::Cyan))
+            } else {
+                Cell::from(*name).style(style)
+            }
+        }))
+        .height(1);
 
     let mut rows: Vec<_> = app.peers.rows().collect();
     rows.sort_by(|(_, a), (_, b)| {
@@ -125,8 +145,8 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
         .map(|s| s.user_agent.as_str())
         .filter(|a| !a.is_empty());
     let title = match sel_agent {
-        Some(agent) => format!(" peers — ←/→ sort column · r reverse · t top · {agent} "),
-        None => " peers — ←/→ sort column · r reverse · t top ".to_string(),
+        Some(agent) => format!("{title}· {agent} "),
+        None => title.to_string(),
     };
     let block = Block::default().borders(Borders::ALL).title(title);
 
@@ -173,36 +193,38 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
                     score_cell(s.p6_ip_colocation),
                     score_cell(s.p7_behaviour),
                     score_cell(s.total),
+                    Cell::from(format!("{}", s.late_attestations)),
                 ]),
                 None => cells.extend(
                     (NET_COLS..COLUMNS.len())
                         .map(|_| Cell::from("·").style(Style::default().fg(SCORE_COLOR))),
                 ),
             }
-            Row::new(cells).height(1).style(style)
+            Row::new(
+                cells.into_iter().enumerate().filter_map(|(i, cell)| visible(i).then_some(cell)),
+            )
+            .height(1)
+            .style(style)
         };
         table_rows.push(row);
 
-        if i == sel_pos {
-            table_rows.extend(r.sorted_topics().into_iter().map(topic_row));
+        if i == sel_pos && !compact {
+            table_rows.extend(r.sorted_topics().into_iter().map(|topic| topic_row(topic, visible)));
         }
     }
 
-    let mut widths = vec![
-        Constraint::Length(6),
-        Constraint::Length(9),
-        Constraint::Min(21),
-        Constraint::Length(7),
-        Constraint::Length(8),
-        Constraint::Length(6),
-        Constraint::Length(5),
-        Constraint::Length(5),
-        Constraint::Length(8),
-        Constraint::Length(8),
-        Constraint::Length(5),
-        Constraint::Length(5),
-    ];
-    widths.extend(std::iter::repeat_n(Constraint::Length(7), COLUMNS.len() - widths.len()));
+    let widths = (0..COLUMNS.len()).filter(|&i| visible(i)).map(|i| match i {
+        1 => Constraint::Length(9),
+        20 | LATE_COL if compact => Constraint::Length(8),
+        _ if compact => Constraint::Min(6),
+        2 => Constraint::Min(21),
+        0 | 5 => Constraint::Length(6),
+        4 | 8 | 9 => Constraint::Length(8),
+        6 | 7 | 10 | 11 => Constraint::Length(5),
+        12..20 if area.width < 130 => Constraint::Length(5),
+        20 | LATE_COL if area.width < 130 => Constraint::Length(6),
+        _ => Constraint::Length(7),
+    });
     let table = Table::new(table_rows, widths).header(header).block(block);
     app.peers_table_state.select(Some(sel_pos));
     f.render_stateful_widget(table, area, &mut app.peers_table_state);
@@ -213,7 +235,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
 /// mesh deliveries → p3, failure penalty → p3b, invalid → p4; the fan-out
 /// forward ratio (sent/total — the shortfall is the peer's own first
 /// deliveries, IDONTWANT, or score gate) sits under p5.
-fn topic_row(t: &silver_common::PeerTopicScores) -> Row<'static> {
+fn topic_row(t: &silver_common::PeerTopicScores, visible: impl Fn(usize) -> bool) -> Row<'static> {
     let val = |v: f64| Cell::from(format!("{v:.1}"));
     let mut cells = vec![
         Cell::from(""),
@@ -246,7 +268,9 @@ fn topic_row(t: &silver_common::PeerTopicScores) -> Row<'static> {
     } else {
         format!("{:.0}%", t.fanout_sent as f64 * 100.0 / t.fanout_total as f64)
     }));
-    Row::new(cells).height(1).style(Style::default().fg(Color::Green))
+    Row::new(cells.into_iter().enumerate().filter_map(|(i, cell)| visible(i).then_some(cell)))
+        .height(1)
+        .style(Style::default().fg(Color::Green))
 }
 
 pub(crate) fn short_id(bytes: &[u8]) -> String {
