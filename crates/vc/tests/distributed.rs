@@ -5,7 +5,7 @@
 //! verifies the leanXMSS signature from the client's partial.
 
 use std::{
-    fs,
+    env, fs,
     io::{BufRead, BufReader, Read, Write},
     iter,
     net::{TcpListener, TcpStream},
@@ -425,9 +425,9 @@ impl Drop for Killed {
 }
 
 /// The client's VC spine is a named shared-memory region: one client at a
-/// time on a host, across test processes too.
+/// time on a host, across test processes and target directories too.
 fn one_client() -> fs::File {
-    let lock = fs::File::create(concat!(env!("CARGO_TARGET_TMPDIR"), "/silver-vc.lock")).unwrap();
+    let lock = fs::File::create(env::temp_dir().join("silver-vc-tests.lock")).unwrap();
     lock.lock().unwrap();
     lock
 }
