@@ -203,7 +203,11 @@ impl BeaconNode {
                 return;
             };
             let InFlight { id, request, sent, .. } = in_flight.swap_remove(at);
-            let ok = matches!(answer, Ok(HttpResponse { status: 200 | 204, .. }));
+            let ok = match &answer {
+                Ok(HttpResponse { status: 200 | 204, .. }) => true,
+                Ok(HttpResponse { status: 202, .. }) => request.answers_with(202),
+                _ => false,
+            };
             calls.record(request, ok, now.elapsed_since(sent));
             match answer {
                 Ok(response) if request.answers_with(response.status) => {

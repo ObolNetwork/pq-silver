@@ -157,9 +157,15 @@ impl BeaconRequest {
         }
     }
 
-    /// A status whose body still answers the request.
+    /// A status whose body still answers the request. A block or envelope
+    /// is broadcast on a 202 even when the node does not import it.
     pub fn answers_with(self, status: u16) -> bool {
-        status == 200 || (status == 400 && self == Self::DvSelections)
+        matches!(
+            (self, status),
+            (_, 200) |
+                (Self::DvSelections, 400) |
+                (Self::PublishBlock | Self::PublishEnvelope { .. }, 202)
+        )
     }
 
     pub fn extra_header(self) -> Option<(&'static str, &'static str)> {
@@ -757,6 +763,17 @@ pub mod tests {
         assert_eq!(sent[1].1, Some(("Eth-Blob-Data-Included", "false")), "no blobs");
         let signed_envelope = [&at(signed_at)[..], &signatures[1], &envelope].concat();
         assert_eq!(sent[1].2, signed_envelope, "the signed envelope alone");
+    }
+
+    #[test]
+    fn a_published_block_or_envelope_is_accepted_on_202() {
+        let envelope = BeaconRequest::PublishEnvelope { blobs: false };
+        assert!(BeaconRequest::PublishBlock.answers_with(202) && envelope.answers_with(202));
+        let attestations =
+            BeaconRequest::Publish(Batch { kind: Published::Attestations, slot: 1, count: 1 });
+        assert!(!attestations.answers_with(202) && !BeaconRequest::ProduceBlock.answers_with(202));
+        assert!(BeaconRequest::DvSelections.answers_with(400));
+        assert!(!BeaconRequest::PublishBlock.answers_with(400));
     }
 
     #[test]
