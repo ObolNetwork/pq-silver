@@ -1,10 +1,16 @@
-use std::{collections::HashMap, ops::RangeInclusive, thread, time::Duration};
+use std::{
+    collections::HashMap,
+    io::{self, Read},
+    ops::RangeInclusive,
+    thread,
+    time::Duration,
+};
 
 use lean_xmss::internals::N;
 use serde::Deserialize;
 use silver_common::ssz_view::{VRF_NODE_SIZE, VRFNode, XMSS_PUBKEY_SIZE, XMSSPubkey};
 
-use super::source::Source;
+use super::source::{RecordRead, Source};
 
 const METADATA_RECORD_LEN: usize = XMSS_PUBKEY_SIZE + VRF_NODE_SIZE;
 const MAX_METADATA_LEN: usize = 1 << 24;
@@ -79,8 +85,8 @@ pub fn header(range: &RangeInclusive<u32>) -> [u8; 8] {
 /// genesis index. The .bin file locates keys, but can never authenticate a
 /// public key or root: callers supply both from the genesis registry.
 pub struct RemoteCache {
-    pub xmss: Source,
-    pub vrf: Source,
+    xmss: Source,
+    vrf: Source,
     accounts: HashMap<XMSSPubkey, (usize, VRFNode)>,
 }
 
@@ -90,8 +96,8 @@ impl RemoteCache {
             Some(url) => url.strip_suffix(".xmss").ok_or("expected a .xmss cache")?,
             None => vrf.and_then(|url| url.strip_suffix(".vrf")).ok_or("expected a .vrf cache")?,
         };
-        let json = Source::parse(&format!("{stem}.json")).read(None, 4096)?;
-        let bin = Source::parse(&format!("{stem}.bin")).read(None, MAX_METADATA_LEN)?;
+        let json = Source::parse(&format!("{stem}.json")).read(4096)?;
+        let bin = Source::parse(&format!("{stem}.bin")).read(MAX_METADATA_LEN)?;
         let (records, []) = bin.as_chunks::<METADATA_RECORD_LEN>() else {
             return Err(format!("{stem}.bin is not whole {METADATA_RECORD_LEN}-byte records"));
         };
@@ -120,15 +126,25 @@ impl RemoteCache {
     }
 }
 
-impl Source {
+pub enum CacheFile {
+    Xmss,
+    Vrf,
+}
+
+impl RemoteCache {
     /// Group adjacent accounts into bounded HTTP requests. Full keys use a
     /// single record per request. Streaming runs avoids buffering all keys.
     pub fn load_records(
         &self,
+        file: CacheFile,
         mut missing: Vec<(usize, usize)>,
         size: usize,
         mut load: impl FnMut(usize, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
+        let source = match file {
+            CacheFile::Xmss => &self.xmss,
+            CacheFile::Vrf => &self.vrf,
+        };
         missing.sort_unstable();
         let max = (MAX_RUN_BYTES / size).clamp(1, MAX_RUN);
         let mut remaining = &missing[..];
@@ -140,8 +156,16 @@ impl Source {
                 .take_while(|(i, (account, _))| *account == first + i)
                 .count();
             let (run, rest) = remaining.split_at(count);
+            let bytes = match fetch(source, first, count, size)? {
+                RecordRead::Range(bytes) => bytes,
+                RecordRead::FromStart(reader) => match file {
+                    CacheFile::Vrf => return stream_vrf(reader, remaining, size, load),
+                    CacheFile::Xmss => {
+                        return Err("XMSS cache server must support HTTP Range".into())
+                    }
+                },
+            };
             remaining = rest;
-            let bytes = fetch(self, first, count, size)?;
             for (&(_, position), record) in run.iter().zip(bytes.chunks_exact(size)) {
                 load(position, record)?;
             }
@@ -150,15 +174,42 @@ impl Source {
     }
 }
 
-fn fetch(source: &Source, first: usize, count: usize, size: usize) -> Result<Vec<u8>, String> {
+/// Without range support, read through the last requested VRF account once.
+/// A generator file may be sparse and may cover more validators than genesis.
+fn stream_vrf(
+    mut reader: impl Read,
+    remaining: &[(usize, usize)],
+    size: usize,
+    mut load: impl FnMut(usize, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut next = 0;
+    let mut record = vec![0; size];
+    for &(account, position) in remaining {
+        let gap = account.checked_sub(next).ok_or("duplicate VRF account")?;
+        let skip = gap as u64 * size as u64;
+        if io::copy(&mut reader.by_ref().take(skip), &mut io::sink()).map_err(|e| e.to_string())? !=
+            skip
+        {
+            return Err(format!("VRF cache ended before account {account}"));
+        }
+        reader.read_exact(&mut record).map_err(|e| format!("VRF account {account}: {e}"))?;
+        load(position, &record)?;
+        next = account + 1;
+    }
+    Ok(())
+}
+
+fn fetch(source: &Source, first: usize, count: usize, size: usize) -> Result<RecordRead, String> {
     let len = count * size;
     let start = first.checked_mul(size).ok_or("cache offset overflow")?;
     let end = start.checked_add(len).ok_or("cache offset overflow")?;
     let mut attempt = 1;
     loop {
-        match source.read(Some(start..end), len) {
-            Ok(bytes) if bytes.len() == len => return Ok(bytes),
-            Ok(bytes) => return Err(format!("{} bytes, expected {len}", bytes.len())),
+        match source.read_range(start..end) {
+            Ok(RecordRead::Range(bytes)) if bytes.len() != len => {
+                return Err(format!("{} bytes, expected {len}", bytes.len()))
+            }
+            Ok(reply) => return Ok(reply),
             Err(error) if attempt == ATTEMPTS || matches!(source, Source::File(_)) => {
                 return Err(error);
             }
@@ -173,6 +224,24 @@ fn fetch(source: &Source, first: usize, count: usize, size: usize) -> Result<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vrf_prefix_skips_gaps_and_stops_at_the_last_needed_record() {
+        let missing = [(1, 1), (3, 0)];
+        let mut input = &b"--ab--cdtail"[..];
+        let mut records = [[0; 2]; 2];
+        stream_vrf(&mut input, &missing, 2, |position, bytes| {
+            records[position].copy_from_slice(bytes);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(records, [*b"cd", *b"ab"]);
+        assert_eq!(input, b"tail");
+        for short in [&b"--ab-"[..], &b"--ab--c"[..]] {
+            assert!(stream_vrf(short, &missing, 2, |_, _| Ok(())).is_err());
+        }
+        assert!(stream_vrf(&b"--ab"[..], &[(1, 0), (1, 1)], 2, |_, _| Ok(())).is_err());
+    }
 
     #[test]
     fn record_sizes_match_the_generator() {

@@ -73,7 +73,9 @@ pub struct Args {
     #[arg(long)]
     xmss_cache_url: Option<String>,
     /// Override the .vrf file location. Without --xmss-cache-url its
-    /// siblings supply the other generator files.
+    /// siblings supply the other generator files. An HTTP server without
+    /// Range support must stream through the last requested VRF account.
+    /// Remote XMSS caches always require Range support.
     #[arg(long)]
     vrf_state_url: Option<String>,
     /// Signer tiles, each signing for its share of the keys on its own

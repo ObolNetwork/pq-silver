@@ -35,6 +35,10 @@ type Registered = (XMSSPubkey, VRFNode);
 /// Two generated accounts after a sparse prefix. The registry order is
 /// deliberately different from the account order.
 fn files(dir: &Path) -> (SignerConfig, [Registered; 2]) {
+    files_at(dir, ACCOUNT)
+}
+
+fn files_at(dir: &Path, first_account: usize) -> (SignerConfig, [Registered; 2]) {
     let mut bin = Vec::new();
     let mut xmss = Vec::new();
     let mut vrf = Vec::new();
@@ -55,7 +59,7 @@ fn files(dir: &Path) -> (SignerConfig, [Registered; 2]) {
     for (name, contents) in [("keys.bin", bin), ("keys.xmss", xmss), ("keys.vrf", vrf)] {
         let file = fs::File::create(dir.join(name)).unwrap();
         let size = contents.len() / 2;
-        file.write_all_at(&contents, (size * ACCOUNT) as u64).unwrap();
+        file.write_all_at(&contents, (size * first_account) as u64).unwrap();
     }
     let config = SignerConfig {
         data_dir: dir.join("signer"),
@@ -379,6 +383,66 @@ fn corrupt_caches_and_inconsistent_registry_or_ranges_are_refused() {
     assert!(load(key(7), &registry).is_err());
     fs::write(dir.path().join("keys.bin"), [0; 79]).unwrap();
     assert!(load(key(7), &registry).is_err());
+}
+
+#[test]
+fn vrf_account_above_twenty_thousand_can_be_the_only_genesis_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, registry) = files_at(dir.path(), 24_000);
+    let (pk, root) = registry[1];
+    let mut signer = Signer::load(&[key(7)], &config, &registry[1..], &[]).unwrap();
+    let SignAnswer::VrfProof(proof) = answer(&mut signer, reveal(pk, SLOT)) else {
+        panic!("missing VRF proof")
+    };
+    assert!(SignatureCheck::is_valid_vrf_proof(&proof, SLOT, &root));
+}
+
+#[test]
+fn http_without_ranges_can_supply_vrf_but_not_xmss() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, registry) = files(dir.path());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/keys.vrf", listener.local_addr().unwrap());
+    config.vrf_state_url = Some(url.clone());
+    let base = dir.path().to_owned();
+    let server = thread::spawn(move || {
+        for name in ["vrf", "json", "bin", "xmss"] {
+            let file = fs::read(base.join(format!("keys.{name}"))).unwrap();
+            let size = file.len() / (ACCOUNT + 2);
+            let (mut socket, _) = listener.accept().unwrap();
+            let headers: Vec<_> = BufReader::new(&socket)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            assert_eq!(headers[0], format!("GET /keys.{name} HTTP/1.1"));
+            if name == "vrf" {
+                assert!(headers.contains(&format!(
+                    "Range: bytes={}-{}",
+                    ACCOUNT * size,
+                    (ACCOUNT + 1) * size - 1
+                )));
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                file.len()
+            )
+            .unwrap();
+            socket.write_all(&file).unwrap();
+        }
+    });
+
+    let (pk, root) = registry[1];
+    let mut signer = Signer::load(&[key(7)], &config, &registry[1..], &[]).unwrap();
+    let SignAnswer::VrfProof(proof) = answer(&mut signer, reveal(pk, SLOT)) else {
+        panic!("missing VRF proof")
+    };
+    assert!(SignatureCheck::is_valid_vrf_proof(&proof, SLOT, &root));
+    config.xmss_cache_url = Some(url.replace(".vrf", ".xmss"));
+    let result = Signer::load(&[key(9)], &config, &registry, &[]);
+    assert!(matches!(result, Err(Error::ConfigError(reason)) if reason.contains("HTTP Range")));
+    server.join().unwrap();
 }
 
 #[test]

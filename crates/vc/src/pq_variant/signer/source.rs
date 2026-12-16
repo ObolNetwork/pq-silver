@@ -1,11 +1,4 @@
-use std::{
-    fs::File,
-    io::{self, Read},
-    ops::Range,
-    os::unix::fs::FileExt,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{fs::File, io::Read, ops::Range, os::unix::fs::FileExt, path::PathBuf, time::Duration};
 
 /// A full XMSS key takes one request of just over 80 MiB.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -28,56 +21,67 @@ impl Source {
         }
     }
 
-    /// Exactly `range`, or the whole artifact if at most `max` bytes.
-    pub fn read(&self, range: Option<Range<usize>>, max: usize) -> Result<Vec<u8>, String> {
+    /// A complete metadata or local cache file.
+    pub fn read(&self, max: usize) -> Result<Vec<u8>, String> {
         match self {
-            Self::Http { agent, url } => get(agent, url, range, max),
+            Self::Http { agent, url } => {
+                let response = agent
+                    .get(url)
+                    .set("Accept-Encoding", "identity")
+                    .call()
+                    .map_err(|e| e.to_string())?;
+                if response.status() != 200 {
+                    return Err(format!("HTTP {} from {url}, expected 200", response.status()));
+                }
+                bounded(response.into_reader(), max).map_err(|e| format!("{url}: {e}"))
+            }
             Self::File(path) => {
-                read_file(path, range, max).map_err(|e| format!("{}: {e}", path.display()))
+                let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                bounded(file, max).map_err(|e| format!("{}: {e}", path.display()))
+            }
+        }
+    }
+
+    pub fn read_range(&self, range: Range<usize>) -> Result<RecordRead, String> {
+        match self {
+            Self::File(path) => {
+                let mut bytes = vec![0; range.len()];
+                File::open(path)
+                    .and_then(|file| file.read_exact_at(&mut bytes, range.start as u64))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                Ok(RecordRead::Range(bytes))
+            }
+            Self::Http { agent, url } => {
+                let response = agent
+                    .get(url)
+                    .set("Accept-Encoding", "identity")
+                    .set("Range", &format!("bytes={}-{}", range.start, range.end - 1))
+                    .call()
+                    .map_err(|e| e.to_string())?;
+                match response.status() {
+                    206 => bounded(response.into_reader(), range.len())
+                        .map(RecordRead::Range)
+                        .map_err(|e| format!("{url}: {e}")),
+                    200 => Ok(RecordRead::FromStart(response.into_reader())),
+                    status => Err(format!("HTTP {status} from {url}, expected 206")),
+                }
             }
         }
     }
 }
 
-/// A ranged request must be answered with only that range, so a server that
-/// ignores `Range` cannot make us read the whole file.
-fn get(
-    agent: &ureq::Agent,
-    url: &str,
-    range: Option<Range<usize>>,
-    max: usize,
-) -> Result<Vec<u8>, String> {
-    let mut request = agent.get(url).set("Accept-Encoding", "identity");
-    if let Some(range) = &range {
-        request = request.set("Range", &format!("bytes={}-{}", range.start, range.end - 1));
-    }
-    let response = request.call().map_err(|e| e.to_string())?;
-    let expected = if range.is_some() { 206 } else { 200 };
-    if response.status() != expected {
-        return Err(format!("HTTP {} from {url}, expected {expected}", response.status()));
-    }
-    let mut bytes = Vec::with_capacity(if range.is_some() { max } else { 0 });
-    response
-        .into_reader()
-        .take(max as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > max {
-        return Err(format!("{url} sent more than {max} bytes"));
-    }
-    Ok(bytes)
+pub enum RecordRead {
+    Range(Vec<u8>),
+    /// The server ignored Range. The caller decides whether to stream the
+    /// prefix.
+    FromStart(Box<dyn Read>),
 }
 
-fn read_file(path: &Path, range: Option<Range<usize>>, max: usize) -> io::Result<Vec<u8>> {
-    let Some(range) = range else {
-        let mut bytes = Vec::new();
-        File::open(path)?.take(max as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > max {
-            return Err(io::Error::other(format!("more than {max} bytes")));
-        }
-        return Ok(bytes);
-    };
-    let mut bytes = vec![0; range.len()];
-    File::open(path)?.read_exact_at(&mut bytes, range.start as u64)?;
+fn bounded(reader: impl Read, max: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader.take(max as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > max {
+        return Err(format!("more than {max} bytes"));
+    }
     Ok(bytes)
 }

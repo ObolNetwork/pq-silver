@@ -17,7 +17,7 @@ use silver_common::{
 use zeroize::Zeroize;
 
 use super::{
-    remote_cache::{Ranges, RemoteCache, header},
+    remote_cache::{CacheFile, Ranges, RemoteCache, header},
     source::Source,
 };
 use crate::{config::SignerConfig, keys::ValidatorKey};
@@ -85,7 +85,7 @@ pub fn load(
     let (remote, json) = match (config.xmss_cache_url.as_deref(), config.vrf_state_url.as_deref()) {
         (None, None) => {
             let path = config.key_ranges.as_ref().unwrap_or(&params_path);
-            let json = Source::File(path.clone()).read(None, 4096).map_err(|error| {
+            let json = Source::File(path.clone()).read(4096).map_err(|error| {
                 Error::ConfigError(format!(
                     "supply --xmss-cache-url or --key-ranges on first load: {error}"
                 ))
@@ -129,7 +129,7 @@ pub fn load(
             .map_err(Error::ConfigError)?;
         let path = dir.join(format!("0x{}.xmss", hex::encode(pubkey)));
         let mut cache = Cache { key, pubkey, root, path, xmss: None, vrf: None };
-        if let Ok(bytes) = Source::File(cache.path.clone()).read(None, ranges.xmss_size()) {
+        if let Ok(bytes) = Source::File(cache.path.clone()).read(ranges.xmss_size()) {
             cache.xmss = cache.decode_xmss(&bytes, &ranges);
         }
         if cache.xmss.is_none() {
@@ -159,7 +159,7 @@ pub fn load(
         // Fetch and authenticate both caches before the shard reports Ready.
         // During a duty the signer must never wait on a remote HTTP request.
         let vrf_path = cache.path.with_extension("vrf");
-        if let Ok(bytes) = Source::File(vrf_path.clone()).read(None, ranges.vrf_size()) {
+        if let Ok(bytes) = Source::File(vrf_path.clone()).read(ranges.vrf_size()) {
             cache.vrf = cache.decode_vrf(&bytes, &ranges);
         }
         if cache.vrf.is_none() {
@@ -192,8 +192,7 @@ pub fn load(
 
     if let Some(remote) = &remote {
         remote
-            .xmss
-            .load_records(missing_xmss, ranges.xmss_size(), |position, bytes| {
+            .load_records(CacheFile::Xmss, missing_xmss, ranges.xmss_size(), |position, bytes| {
                 let cache = &mut caches[position];
                 let xmss = cache.decode_xmss(bytes, &ranges).ok_or_else(|| {
                     format!("{}: invalid XMSS cache or range", cache.key.source.display())
@@ -204,8 +203,7 @@ pub fn load(
             })
             .map_err(Error::ConfigError)?;
         remote
-            .vrf
-            .load_records(missing_vrf, ranges.vrf_size(), |position, bytes| {
+            .load_records(CacheFile::Vrf, missing_vrf, ranges.vrf_size(), |position, bytes| {
                 let cache = &mut caches[position];
                 let vrf = cache.decode_vrf(bytes, &ranges).ok_or_else(|| {
                     format!(
