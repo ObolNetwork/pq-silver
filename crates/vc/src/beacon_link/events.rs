@@ -5,9 +5,12 @@ use silver_common::{
     ssz_view::{ATTESTATION_DATA_SIZE, PAYLOAD_ATTESTATION_DATA_SIZE, XMSSPubkey},
 };
 
-use crate::beacon_link::{
-    event_stream::Head,
-    requests::{BeaconRequest, RequestId},
+use crate::{
+    beacon_link::{
+        event_stream::Head,
+        requests::{BeaconRequest, RequestId},
+    },
+    pq_variant::xmss_pubkey,
 };
 
 pub enum BeaconEvent<'a> {
@@ -99,7 +102,7 @@ struct ValidatorEntry {
 
 #[derive(Deserialize)]
 struct Validator {
-    #[serde(deserialize_with = "bytes")]
+    #[serde(deserialize_with = "xmss_pubkey")]
     pubkey: XMSSPubkey,
 }
 
@@ -144,7 +147,7 @@ impl AttesterDuties<'_> {
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 pub struct SlotDuty {
-    #[serde(deserialize_with = "bytes")]
+    #[serde(deserialize_with = "xmss_pubkey")]
     pub pubkey: XMSSPubkey,
     #[serde(deserialize_with = "uint64")]
     pub validator_index: u64,
@@ -301,6 +304,25 @@ pub mod tests {
             .unwrap();
         assert_eq!(count, 2);
         assert_eq!(seen, [(PUBKEY_A, 7), (PUBKEY_B, 9)]);
+    }
+
+    /// Lighthouse and Lodestar name PQ keys in their 48-byte deposit form.
+    #[test]
+    fn keys_in_deposit_form_map_to_the_bare_key() {
+        let bare = format!("0x{}", hex::encode(PUBKEY_A));
+        let deposit_form = format!("0x{}{}", "00".repeat(8), hex::encode(PUBKEY_A));
+        let duties = duties_json(0xd1, &[(PUBKEY_A, 7, 3, 65)]).replace(&bare, &deposit_form);
+        let mut seen = Vec::new();
+        AttesterDuties(duties.as_bytes()).for_each(1, |duty| seen.push(duty.pubkey)).unwrap();
+        let validators = validators_json(&[(PUBKEY_A, 7)]).replace(&bare, &deposit_form);
+        ValidatorIndices(validators.as_bytes())
+            .for_each(1, |pubkey, _| seen.push(*pubkey))
+            .unwrap();
+        assert_eq!(seen, [PUBKEY_A, PUBKEY_A]);
+
+        let foreign = format!("0x{}{}", "01".repeat(8), hex::encode(PUBKEY_A));
+        let duties = duties_json(0xd1, &[(PUBKEY_A, 7, 3, 65)]).replace(&bare, &foreign);
+        assert!(AttesterDuties(duties.as_bytes()).for_each(1, |_| {}).is_err());
     }
 
     #[test]

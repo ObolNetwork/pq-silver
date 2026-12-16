@@ -1,7 +1,7 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 use silver_common::{
-    json_fields::{bytes, uint64},
-    ssz_view::XMSSPubkey,
+    json_fields::{parse_hex, uint64},
+    ssz_view::{XMSS_PUBKEY_SIZE, XMSSPubkey},
 };
 pub(crate) mod distributed;
 pub(crate) mod keys;
@@ -31,9 +31,29 @@ impl AttesterDuty {
     }
 }
 
+/// The deposit form of a PQ key, as Lighthouse and Lodestar name it: 8 zero
+/// bytes, then the key.
+const DEPOSIT_FORM_PREFIX: [u8; 48 - XMSS_PUBKEY_SIZE] = [0; 48 - XMSS_PUBKEY_SIZE];
+
+/// A beacon node's PQ validator key: the bare 40-byte key, or its 48-byte
+/// deposit form.
+pub fn xmss_pubkey<'de, D: Deserializer<'de>>(deserializer: D) -> Result<XMSSPubkey, D::Error> {
+    let text = <&str>::deserialize(deserializer)?;
+    if let Some(pubkey) = parse_hex(text) {
+        return Ok(pubkey);
+    }
+    let wide = parse_hex::<48>(text)
+        .ok_or_else(|| de::Error::custom("not a 40-byte key or its 48-byte deposit form"))?;
+    let (prefix, pubkey) = wide.split_at(DEPOSIT_FORM_PREFIX.len());
+    if prefix != DEPOSIT_FORM_PREFIX {
+        return Err(de::Error::custom("a 48-byte key without the 8 zero bytes"));
+    }
+    Ok(pubkey.try_into().expect("40 bytes follow the prefix"))
+}
+
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 pub struct AttesterAssignment {
-    #[serde(deserialize_with = "bytes")]
+    #[serde(deserialize_with = "xmss_pubkey")]
     pub pubkey: XMSSPubkey,
     #[serde(deserialize_with = "uint64")]
     pub validator_index: u64,
