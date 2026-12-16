@@ -2,6 +2,7 @@
 //! leanXMSS key behind a DV middleware (charon) that decides the duty data and
 //! combines the partials. Attestations only: every other duty is refused.
 
+mod attestations;
 mod lock;
 mod round1;
 mod signer;
@@ -26,14 +27,18 @@ use tlxmss::{
     wots::N,
 };
 
+pub use self::{
+    attestations::{DvAttestations, ServedData},
+    signer::DvSigner,
+};
 use self::{
     lock::{ClusterLock, hex_array},
+    round1::Round1Posts,
     votes::VoteRecord,
     wire::{
         DUTY_ATTESTATION, PartialBlocks, Selection, SharesEntry, members, quorums, round1_context,
     },
 };
-pub use self::{round1::Round1Posts, signer::DvSigner};
 
 const LOCK_FILE: &str = "cluster-lock.json";
 const KEYSTORE_FILE: &str = "keystore.json";
@@ -193,18 +198,17 @@ impl DvKey {
 
     /// The checked selection of an attestation of `epoch`: the layout's leaf,
     /// a ρ, and the listed quorums this operator is in, in the listed order.
+    /// `None` when the middleware formed no ρ.
     pub fn attestation_selection(
         &self,
         epoch: u64,
         selection: Option<&Selection>,
-    ) -> Result<DvSelection, String> {
+    ) -> Result<Option<DvSelection>, String> {
         let selection = selection.ok_or("not selected")?;
         let leaf = self.attestation_leaf(epoch)?;
         if selection.leaf != leaf {
             return Err(format!("selected leaf {} is not the layout's {leaf}", selection.leaf));
         }
-        // Without ρ, a just-in-time round 0 would be needed; not built yet.
-        let rho = selection.rho.ok_or("no rho")?;
         let mut quorums = [0; MAX_DV_QUORUMS];
         let mut quorum_count = 0;
         for &quorum in selection.quorums.iter().filter(|&&quorum| self.holds_quorum(quorum)) {
@@ -215,11 +219,12 @@ impl DvKey {
         if quorum_count == 0 {
             return Err("no listed quorum holds this operator".into());
         }
-        Ok(DvSelection { leaf, rho, quorums, quorum_count: quorum_count as u8 })
+        let Some(rho) = selection.rho else { return Ok(None) };
+        Ok(Some(DvSelection { leaf, rho, quorums, quorum_count: quorum_count as u8 }))
     }
 
     /// The round-1 shares of the attestation at `slot`, for QBFT rounds
-    /// 0..=`rounds`.
+    /// 0..=`rounds`: round 0 alone for `rounds` 0.
     pub fn attestation_shares(
         &self,
         validator_index: u64,

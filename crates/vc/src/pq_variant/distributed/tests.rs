@@ -118,6 +118,31 @@ fn shares_post_once_per_key_and_epoch() {
 }
 
 #[test]
+fn a_round_zero_post_repeats_the_batch_round_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = Arc::new(DvKeys::load(&config(dir.path(), true)).unwrap());
+    let pubkey = keys.keys[0].pubkey;
+    let mut round1 = Round1Posts::new(keys);
+    let batch = post(&mut round1, 33, duty(70));
+    round1.on_reply(batch[0].0, br#"{"data":[]}"#);
+
+    let mut requests = BeaconRequests::default();
+    let id = round1.post_round0(&[duty(36), duty(37)], |_| pubkey, &mut requests);
+    let mut sent = Vec::new();
+    requests.drain(|sent_id, _, _, body| {
+        sent.push((sent_id, serde_json::from_slice::<Vec<Value>>(body).unwrap()))
+    });
+    let [(sent_id, entries)] = sent.as_slice() else { panic!("one request: {sent:?}") };
+    assert_eq!(Some(*sent_id), id);
+    assert_eq!(entries.len(), 1, "slot 37 is not the leaf's bound slot");
+    assert_eq!(entries[0]["slot"], "36");
+    assert_eq!(entries[0]["randomness_shares"], json!([batch[0].1[0]["randomness_shares"][0]]));
+
+    round1.on_failed(*sent_id, 36);
+    assert!(post(&mut round1, 36, duty(70)).is_empty(), "a failed round-0 post keeps the batch");
+}
+
+#[test]
 fn round_two_refuses_a_bad_selection_and_a_second_root() {
     let dir = tempfile::tempdir().unwrap();
     let keys = DvKeys::load(&config(dir.path(), true)).unwrap();
@@ -147,9 +172,10 @@ fn round_two_refuses_a_bad_selection_and_a_second_root() {
         quorums: vec![13, QUORUM, 11, 14],
     };
     assert!(key.attestation_selection(epoch, Some(&header(leaf + 1, Some(rho)))).is_err());
-    assert!(key.attestation_selection(epoch, Some(&header(leaf, None))).is_err());
+    assert_eq!(key.attestation_selection(epoch, Some(&header(leaf, None))), Ok(None));
     assert!(key.attestation_selection(epoch, None).is_err());
-    let selection = key.attestation_selection(epoch, Some(&header(leaf, Some(rho)))).unwrap();
+    let selection =
+        key.attestation_selection(epoch, Some(&header(leaf, Some(rho)))).unwrap().unwrap();
     assert_eq!(selection.quorums(), [QUORUM, 11, 14], "13 lacks operator 1");
 
     let mut wrong = selection;

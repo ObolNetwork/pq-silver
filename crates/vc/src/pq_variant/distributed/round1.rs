@@ -33,17 +33,19 @@ enum Round1 {
 
 /// Each attestation's round-1 shares, posted to the middleware once per key
 /// and epoch: an epoch ahead from slot 20, and at once for the rest of the
-/// current epoch after a start.
+/// current epoch after a start. A round-0 post for single duties can go
+/// alongside the batch.
 pub struct Round1Posts {
     keys: Arc<DvKeys>,
     epochs: HashMap<(XMSSPubkey, u64), Round1>,
-    in_flight: Option<(RequestId, Vec<Posted>)>,
+    batch: Option<(RequestId, Vec<Posted>)>,
+    round0: Vec<(RequestId, Vec<Posted>)>,
     retry_from: u64,
 }
 
 impl Round1Posts {
     pub fn new(keys: Arc<DvKeys>) -> Self {
-        Self { keys, epochs: HashMap::new(), in_flight: None, retry_from: 0 }
+        Self { keys, epochs: HashMap::new(), batch: None, round0: Vec::new(), retry_from: 0 }
     }
 
     pub fn keys(&self) -> &DvKeys {
@@ -58,7 +60,7 @@ impl Round1Posts {
         pubkey_of: impl Fn(usize) -> XMSSPubkey,
         requests: &mut BeaconRequests,
     ) {
-        if self.in_flight.is_some() || slot < self.retry_from {
+        if self.batch.is_some() || slot < self.retry_from {
             return;
         }
         let current = slot / SLOTS_PER_EPOCH;
@@ -113,13 +115,67 @@ impl Round1Posts {
         for posted in &posting {
             self.epochs.insert((posted.pubkey, posted.epoch), Round1::Posted { slot: posted.slot });
         }
-        self.in_flight = Some((requests.dv_selections(&entries), posting));
+        self.batch = Some((requests.dv_selections(&entries), posting));
+    }
+
+    /// Posts round 0 alone for each duty whose leaf is still bound to it.
+    /// Its shares are the batch's round 0, byte for byte.
+    pub fn post_round0(
+        &mut self,
+        duties: &[AttesterDuty],
+        pubkey_of: impl Fn(usize) -> XMSSPubkey,
+        requests: &mut BeaconRequests,
+    ) -> Option<RequestId> {
+        let mut entries = Vec::new();
+        let mut posting = Vec::new();
+        for duty in duties {
+            let pubkey = pubkey_of(duty.key);
+            let epoch = duty.slot / SLOTS_PER_EPOCH;
+            match self.epochs.get(&(pubkey, epoch)) {
+                None => {}
+                Some(Round1::Posted { slot }) if *slot == duty.slot => {}
+                Some(_) => continue,
+            }
+            let Some(key) = self.keys.get(&pubkey) else { continue };
+            match key.attestation_shares(duty.validator_index, duty.slot, 0) {
+                Ok(entry) => {
+                    posting.push(Posted {
+                        pubkey,
+                        validator_index: duty.validator_index,
+                        epoch,
+                        slot: duty.slot,
+                        leaf: entry.leaf,
+                    });
+                    entries.push(entry);
+                }
+                Err(error) => {
+                    silver_log::warn!(slot = duty.slot, error, "DV round-0 share refused")
+                }
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        for posted in &posting {
+            self.epochs.insert((posted.pubkey, posted.epoch), Round1::Posted { slot: posted.slot });
+        }
+        let id = requests.dv_selections(&entries);
+        self.round0.push((id, posting));
+        Some(id)
+    }
+
+    fn take_posted(&mut self, id: RequestId) -> Option<(bool, Vec<Posted>)> {
+        if let Some((_, posted)) = self.batch.take_if(|(sent, _)| *sent == id) {
+            return Some((true, posted));
+        }
+        let at = self.round0.iter().position(|(sent, _)| *sent == id)?;
+        Some((false, self.round0.swap_remove(at).1))
     }
 
     /// Hands each requested leaf's commitment proof to its share. A result
     /// for any other validator or leaf grants nothing.
     pub fn on_reply(&mut self, id: RequestId, body: &[u8]) {
-        let Some((_, posted)) = self.in_flight.take_if(|(sent, _)| *sent == id) else { return };
+        let Some((_, posted)) = self.take_posted(id) else { return };
         let reply = match SharesReply::parse(body) {
             Ok(reply) => reply,
             Err(error) => {
@@ -150,9 +206,13 @@ impl Round1Posts {
         }
     }
 
-    /// Unsent or unanswered entries are posted again from the next slot.
+    /// Unsent or unanswered batch entries are posted again from the next
+    /// slot.
     pub fn on_failed(&mut self, id: RequestId, slot: u64) {
-        let Some((_, failed)) = self.in_flight.take_if(|(sent, _)| *sent == id) else { return };
+        let Some((batch, failed)) = self.take_posted(id) else { return };
+        if !batch {
+            return;
+        }
         for posted in failed {
             self.epochs.remove(&(posted.pubkey, posted.epoch));
         }

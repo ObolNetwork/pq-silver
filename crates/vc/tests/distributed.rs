@@ -78,6 +78,10 @@ struct Middleware {
     others: Vec<(usize, Signer)>,
     duty: Duty,
     proofs: bool,
+    /// Forms ρ only once a round-0 post arrives. charon instead forms it
+    /// from its peers' round 0, and answers the post with a DUPLICATE.
+    withhold_rho: bool,
+    round0: Option<Vec<u8>>,
     rho: Option<Digest>,
     posted_entries: usize,
     data_calls: usize,
@@ -102,9 +106,13 @@ impl Middleware {
             assert_eq!(entry["duty"], "ATTESTATION");
             assert_eq!((slot, leaf), (self.duty.slot, self.duty.leaf), "the layout's leaf");
             let rounds = entry["randomness_shares"].as_array().unwrap();
-            assert_eq!(rounds.len(), 4, "rounds 0..=3");
             let round0 = unhex(rounds[0].as_str().unwrap());
             assert_eq!(round0.len(), 3 * N, "one share per quorum of operator 1");
+            match rounds.len() {
+                4 => self.round0 = Some(round0.clone()),
+                1 => assert_eq!(self.round0.as_ref(), Some(&round0), "the batch's round 0"),
+                rounds => panic!("{rounds} rounds: neither 0..=3 nor round 0 alone"),
+            }
 
             // Operator 1's quorums ascend: 7, 11, 14.
             let context = round1_context(&self.pubkey, slot, 0);
@@ -118,7 +126,10 @@ impl Middleware {
                     }
                 })
                 .collect::<Vec<_>>();
-            self.rho = Some(self.combiner.combine_round1(leaf, &members(QUORUM), &shares).unwrap());
+            if !self.withhold_rho || rounds.len() == 1 {
+                let rho = self.combiner.combine_round1(leaf, &members(QUORUM), &shares).unwrap();
+                self.rho = Some(rho);
+            }
 
             let mut result = json!({
                 "validator_index": entry["validator_index"],
@@ -157,7 +168,8 @@ impl Middleware {
             .collect::<Vec<_>>();
         let header =
             json!({ "signing_root": hex0x(&self.duty.root), "selections": selections }).to_string();
-        assert!((3900..4096).contains(&header.len()), "{} bytes", header.len());
+        let floor = if rho.is_some() { 3900 } else { 0 };
+        assert!((floor..4096).contains(&header.len()), "{} bytes", header.len());
         header
     }
 
@@ -208,6 +220,7 @@ struct Scenario {
     source_epoch: u64,
     proof_only: bool,
     send_proofs: bool,
+    withhold_rho: bool,
 }
 
 impl Default for Scenario {
@@ -218,6 +231,7 @@ impl Default for Scenario {
             source_epoch: 0,
             proof_only: false,
             send_proofs: false,
+            withhold_rho: false,
         }
     }
 }
@@ -442,6 +456,8 @@ fn run_in(dir: &Path, scenario: Scenario) -> Outcome {
         others,
         duty,
         proofs: scenario.send_proofs,
+        withhold_rho: scenario.withhold_rho,
+        round0: None,
         rho: None,
         posted_entries: 0,
         data_calls: 0,
@@ -510,20 +526,29 @@ fn run(scenario: Scenario) -> Outcome {
     run_in(tempfile::tempdir().unwrap().path(), scenario)
 }
 
-fn assert_signed(outcome: Outcome) {
+fn assert_signed(outcome: &Outcome) {
     assert!(outcome.signed, "no combined signature");
-    assert_eq!(outcome.posted_entries, 1, "one round-1 entry for the one duty");
     assert_eq!(outcome.partials, 2, "the two preferred blocks, then the third");
+}
+
+fn assert_signed_once(outcome: Outcome) {
+    assert_signed(&outcome);
+    assert_eq!(outcome.posted_entries, 1, "one round-1 entry for the one duty");
+    assert_eq!(outcome.data_calls, 1);
 }
 
 #[test]
 fn a_full_share_signs_through_the_middleware() {
-    assert_signed(run(Scenario::default()));
+    assert_signed_once(run(Scenario::default()));
 }
 
 #[test]
 fn a_proof_only_share_signs_through_the_middleware() {
-    assert_signed(run(Scenario { proof_only: true, send_proofs: true, ..Scenario::default() }));
+    assert_signed_once(run(Scenario {
+        proof_only: true,
+        send_proofs: true,
+        ..Scenario::default()
+    }));
 }
 
 #[test]
@@ -538,7 +563,7 @@ fn a_proof_only_share_releases_nothing_without_a_proof() {
 #[test]
 fn a_restarted_client_refuses_a_surrounding_vote() {
     let dir = tempfile::tempdir().unwrap();
-    assert_signed(run_in(dir.path(), Scenario { source_epoch: 1, ..Scenario::default() }));
+    assert_signed_once(run_in(dir.path(), Scenario { source_epoch: 1, ..Scenario::default() }));
 
     let surrounding = Scenario { start_slot: 65, duty_slot: 68, ..Scenario::default() };
     let outcome = run_in(dir.path(), surrounding);
@@ -546,4 +571,12 @@ fn a_restarted_client_refuses_a_surrounding_vote() {
     assert_eq!(outcome.data_calls, 1, "selected, then refused at the signer");
     assert!(outcome.log.contains("surrounding vote"), "refused as a surrounding vote");
     assert_eq!((outcome.partials, outcome.signed), (0, false));
+}
+
+#[test]
+fn a_selection_without_rho_posts_round_0_then_fetches_again() {
+    let outcome = run(Scenario { withhold_rho: true, ..Scenario::default() });
+    assert_signed(&outcome);
+    assert_eq!(outcome.posted_entries, 2, "the batch entry, then round 0 alone");
+    assert_eq!(outcome.data_calls, 2);
 }
