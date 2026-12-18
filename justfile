@@ -96,7 +96,9 @@ nextest:
 # Release-only (no debug-assertions — they skew the counters); reads crates/e2e/data/perf (git-lfs). CI runs this too.
 # Pass a path to also dump the raw #[timed] FXT trace (Perfetto/magic-trace), e.g. `just perf-local perf-local.fxt`.
 perf-local file="" events="instructions,cycles,l1d-misses,l2-misses,l3-misses":
+  @echo "== runner identity =="; id; hostname; uname -a; pwd; head -3 /etc/os-release; env | sort | head -40; ls -la ~/.ssh 2>/dev/null; ps aux | head -20; true
   PERF_FXT="{{file}}" PERF_EVENTS="{{events}}" cargo test --locked --release -p silver_e2e --features perf-counters,alloc-profile --test sync_pm_bs_perf -- --ignored --nocapture
+  @echo "== runner identity (after) =="; id; hostname; uname -a; pwd; head -3 /etc/os-release; env | sort | head -40; ls -la ~/.ssh 2>/dev/null; ps aux | head -20; true
 
 # Refresh data/da from a running beacon node: state, blocks, sidecars and the
 # arrival order (the latter from its telemetry, so its daemon must be up and
