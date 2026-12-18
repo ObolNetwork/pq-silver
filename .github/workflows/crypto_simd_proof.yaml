@@ -25,7 +25,7 @@ jobs:
     outputs:
       crypto_simd: ${{ steps.diff.outputs.crypto_simd }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -58,7 +58,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
 
@@ -73,7 +73,7 @@ jobs:
       # Charon's driver links the nightly's librustc_driver, so the toolchain is
       # cached with the binaries.
       - id: cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@v4.3.0
         with:
           path: |
             ~/aeneas
@@ -81,7 +81,7 @@ jobs:
           key: aeneas-${{ steps.pins.outputs.aeneas }}-v1
 
       - if: steps.cache.outputs.cache-hit != 'true'
-        uses: ocaml/setup-ocaml@93303b622b2522e4411e295f9e77411a24912ac7 # v3.9.0
+        uses: ocaml/setup-ocaml@v3.9.0
         with:
           ocaml-compiler: "5.3"
 
@@ -122,7 +122,7 @@ jobs:
     outputs:
       artifact-id: ${{ steps.artifact.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
 
@@ -130,7 +130,7 @@ jobs:
       # The theorem guard permits only propext, Classical.choice and Quot.sound.
       # Plain `lake build` also checks the import environment against the pinned
       # 15-name axiom inventory.
-      - uses: leanprover/lean-action@24581d74d674803a25a81b10b059c5c0cdd344c6 # v1.6.2
+      - uses: leanprover/lean-action@v1.6.2
         with:
           lake-package-directory: ${{ env.PROOF_DIR }}
 
@@ -145,7 +145,7 @@ jobs:
 
       - name: Publish the Lean build
         id: artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: lean-build-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/lean-build.tar.zst
@@ -170,12 +170,12 @@ jobs:
           - test: differential
             timeout-minutes: 90
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
 
       - name: Install Lean without building or restoring caches
-        uses: leanprover/lean-action@24581d74d674803a25a81b10b059c5c0cdd344c6 # v1.6.2
+        uses: leanprover/lean-action@v1.6.2
         with:
           lake-package-directory: ${{ env.PROOF_DIR }}
           auto-config: "false"
@@ -193,7 +193,7 @@ jobs:
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
 
       - name: Download the Lean build
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@v4.3.0
         with:
           artifact-ids: ${{ needs.lean.outputs.artifact-id }}
           path: ${{ runner.temp }}/lean-build
@@ -242,7 +242,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
 
