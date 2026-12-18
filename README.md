@@ -5,7 +5,7 @@
 
 A high-performance Ethereum consensus client.
 
-Silver runs Fulu and Gloas. Prebuilt binaries are linux-x86_64 only.
+Silver runs Fulu and Gloas. Prebuilt binaries are only available for Linux x86_64.
 
 ## Quick start (mainnet)
 
