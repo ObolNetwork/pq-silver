@@ -93,6 +93,9 @@ fn default_supported_protocols() -> Vec<String> {
         StreamProtocol::DataColumnSidecarsByRange.multiselect_string(),
         StreamProtocol::BeaconBlocksByRoot.multiselect_string(),
         StreamProtocol::DataColumnSidecarsByRoot.multiselect_string(),
+        StreamProtocol::ExecutionPayloadEnvelopesByRange.multiselect_string(),
+        StreamProtocol::ExecutionPayloadEnvelopesByRoot.multiselect_string(),
+        StreamProtocol::MetadataV4.multiselect_string(),
     ]
 }
 
@@ -773,6 +776,7 @@ impl Config {
 mod tests {
     use std::{fs, ops::Range, path::Path};
 
+    use silver_common::RPC_PROTOCOLS;
     use silver_log::counts;
     use tempfile::TempDir;
 
@@ -788,8 +792,14 @@ mod tests {
         // The lists fall back to their defaults (else a file config silently
         // advertises zero protocols/topics).
         let cfg = Config::from_toml("", Overrides::default()).unwrap();
-        assert_eq!(cfg.supported_protocols().unwrap().len(), 12);
-        assert!(cfg.supported_protocols().unwrap().contains(&StreamProtocol::GossipSubV13));
+        let protocols = cfg.supported_protocols().unwrap();
+        assert_eq!(protocols.len(), 15);
+        for protocol in RPC_PROTOCOLS {
+            assert!(protocols.contains(protocol), "peers pick by-root servers by it: {protocol:?}");
+        }
+        assert!(protocols.contains(&StreamProtocol::Metadata));
+        assert!(protocols.contains(&StreamProtocol::MetadataV4));
+        assert!(protocols.contains(&StreamProtocol::GossipSubV13));
         assert_eq!(cfg.gossip_topics().unwrap().len(), 7);
         assert!(!cfg.metrics.enabled);
         assert_eq!(cfg.metrics.bind.to_string(), "127.0.0.1:5054");
