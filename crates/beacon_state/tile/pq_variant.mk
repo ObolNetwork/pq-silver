@@ -72,6 +72,8 @@ $(PQ_READY): $(PQ_SPEC)/.built pq_variant.mk
 	cd "$(PQ_SPEC)" && PATH="$$PWD/.tools/bin:$$PATH" uv pip install --python .venv/bin/python "py-lean-pq==$(PQ_LEAN_PQ)"
 	cd "$(PQ_SPEC)" && sed -i 's/little-endian/big-endian/g; s/"little"/"big"/g' \
 		$(PQ_SRC)/../utils/xmss.py $(PQ_SRC)/pq/xmss/test_verify.py
+	# The checked-in test keys still serialize the root before the public parameter.
+	cd "$(PQ_SPEC)" && .venv/bin/python scripts/gen_xmss_pubkeys.py
 	touch "$@"
 
 $(PQ_TESTS)/general/pq/.xmss-$(PQ_COMMIT): $(PQ_READY) pq_variant.mk
