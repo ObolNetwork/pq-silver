@@ -1,10 +1,16 @@
+use std::{mem, sync::Arc};
+
 use blst::min_pk::PublicKey;
 use flux_profiler::timed;
-use silver_ssz::ssz_view::VRFNode;
+use silver_ssz::ssz_view::{VRF_NODE_SIZE, VRFNode};
 use silver_state_memory::RetainedVec;
 
 use super::{
-    FinalizedValidators, ValidatorsGroup, ValidatorsId, finalized::slashed_bit, scheme::SchemeKey,
+    FinalizedValidators, ValidatorsGroup, ValidatorsId,
+    finalized::slashed_bit,
+    izar::{IzarColumns, IzarValidator},
+    retire_upgrade,
+    scheme::{NO_BLS_KEY, SchemeColumn, SchemeKey},
     validator_hash, validator_hash_xmss,
 };
 use crate::{
@@ -37,6 +43,8 @@ struct AppendedValidator {
 #[derive(Default)]
 pub struct ValidatorsDelta {
     base_count: usize,
+    izar: Option<Arc<IzarColumns>>,
+    retired: Vec<Arc<IzarColumns>>,
     appended: RetainedVec<AppendedValidator>,
     credentials_edits: Edits<Withdrawals>,
     effective_balance_edits: Edits<u64>,
@@ -51,6 +59,8 @@ impl Clone for ValidatorsDelta {
     fn clone(&self) -> Self {
         Self {
             base_count: self.base_count,
+            izar: self.izar.clone(),
+            retired: Vec::new(),
             appended: self.appended.clone(),
             credentials_edits: self.credentials_edits.clone(),
             effective_balance_edits: self.effective_balance_edits.clone(),
@@ -86,7 +96,21 @@ impl ValidatorsDelta {
         base.extend_to(end);
         {
             let mut index = base.index.write();
-            for (p, a) in self.appended.iter().enumerate() {
+            let mut first_append = 0;
+            if let Some(izar) = &self.izar {
+                assert_eq!(base.scheme_keys.scheme(), KeyScheme::Bls);
+                let count = izar.pubkeys.len();
+                first_append = count - start;
+                let mut roots = RetainedVec::with_capacity(base.val_pubkey.capacity());
+                roots.copy_from_slice(&izar.vrf_roots);
+                roots.resize(end, [0; VRF_NODE_SIZE]);
+                base.retired_bls =
+                    Some(mem::replace(&mut base.scheme_keys, SchemeColumn::Xmss(roots)));
+                base.val_pubkey[..count].copy_from_slice(&izar.pubkeys);
+                base.val_withdrawal_credentials[..count].copy_from_slice(&izar.withdrawals);
+                index.clone_from(&izar.index);
+            }
+            for (p, a) in self.appended.iter().enumerate().skip(first_append) {
                 let idx = start + p;
                 base.val_pubkey[idx] = a.pubkey;
                 base.scheme_keys.set(idx, a.scheme_key);
@@ -122,12 +146,22 @@ impl ValidatorsDelta {
         self.appended.copy_from_slice(&old.appended[promoted..]);
         self.base_count = new_count as usize;
 
-        self.credentials_edits.rebase_and_prune_from(
-            &old.credentials_edits,
-            &winner.credentials_edits,
-            new_count,
-            |i| winner.unedited(i, |i| base.val_withdrawal_credentials[i], |a| a.credentials),
-        );
+        if winner.izar.is_none() && old.izar.is_some() {
+            // The upgrade replaces all BLS credentials, including the winner's edits.
+            self.izar.clone_from(&old.izar);
+            self.credentials_edits.clone_from(&old.credentials_edits);
+        } else {
+            if let Some(columns) = &winner.izar {
+                assert!(old.izar.as_ref().is_some_and(|other| Arc::ptr_eq(other, columns)));
+            }
+            self.izar = None;
+            self.credentials_edits.rebase_and_prune_from(
+                &old.credentials_edits,
+                &winner.credentials_edits,
+                new_count,
+                |i| winner.unedited_withdrawals(base, i as usize),
+            );
+        }
         self.effective_balance_edits.rebase_and_prune_from(
             &old.effective_balance_edits,
             &winner.effective_balance_edits,
@@ -167,6 +201,13 @@ impl ValidatorsDelta {
     }
 
     #[inline]
+    fn unedited_withdrawals(&self, base: &FinalizedValidators, ix: usize) -> Withdrawals {
+        if let Some(record) = self.izar.as_ref().and_then(|c| c.withdrawals.get(ix)) {
+            return *record;
+        }
+        self.unedited(ix as u32, |i| base.val_withdrawal_credentials[i], |a| a.credentials)
+    }
+
     fn unedited<T>(
         &self,
         i: u32,
@@ -191,6 +232,7 @@ impl ValidatorsDelta {
 impl Reset for ValidatorsDelta {
     fn reset(&mut self) {
         self.base_count = 0;
+        retire_upgrade(&mut self.izar, &mut self.retired);
         self.appended.clear();
         self.credentials_edits.clear();
         self.effective_balance_edits.clear();
@@ -203,6 +245,8 @@ impl Reset for ValidatorsDelta {
 
     fn reset_from(&mut self, other: &Self) {
         self.base_count = other.base_count;
+        retire_upgrade(&mut self.izar, &mut self.retired);
+        self.izar.clone_from(&other.izar);
         self.appended.clone_from(&other.appended);
         self.credentials_edits.clone_from(&other.credentials_edits);
         self.effective_balance_edits.clone_from(&other.effective_balance_edits);
@@ -228,7 +272,7 @@ pub struct ValidatorsView<'a> {
 impl<'a> ValidatorsView<'a> {
     #[inline]
     pub fn scheme(&self) -> KeyScheme {
-        self.base.scheme()
+        if self.delta.izar.is_some() { KeyScheme::Xmss } else { self.base.scheme() }
     }
 
     #[inline]
@@ -243,6 +287,9 @@ impl<'a> ValidatorsView<'a> {
 
     #[inline]
     pub fn pubkey(&self, ix: usize) -> &'a BLSPubkey {
+        if let Some(key) = self.delta.izar.as_ref().and_then(|c| c.pubkeys.get(ix)) {
+            return key;
+        }
         if ix < self.delta.base_count {
             &self.base.val_pubkey[ix]
         } else {
@@ -252,6 +299,9 @@ impl<'a> ValidatorsView<'a> {
 
     #[inline]
     pub fn pubkey_decompressed(&self, ix: usize) -> &'a PublicKey {
+        if self.delta.izar.is_some() {
+            return &NO_BLS_KEY;
+        }
         if ix < self.delta.base_count {
             self.base.scheme_keys.bls(ix)
         } else {
@@ -262,6 +312,9 @@ impl<'a> ValidatorsView<'a> {
     /// `None` in a BLS registry.
     #[inline]
     pub fn vrf_root(&self, ix: usize) -> Option<&'a VRFNode> {
+        if let Some(root) = self.delta.izar.as_ref().and_then(|c| c.vrf_roots.get(ix)) {
+            return Some(root);
+        }
         if ix < self.delta.base_count {
             self.base.scheme_keys.vrf_root(ix)
         } else {
@@ -278,6 +331,9 @@ impl<'a> ValidatorsView<'a> {
     pub fn withdrawals(&self, ix: usize) -> &'a Withdrawals {
         if let Some(v) = self.delta.credentials_edits.get(ix) {
             return v;
+        }
+        if let Some(record) = self.delta.izar.as_ref().and_then(|c| c.withdrawals.get(ix)) {
+            return record;
         }
         if ix < self.delta.base_count {
             &self.base.val_withdrawal_credentials[ix]
@@ -386,19 +442,29 @@ impl<'a> ValidatorsView<'a> {
     /// finalization).
     #[inline]
     pub fn find_by_pubkey(&self, pk: &BLSPubkey) -> Option<u32> {
-        if let Some(i) = self.base.find_by_pubkey(pk) {
-            return Some(i as u32);
-        }
-        self.delta
-            .appended
+        let start = if let Some(columns) = &self.delta.izar {
+            if let Some(&i) = columns.index.get(pk) {
+                return Some(i);
+            }
+            columns.pubkeys.len()
+        } else {
+            if let Some(i) = self.base.find_by_pubkey(pk) {
+                return Some(i as u32);
+            }
+            self.delta.base_count
+        };
+        self.delta.appended[start - self.delta.base_count..]
             .iter()
             .position(|a| &a.pubkey == pk)
-            .map(|p| (self.delta.base_count + p) as u32)
+            .map(|p| (start + p) as u32)
     }
 
     /// Finalized-only pubkey lookup (ignores fork appends).
     #[inline]
     pub fn find_by_finalized_pubkey(&self, pk: &BLSPubkey) -> Option<u32> {
+        if let Some(columns) = &self.delta.izar {
+            return columns.index.get(pk).copied().filter(|&i| (i as usize) < self.delta.base_count);
+        }
         self.base.find_by_pubkey(pk).map(|i| i as u32)
     }
 
@@ -630,10 +696,28 @@ impl<'a> ValidatorsView<'a> {
 
     pub fn iter_credentials(self) -> impl Iterator<Item = Withdrawals> + 'a {
         assert_eq!(self.scheme(), KeyScheme::Bls);
+        self.iter_withdrawals()
+    }
+
+    pub fn iter_max_effective_balances(self) -> impl Iterator<Item = u64> + 'a {
+        let scheme = self.scheme();
+        self.iter_withdrawals().map(move |record| match scheme {
+            KeyScheme::Bls => record.max_effective_balance(),
+            KeyScheme::Xmss => record.izar_max_effective_balance(),
+        })
+    }
+
+    fn iter_withdrawals(self) -> impl Iterator<Item = Withdrawals> + 'a {
         let (appended, base_count) = (self.appended(), self.base_count());
-        let base = &self.base.val_withdrawal_credentials[..base_count];
+        let base = self
+            .delta
+            .izar
+            .as_ref()
+            .map_or(&self.base.val_withdrawal_credentials[..base_count], |columns| {
+                columns.withdrawals.as_slice()
+            });
         self.delta.credentials_edits.sweep(
-            base_count,
+            base.len(),
             0..self.count(),
             move |i| base[i],
             move |i| appended[i - base_count].credentials,
@@ -793,6 +877,15 @@ impl<'a> ValidatorsWriteView<'a> {
         self.append_scheme(pk, SchemeKey::Bls(pk_decompressed), creds)
     }
 
+    pub fn upgrade_to_izar(&mut self, records: impl ExactSizeIterator<Item = IzarValidator>) {
+        assert_eq!(self.reader().scheme(), KeyScheme::Bls);
+        assert_eq!(records.len(), self.count());
+        let view = ValidatorsView::new(self.base, &self.fork);
+        let columns = IzarColumns::build(records, view, &mut self.hash);
+        self.fork.izar = Some(Arc::new(columns));
+        self.fork.credentials_edits.clear();
+    }
+
     /// [`Self::append`] for a PQ registry.
     #[inline]
     pub fn append_xmss(
@@ -817,7 +910,7 @@ impl<'a> ValidatorsWriteView<'a> {
     ) -> u32 {
         debug_assert_eq!(
             matches!(scheme_key, SchemeKey::Xmss { .. }),
-            self.base.scheme() == KeyScheme::Xmss,
+            self.reader().scheme() == KeyScheme::Xmss,
             "appended key must match the registry's scheme",
         );
         let idx = (self.fork.base_count + self.fork.appended.len()) as u32;

@@ -1,7 +1,11 @@
 use silver_ssz::{merkle::hash_list, progressive::ProgressiveHasher};
 
 use super::{BuildersGroup, BuildersView, FinalizedBuilders, builder_hash};
-use crate::{B256, gloas::Builder, pq::KeyScheme};
+use crate::{
+    B256,
+    gloas::Builder,
+    pq::{KeyScheme, xmss_pubkey_padded},
+};
 
 fn builder(seed: u8) -> Builder {
     Builder {
@@ -201,4 +205,41 @@ fn get_rejects_u32_alias_of_edited_builder() {
     wv.add_balance(2, 5_000);
 
     assert!(wv.reader().get((1 << 32) + 2).is_none());
+}
+
+#[test]
+fn upgraded_builders_keep_edits_across_both_promotions() {
+    let mut group = BuildersGroup::new(base_with(&[builder(1)]));
+    let mut parent = group.roll_fresh();
+    parent.push(builder(2));
+    parent.set_withdrawable_epoch(0, 6);
+    let parent = parent.commit();
+    let mut winner = group.roll_from(parent);
+    winner.upgrade_to_xmss([[11; 40], [12; 40]].into_iter());
+    winner.set_withdrawable_epoch(1, 7);
+    let winner = winner.commit();
+    let mut child = group.roll_from(winner);
+    child.add_balance(0, 42);
+    child.push(Builder { pubkey: xmss_pubkey_padded(&[13; 40]), ..builder(3) });
+    let root = child.hash_root();
+    let child = child.commit();
+    assert_eq!(group.view(parent).scheme(), KeyScheme::Bls);
+    assert_eq!(group.view(parent).find_by_pubkey(&[1; 48]), Some(0));
+    assert_eq!(group.view(winner).find_by_pubkey(&[1; 48]), None);
+    let live = group.finalize(parent, &[parent, winner, child]);
+    let upgraded = group.view(live[1]);
+    assert_eq!(upgraded.scheme(), KeyScheme::Xmss);
+    assert_eq!(upgraded.get(0).unwrap().withdrawable_epoch, 6);
+    assert_eq!(upgraded.get(1).unwrap().withdrawable_epoch, 7);
+    let live = group.finalize(live[1], &live[1..]);
+    assert_eq!(group.finalized().scheme(), KeyScheme::Xmss);
+    let child = group.view(live[1]);
+    assert_eq!(child.get(0).unwrap().balance, builder(1).balance + 42);
+    for (i, builder) in child.iter().enumerate() {
+        assert_eq!(builder.pubkey, xmss_pubkey_padded(&[11 + i as u8; 40]));
+    }
+    assert_eq!(
+        root,
+        hash_list(ProgressiveHasher::new(), child.iter().map(|b| builder_hash(&b, child.scheme())))
+    );
 }

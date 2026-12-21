@@ -1,13 +1,17 @@
+use std::sync::Arc;
+
+use silver_ssz::ssz_view::XMSSPubkey;
 use silver_state_memory::RetainedVec;
 
 use super::{BuildersGroup, builder_hash, finalized::FinalizedBuilders};
 use crate::{
     B256,
     gloas::{BUILDER_REGISTRY_LIMIT, Builder},
-    pq::KeyScheme,
+    pq::{KeyScheme, xmss_pubkey_padded},
     ring::{Reset, Slot},
     sparse::Edits,
     tree::{BuildersHash, TreeView, TreeWriteView},
+    validators::retire_upgrade,
 };
 
 /// Per-fork delta over [`FinalizedBuilders`]. `appended` holds the immutable
@@ -18,6 +22,8 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct BuildersDelta {
     base_count: usize,
+    upgraded: Option<Arc<[Builder]>>,
+    retired: Vec<Arc<[Builder]>>,
     appended: RetainedVec<Builder>,
     edits: Edits<Builder>,
 }
@@ -26,6 +32,8 @@ impl Clone for BuildersDelta {
     fn clone(&self) -> Self {
         Self {
             base_count: self.base_count,
+            upgraded: self.upgraded.clone(),
+            retired: Vec::new(),
             appended: self.appended.clone(),
             edits: self.edits.clone(),
         }
@@ -50,6 +58,10 @@ impl BuildersDelta {
         let end = self.base_count + self.appended.len();
         base.ensure_capacity(end);
         base.builders.extend(self.appended.iter().copied());
+        if let Some(upgraded) = &self.upgraded {
+            base.scheme = KeyScheme::Xmss;
+            base.builders[..upgraded.len()].copy_from_slice(upgraded);
+        }
         self.edits.scatter(&mut base.builders);
     }
 
@@ -65,6 +77,15 @@ impl BuildersDelta {
         self.appended.copy_from_slice(&old.appended[promoted..]);
         self.base_count = new_count;
 
+        if winner.upgraded.is_none() && old.upgraded.is_some() {
+            self.upgraded.clone_from(&old.upgraded);
+            self.edits.clone_from(&old.edits);
+            return;
+        }
+        if let Some(upgraded) = &winner.upgraded {
+            assert!(old.upgraded.as_ref().is_some_and(|other| Arc::ptr_eq(other, upgraded)));
+        }
+        self.upgraded = None;
         self.edits.rebase_and_prune_from(&old.edits, &winner.edits, new_count as u32, |i| {
             winner.unedited(base, i)
         });
@@ -73,6 +94,9 @@ impl BuildersDelta {
     #[inline]
     fn unedited(&self, base: &FinalizedBuilders, i: u32) -> Builder {
         let i = i as usize;
+        if let Some(builder) = self.upgraded.as_ref().and_then(|builders| builders.get(i)) {
+            return *builder;
+        }
         if i < self.base_count { base.builders[i] } else { self.appended[i - self.base_count] }
     }
 }
@@ -80,12 +104,15 @@ impl BuildersDelta {
 impl Reset for BuildersDelta {
     fn reset(&mut self) {
         self.base_count = 0;
+        retire_upgrade(&mut self.upgraded, &mut self.retired);
         self.appended.clear();
         self.edits.clear();
     }
 
     fn reset_from(&mut self, other: &Self) {
         self.base_count = other.base_count;
+        retire_upgrade(&mut self.upgraded, &mut self.retired);
+        self.upgraded.clone_from(&other.upgraded);
         self.appended.clone_from(&other.appended);
         self.edits.clone_from(&other.edits);
     }
@@ -105,7 +132,7 @@ impl<'a> BuildersView<'a> {
 
     #[inline]
     pub fn scheme(&self) -> KeyScheme {
-        self.base.scheme()
+        if self.delta.upgraded.is_some() { KeyScheme::Xmss } else { self.base.scheme() }
     }
 
     #[inline]
@@ -123,6 +150,9 @@ impl<'a> BuildersView<'a> {
         if let Some(b) = self.delta.edits.get(i) {
             return Some(b);
         }
+        if let Some(builder) = self.delta.upgraded.as_ref().and_then(|builders| builders.get(i)) {
+            return Some(builder);
+        }
         if i < self.delta.base_count {
             self.base.get(i)
         } else {
@@ -135,10 +165,10 @@ impl<'a> BuildersView<'a> {
     /// yields by value.
     pub fn iter(self) -> impl Iterator<Item = Builder> + 'a {
         let base_count = self.delta.base_count;
-        let base = self.base.as_slice();
+        let base = self.delta.upgraded.as_deref().unwrap_or_else(|| self.base.as_slice());
         let appended = self.delta.appended.as_slice();
         self.delta.edits.sweep(
-            base_count,
+            base.len(),
             0..self.len(),
             move |i| base[i],
             move |i| appended[i - base_count],
@@ -152,7 +182,7 @@ impl<'a> BuildersView<'a> {
 
     #[inline]
     fn recompute_leaf(&self, i: usize) -> B256 {
-        builder_hash(self.get(i).unwrap(), self.base.scheme())
+        builder_hash(self.get(i).unwrap(), self.scheme())
     }
 }
 
@@ -202,6 +232,25 @@ impl<'a> BuildersWriteView<'a> {
     pub fn hashed_readers(&mut self) -> (BuildersView<'_>, TreeView<'_, BuildersHash>) {
         let Self { base, fork, hash } = self;
         (BuildersView { base, delta: fork }, hash.hashed_reader())
+    }
+
+    pub fn upgrade_to_xmss(&mut self, pubkeys: impl ExactSizeIterator<Item = XMSSPubkey>) {
+        assert_eq!(self.reader().scheme(), KeyScheme::Bls);
+        assert_eq!(pubkeys.len(), self.len());
+        let builders: Arc<[Builder]> = self
+            .reader()
+            .iter()
+            .zip(pubkeys)
+            .map(|(mut builder, key)| {
+                builder.pubkey = xmss_pubkey_padded(&key);
+                builder
+            })
+            .collect();
+        for (i, builder) in builders.iter().enumerate() {
+            self.hash.set(i as u32, builder_hash(builder, KeyScheme::Xmss));
+        }
+        self.fork.upgraded = Some(builders);
+        self.fork.edits.clear();
     }
 
     fn refresh_leaf(&mut self, i: usize) {

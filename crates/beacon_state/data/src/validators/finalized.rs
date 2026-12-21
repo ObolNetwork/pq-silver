@@ -200,6 +200,8 @@ pub struct FinalizedValidators {
     /// The 48-byte form of each pubkey, whichever the scheme.
     pub(super) val_pubkey: RetainedVec<BLSPubkey>,
     pub(super) scheme_keys: SchemeColumn,
+    // A seqlock reader may still borrow a decompressed key across promotion.
+    pub(super) retired_bls: Option<SchemeColumn>,
     pub(super) val_withdrawal_credentials: RetainedVec<Withdrawals>,
     pub(super) effective_balance: RetainedVec<u64>,
     /// Bitset: validator `i` is slashed iff
@@ -223,6 +225,7 @@ impl FinalizedValidators {
         let mut this = Self {
             val_pubkey: RetainedVec::with_capacity(capacity),
             scheme_keys: SchemeColumn::with_capacity(scheme, capacity),
+            retired_bls: None,
             val_withdrawal_credentials: RetainedVec::with_capacity(capacity),
             effective_balance: RetainedVec::with_capacity(capacity),
             slashed: RetainedVec::with_capacity(capacity.div_ceil(8)),

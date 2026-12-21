@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 mod delta;
 mod finalized;
+mod izar;
 mod scheme;
 
 #[cfg(test)]
@@ -10,6 +13,7 @@ pub use delta::{ValidatorsView, ValidatorsWriteView};
 pub(crate) use finalized::VALIDATOR_PQ_SSZ_SIZE;
 pub use finalized::{FinalizedValidators, ValSeed, ValidatorsDecodeError};
 use flux_profiler::timed;
+pub use izar::IzarValidator;
 use silver_ssz::{
     progressive::{merkleize_progressive, mix_in_active_fields, packed_active_fields},
     ssz_view::{VRFNode, XMSSPubkey},
@@ -23,6 +27,16 @@ use crate::{
     tree::{TreeGroup, TreeView, ValidatorsHash},
     types::{B256, BLSPubkey, Epoch, HashFormat, SLOTS_RING_N},
 };
+
+// Readers borrow a snapshot without taking an Arc. A seqlock retry can outlive
+// the last ring slot that named it, so retain that allocation until teardown.
+pub(crate) fn retire_upgrade<T: ?Sized>(current: &mut Option<Arc<T>>, retired: &mut Vec<Arc<T>>) {
+    if let Some(snapshot) = current.take() &&
+        Arc::strong_count(&snapshot) == 1
+    {
+        retired.push(snapshot);
+    }
+}
 
 /// The data ring reanchors survivors into fresh slots at finalize while the
 /// paged hash column keeps survivor ids stable, so the two rings can't share

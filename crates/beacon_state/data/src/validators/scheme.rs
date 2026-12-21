@@ -8,7 +8,7 @@ use crate::pq::KeyScheme;
 
 /// The infinity point: no signature verifies against it, so BLS checks on an
 /// XMSS registry fail closed.
-static NO_BLS_KEY: LazyLock<PublicKey> = LazyLock::new(PublicKey::default);
+pub(super) static NO_BLS_KEY: LazyLock<PublicKey> = LazyLock::new(PublicKey::default);
 
 /// One validator's identity beside its 48-byte pubkey.
 #[derive(Clone, Copy, PartialEq)]
