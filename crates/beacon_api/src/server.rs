@@ -30,7 +30,7 @@ use silver_pbs::{PreferenceFailures, PreferencesBody, SidecarCall};
 
 use crate::{
     HeadStatus, NodeStatus,
-    beacon::{blocks::Kind, proposer_preferences::preference_message},
+    beacon::{blocks::Kind, proposer_preferences::preference_message, validator_pq_registrations},
     ctx::ApiCtx,
     entry_signatures::EntrySignatures,
     events::{
@@ -1268,7 +1268,7 @@ impl BeaconApi {
                 BeaconApiResponse::ValidatorPqRegistrations { records, .. },
                 Pending::ValidatorPqRegistrations { .. },
             ) => {
-                crate::beacon::validator_pq_registrations::respond(ctx, &mut resp, records, reader);
+                validator_pq_registrations::respond(ctx, &mut resp, records, reader);
                 true
             }
             (BeaconApiResponse::Block { block, .. }, Pending::Block { kind, .. }) => {

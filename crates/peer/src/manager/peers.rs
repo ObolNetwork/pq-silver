@@ -10,9 +10,10 @@ use std::{
 use flux_profiler::timed;
 use rand::seq::SliceRandom;
 use silver_common::{
-    GossipDomain, GossipTopic, IpBytes, MAX_ROUTABLE_GOSSIP_DOMAINS, P2pSend, PeerConnectionId,
-    PeerControl, PeerId, RpcRequestOutbound, StreamProtocol, attestation_subnet_count,
-    column_util::columns_of, rpc_rate_limit::RpcRateLimit, ssz_view::MetadataView,
+    ForkName, GossipDomain, GossipTopic, IpBytes, MAX_ROUTABLE_GOSSIP_DOMAINS, P2pSend,
+    PeerConnectionId, PeerControl, PeerId, RpcRequestOutbound, StreamProtocol,
+    attestation_subnet_count, column_util::columns_of, rpc_rate_limit::RpcRateLimit,
+    ssz_view::MetadataView,
 };
 
 use super::{
@@ -41,11 +42,11 @@ const OPPORTUNISTIC_GRAFT_INTERVAL: Duration = Duration::from_secs(60);
 const OPPORTUNISTIC_GRAFT_PEERS: usize = 2;
 
 impl PeerManager {
-    pub(super) fn current_format(&self) -> silver_common::ForkName {
+    pub(super) fn current_format(&self) -> ForkName {
         self.active_gossip_domains[0].expect("current domain").format()
     }
 
-    fn mesh_format(&self, digest: [u8; 4]) -> silver_common::ForkName {
+    fn mesh_format(&self, digest: [u8; 4]) -> ForkName {
         self.active_gossip_domains
             .iter()
             .flatten()
@@ -646,7 +647,7 @@ impl PeerManager {
     }
 
     fn advertise_syncnets(&mut self, emit: &mut impl FnMut(PeerControl)) {
-        let syncnets = (self.current_format() != silver_common::ForkName::Pq)
+        let syncnets = (self.current_format() != ForkName::Pq)
             .then_some(self.long_lived_syncnets | self.required_syncnets);
         if syncnets == self.advertised_syncnets {
             return;

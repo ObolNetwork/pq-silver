@@ -342,8 +342,6 @@ impl<'a> ValidatorsView<'a> {
         }
     }
 
-    /// The Izar record's `max_effective_balance`. Before Izar the credential
-    /// type decides it.
     #[inline]
     pub fn max_effective_balance(&self, ix: usize) -> u64 {
         match self.scheme() {
@@ -352,17 +350,24 @@ impl<'a> ValidatorsView<'a> {
         }
     }
 
-    /// Where the validator's withdrawals go. `None` locks the balance: BLS
-    /// credentials before Izar, a zero `execution_address` from Izar on.
+    /// `None` locks the balance: BLS credentials before Izar, a zero
+    /// `execution_address` from Izar on.
     #[inline]
     pub fn execution_address(&self, ix: usize) -> Option<&'a ExecutionAddress> {
+        self.withdrawal_target(ix).map(|(address, _)| address)
+    }
+
+    /// The execution address with the validator's max effective balance, from
+    /// one record read. `None` exactly when [`Self::execution_address`] is.
+    #[inline]
+    pub fn withdrawal_target(&self, ix: usize) -> Option<(&'a ExecutionAddress, u64)> {
         let record = self.withdrawals(ix);
         let address = record.execution_address();
-        match self.scheme() {
-            KeyScheme::Bls => record.has_execution_credential(),
-            KeyScheme::Xmss => *address != [0; 20],
-        }
-        .then_some(address)
+        let (withdrawable, max_effective_balance) = match self.scheme() {
+            KeyScheme::Bls => (record.has_execution_credential(), record.max_effective_balance()),
+            KeyScheme::Xmss => (*address != [0; 20], record.izar_max_effective_balance()),
+        };
+        withdrawable.then_some((address, max_effective_balance))
     }
 
     /// Effective value of a `Copy` field at `ix` with no edit: the base column

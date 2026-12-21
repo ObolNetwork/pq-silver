@@ -1,5 +1,7 @@
 use silver_beacon_state_data::{B256, Slot};
-use silver_common::{BeaconApiRequest, SYNC_COMMITTEE_SUBNETS, TCacheRead, routes, typed};
+use silver_common::{
+    BeaconApiRequest, ForkName, SYNC_COMMITTEE_SUBNETS, TCacheRead, routes, typed,
+};
 
 use crate::{
     ctx::ApiCtx,
@@ -27,7 +29,7 @@ pub(crate) fn sync_committee_contribution(
         );
         return;
     };
-    if ctx.wall_fork() == silver_common::ForkName::Pq || ctx.spec.is_pq_at_slot(slot) {
+    if ctx.wall_fork() == ForkName::Pq || ctx.spec.is_pq_at_slot(slot) {
         return resp.error(400, "sync committees are unavailable at Izar");
     }
     if subcommittee_index >= SYNC_COMMITTEE_SUBNETS as u64 {

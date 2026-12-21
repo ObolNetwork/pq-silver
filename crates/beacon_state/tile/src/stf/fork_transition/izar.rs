@@ -2,13 +2,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use silver_beacon_state_data::{
     BuilderPendingPayment, BuilderPendingWithdrawal, Epoch, EpochView, EpochWriteView,
     ExecutionAddress, Fork, IzarValidator, MAX_EFFECTIVE_BALANCE_IZAR, PROPOSER_LOOKAHEAD_SIZE,
-    PTC_SIZE_PQ, PendingConsolidation, PendingDeposit, PtcCommittee, SLOTS_PER_EPOCH, Slot,
-    SpecConfig, StateWriterView,
+    PTC_SIZE_PQ, PendingConsolidation, PendingDeposit, PqRegistration, PtcCommittee,
+    SLOTS_PER_EPOCH, Slot, SpecConfig, StateWriterView,
     gloas::{BUILDER_PENDING_PAYMENTS_LEN, PTC_WINDOW_LEN},
     pq::{KeyScheme, legacy_vrf_root, legacy_xmss_pubkey, xmss_pubkey_padded},
     pq_variant::StateTail,
 };
-use silver_ssz::ssz_view::{VRF_NODE_SIZE, VRFNode, XMSS_PUBKEY_SIZE, XMSSPubkey};
+use silver_ssz::ssz_view::{VRF_NODE_SIZE, VRFNode, XMSSPubkey};
 
 use super::build_ptc_window;
 use crate::stf::{
@@ -52,8 +52,6 @@ struct IzarUpgrade {
     additional_withdrawals: Vec<BuilderPendingWithdrawal>,
 }
 
-/// Apply the combined Izar and Orbit upgrade to a Heze state at the first
-/// Izar slot. Use `process_slots` to advance a parent across the boundary.
 pub fn upgrade_to_izar(cfg: &SpecConfig, view: &mut StateWriterView, epoch: &mut EpochWriteView) {
     let plan = IzarUpgrade::compute(cfg, view, &epoch.reader());
     let current = plan.fork.epoch;
@@ -112,8 +110,9 @@ impl IzarUpgrade {
     fn compute(cfg: &SpecConfig, view: &StateWriterView, epoch: &EpochView) -> Self {
         let current = view.slot.reader().current_epoch();
         let finalized_slot = epoch.state().finalized_checkpoint.epoch * SLOTS_PER_EPOCH;
-        let mut validators = Self::validators(view, finalized_slot);
-        let consolidations = Self::consolidate(view, &mut validators, current, finalized_slot);
+        let (mut validators, consolidation_requests) =
+            Self::validators(view, current, finalized_slot);
+        let consolidations = Self::consolidate(view, &mut validators, consolidation_requests);
         let pre = view.validators.reader();
         let mut active_balance = 0;
         for (i, validator) in validators.iter_mut().enumerate() {
@@ -181,7 +180,13 @@ impl IzarUpgrade {
         }
     }
 
-    fn validators(view: &StateWriterView, finalized_slot: Slot) -> Vec<ValidatorUpgrade> {
+    /// Also returns the finalized consolidation registrations of active
+    /// sources as `(slot, source, target)`.
+    fn validators(
+        view: &StateWriterView,
+        current: Epoch,
+        finalized_slot: Slot,
+    ) -> (Vec<ValidatorUpgrade>, Vec<(Slot, u64, u64)>) {
         let pre = view.validators.reader();
         let mut validators: Vec<_> = (0..pre.count())
             .map(|i| ValidatorUpgrade {
@@ -197,11 +202,21 @@ impl IzarUpgrade {
             })
             .collect();
         let legacy: FxHashSet<_> = validators.iter().map(|v| v.pubkey).collect();
+        let mut consolidations = Vec::new();
         for registration in view.pq_registrations.validators.reader().iter() {
-            if registration.slot > finalized_slot || !registration.is_for_itself() {
+            if registration.slot > finalized_slot {
                 continue;
             }
-            let pubkey = *registration.pq_data.first_chunk::<XMSS_PUBKEY_SIZE>().unwrap();
+            let Some(&pubkey) = registration.xmss_pubkey() else {
+                if pre.activation_epoch(registration.validator_index as usize) <= current {
+                    consolidations.push((
+                        registration.slot,
+                        registration.validator_index,
+                        registration.target_index,
+                    ));
+                }
+                continue;
+            };
             if legacy.contains(&pubkey) {
                 continue;
             }
@@ -216,27 +231,14 @@ impl IzarUpgrade {
             validator.max_effective_balance =
                 validator.max_effective_balance.max(validator.effective_balance);
         }
-        validators
+        (validators, consolidations)
     }
 
     fn consolidate(
         view: &StateWriterView,
         validators: &mut [ValidatorUpgrade],
-        current: Epoch,
-        finalized_slot: Slot,
+        mut registrations: Vec<(Slot, u64, u64)>,
     ) -> Vec<PendingConsolidation> {
-        let mut registrations: Vec<_> = view
-            .pq_registrations
-            .validators
-            .reader()
-            .iter()
-            .filter(|r| {
-                r.slot <= finalized_slot &&
-                    !r.is_for_itself() &&
-                    view.validators.activation_epoch(r.validator_index as usize) <= current
-            })
-            .map(|r| (r.slot, r.validator_index, r.target_index))
-            .collect();
         registrations.sort_unstable();
         let pending = view.pending.consolidations.reader();
         let queued = (0..pending.len()).map(|i| *pending.get(i));

@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use silver_common::{
-    GossipTopic, SYNC_COMMITTEE_SUBNETS,
+    ForkName, GossipTopic, SYNC_COMMITTEE_SUBNETS,
     json_fields::{bytes, uint64},
     ssz_view::SYNC_COMMITTEE_MSG_SIZE,
 };
@@ -33,7 +33,7 @@ struct SubmittedSyncCommitteeMessage {
 
 impl SubmittedEntry for SubmittedSyncCommitteeMessage {
     fn accept(&self, ctx: &ApiCtx) -> Result<impl IntoIterator<Item = GossipTopic>, &'static str> {
-        if ctx.wall_fork() == silver_common::ForkName::Pq || ctx.spec.is_pq_at_slot(self.slot) {
+        if ctx.wall_fork() == ForkName::Pq || ctx.spec.is_pq_at_slot(self.slot) {
             return Err("sync committees are unavailable at Izar");
         }
         let subnets = ctx.read_state(|view| {

@@ -139,9 +139,8 @@ pub(crate) fn get_validators_sweep_withdrawals(
         if out.len() >= MAX_WITHDRAWALS_PER_PAYLOAD {
             break;
         }
-        if let Some(&address) = validators.execution_address(vi as usize) {
+        if let Some((&address, max_eb)) = validators.withdrawal_target(vi as usize) {
             let balance = balance_after(view, out, vi);
-            let max_eb = validators.max_effective_balance(vi as usize);
             let amount =
                 if validators.withdrawable_epoch(vi as usize) <= current_epoch && balance > 0 {
                     Some(balance)

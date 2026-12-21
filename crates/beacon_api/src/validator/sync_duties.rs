@@ -2,7 +2,7 @@ use silver_beacon_state_data::{
     BLSPubkey, EPOCHS_PER_SYNC_COMMITTEE_PERIOD, Epoch, SYNC_COMMITTEE_SIZE,
     SYNC_SUBCOMMITTEE_SIZE, StateReadView,
 };
-use silver_common::{BeaconApiRequest, SYNC_COMMITTEE_SUBNETS};
+use silver_common::{BeaconApiRequest, ForkName, SYNC_COMMITTEE_SUBNETS};
 
 use crate::{
     ctx::ApiCtx,
@@ -14,7 +14,7 @@ pub(crate) fn post_sync_duties(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Respo
     let Some(epoch) = epoch_param(req, resp) else {
         return;
     };
-    if epoch >= ctx.spec.pq_fork_epoch || ctx.wall_fork() == silver_common::ForkName::Pq {
+    if epoch >= ctx.spec.pq_fork_epoch || ctx.wall_fork() == ForkName::Pq {
         return resp.error(400, "sync committees are unavailable at Izar");
     }
     let Some(indices) = requested_indices(req, resp) else {

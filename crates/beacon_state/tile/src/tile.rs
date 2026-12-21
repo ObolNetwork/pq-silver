@@ -19,11 +19,11 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
-    DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange, HeadRoots, NewGossipMsg,
-    Origin, PayloadResolution, PayloadValidationStatus, ProduceBlockFailure, PtcObservation,
-    ReplayBlock, RequestId, RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse,
-    SilverSpine, SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable,
-    TProducer, hex32, routes,
+    DataColumnsEvent, DataKind, EngineResp, ForkName, GossipTopic, HeadChange, HeadRoots,
+    NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus, ProduceBlockFailure,
+    PtcObservation, ReplayBlock, RequestId, RpcInbound, RpcResponse, RpcResponseInbound,
+    SidecarBidResponse, SilverSpine, SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheRead,
+    TCacheTable, TProducer, hex32, routes,
     ssz_view::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, MAX_ATTESTING_INDICES, SIGNED_PQ_FIXED,
         STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE, SignedBeaconBlockPqView,
@@ -847,7 +847,7 @@ impl BeaconStateTile {
         let (encoded, _) = acquired.buffer().ok()?;
         let (ids, _) = encoded.as_chunks::<8>();
         let view = self.state.read_view(self.last_applied);
-        if view.epoch.fork_name(view.imm) != silver_common::ForkName::Heze {
+        if view.epoch.fork_name(view.imm) != ForkName::Heze {
             return None;
         }
         let mut records = view.slot.state().latest_block_root.to_vec();
@@ -1127,9 +1127,7 @@ impl BeaconStateTile {
         self.drop_parked_pq_slashings();
 
         adapter.consume(|m: NewGossipMsg, producers| {
-            if m.topic == GossipTopic::BeaconBlock &&
-                m.domain.format() == silver_common::ForkName::Pq
-            {
+            if m.topic == GossipTopic::BeaconBlock && m.domain.format() == ForkName::Pq {
                 self.handle_gossip(m.ssz, m, false, producers);
                 return;
             }
@@ -1276,7 +1274,7 @@ impl BeaconStateTile {
     /// restored here. Sync contributions pass pending aggregates: they share
     /// no state.
     fn on_gossip(&mut self, m: NewGossipMsg, producers: &mut Producers) {
-        if m.domain.format() != silver_common::ForkName::Pq &&
+        if m.domain.format() != ForkName::Pq &&
             self.spec.is_pq_at_slot(self.ticker.current_slot()) &&
             !matches!(m.topic, GossipTopic::BeaconBlock | GossipTopic::ExecutionPayload) &&
             self.state.read_view(self.canonical_state_id()).is_pq()
@@ -1293,7 +1291,7 @@ impl BeaconStateTile {
             _ => self.flush_aggregates(producers),
         }
         self.flush_votes(producers);
-        if m.domain.format() == silver_common::ForkName::Pq &&
+        if m.domain.format() == ForkName::Pq &&
             m.topic == GossipTopic::AttesterSlashing &&
             m.stream_id != silver_common::LOCAL_GOSSIP_STREAM_ID
         {
