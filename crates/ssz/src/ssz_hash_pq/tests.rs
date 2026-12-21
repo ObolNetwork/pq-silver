@@ -8,7 +8,6 @@ use crate::{
     ssz_hash_gloas::{ExecutionRequestsView, RequestCountOutOfBounds},
     ssz_view::{
         BUILDER_PQ_REGISTRATION_REQUEST_SIZE, BUILDER_PREREGISTRATION_REQUEST_SIZE,
-        ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE, ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
         VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, VALIDATOR_PREREGISTRATION_REQUEST_SIZE,
         VOLUNTARY_EXIT_REQUEST_SIZE, VoluntaryExitRequestView, WITHDRAWAL_REQUEST_SIZE,
         XMSS_PUBKEY_SIZE,
@@ -110,34 +109,22 @@ fn execution_requests_include_registrations() {
 }
 
 #[test]
-fn registration_widths_and_counts_follow_the_request_fork() {
+fn heze_and_pq_share_registration_widths() {
     fn requests<const N: usize>(i: usize, len: usize) -> Vec<u8> {
         let mut lists: [Vec<u8>; N] = std::array::from_fn(|_| Vec::new());
         lists[i] = vec![0; len];
         execution_requests(lists)
     }
 
-    for (i, heze, orbit, kind) in [
-        (
-            5,
-            VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
-            ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
-            "validator_pq_registration",
-        ),
-        (
-            6,
-            BUILDER_PQ_REGISTRATION_REQUEST_SIZE,
-            ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE,
-            "builder_pq_registration",
-        ),
+    for (i, size, kind) in [
+        (5, VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, "validator_pq_registration"),
+        (6, BUILDER_PQ_REGISTRATION_REQUEST_SIZE, "builder_pq_registration"),
     ] {
-        assert!(ExecutionRequestsView::check_canonical(&requests::<7>(i, heze)));
-        assert!(!ExecutionRequestsPqView::check_canonical(&requests::<10>(i, heze)));
-        assert!(!ExecutionRequestsView::check_canonical(&requests::<7>(i, orbit)));
-        assert!(ExecutionRequestsPqView::check_canonical(&requests::<10>(i, orbit)));
-        assert_eq!(ExecutionRequestsPqView::check_counts(&requests::<10>(i, 1024 * orbit)), Ok(()));
+        assert!(ExecutionRequestsView::check_canonical(&requests::<7>(i, size)));
+        assert!(ExecutionRequestsPqView::check_canonical(&requests::<10>(i, size)));
+        assert_eq!(ExecutionRequestsPqView::check_counts(&requests::<10>(i, 1024 * size)), Ok(()));
         assert_eq!(
-            ExecutionRequestsPqView::check_counts(&requests::<10>(i, 1025 * orbit)),
+            ExecutionRequestsPqView::check_counts(&requests::<10>(i, 1025 * size)),
             Err(RequestCountOutOfBounds { kind, count: 1025, max: 1024 })
         );
     }

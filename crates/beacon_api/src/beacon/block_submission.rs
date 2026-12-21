@@ -341,7 +341,7 @@ pub(crate) mod tests {
         body["parent_execution_requests"]["validator_pq_registrations"] = serde_json::json!([{
             "source_address": format!("0x{}", "11".repeat(20)),
             "validator_pubkey": format!("0x{}", "22".repeat(48)),
-            "pq_data": format!("0x{}", "33".repeat(80)),
+            "pq_data": format!("0x{}", "33".repeat(80)), "sweep_threshold": "64",
         }]);
         body["parent_execution_requests"]["builder_pq_registrations"] = serde_json::json!([{
             "source_address": format!("0x{}", "44".repeat(20)),

@@ -14,16 +14,16 @@ use crate::{
     },
     ssz_view::{
         BUILDER_PREREGISTRATION_REQUEST_SIZE, BuilderDepositRequestView, BuilderExitRequestView,
-        BuilderPreregistrationRequestView, ConsolidationRequestView, DepositRequestView,
-        MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD, MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD,
-        MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
+        BuilderPqRegistrationRequestView, BuilderPreregistrationRequestView,
+        ConsolidationRequestView, DepositRequestView, MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
+        MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD, MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
         MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD, MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD,
         MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
         MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
         MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD,
-        ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE, ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
         VALIDATOR_PREREGISTRATION_REQUEST_SIZE, VOLUNTARY_EXIT_REQUEST_SIZE,
-        ValidatorPreregistrationRequestView, VoluntaryExitRequestView, WithdrawalRequestView,
+        ValidatorPqRegistrationRequestView, ValidatorPreregistrationRequestView,
+        VoluntaryExitRequestView, WithdrawalRequestView,
     },
 };
 
@@ -64,11 +64,11 @@ impl ExecutionRequestsPqView {
             "builder_exit",
             MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD,
         ),
-        RequestList::of::<OrbitRegistration<ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE>>(
+        RequestList::of::<ValidatorPqRegistrationRequestView>(
             "validator_pq_registration",
             MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
         ),
-        RequestList::of::<OrbitRegistration<ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE>>(
+        RequestList::of::<BuilderPqRegistrationRequestView>(
             "builder_pq_registration",
             MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
         ),
@@ -107,26 +107,6 @@ impl ExecutionRequestsPqView {
     #[timed]
     pub fn hash_tree_root(data: &[u8]) -> B256 {
         Self::root_of_active_fields(&Self::LISTS.roots(data))
-    }
-}
-
-// Both registrations are three-field containers. The validator's 80 bytes of
-// pq_data form one vector, including both the XMSS and VRF keys.
-struct OrbitRegistration<const SIZE: usize>;
-
-impl<const SIZE: usize> FixedContainer for OrbitRegistration<SIZE> {
-    const SSZ_SIZE: usize = SIZE;
-
-    #[timed]
-    fn hash_tree_root(bytes: &[u8]) -> B256 {
-        let request: &[u8; SIZE] = bytes.try_into().unwrap();
-        let (source_address, rest) = request.split_at(20);
-        let (bls_pubkey, pq_data) = rest.split_at(48);
-        merkleize(&[
-            hash_fixed_bytes(source_address),
-            hash_fixed_bytes(bls_pubkey),
-            hash_fixed_bytes(pq_data),
-        ])
     }
 }
 

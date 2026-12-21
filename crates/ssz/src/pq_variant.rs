@@ -30,10 +30,8 @@ pub const XMSS_DEPOSIT_PREFIX: [u8; XMSS_DEPOSIT_PREFIX_LEN] = [0; XMSS_DEPOSIT_
 
 const _: () = assert!(XMSS_DEPOSIT_PREFIX.len() + XMSS_PUBKEY_SIZE == 48);
 
-// orb-devnet-0 retains the 144-bit Heze registration predeploys.
-pub const HEZE_XMSS_PUBKEY_SIZE: usize = 36;
-pub const VALIDATOR_PQ_DATA_SIZE: usize = 2 * HEZE_XMSS_PUBKEY_SIZE;
-pub const BUILDER_PQ_DATA_SIZE: usize = HEZE_XMSS_PUBKEY_SIZE;
+pub const VALIDATOR_PQ_DATA_SIZE: usize = XMSS_PUBKEY_SIZE + VRF_NODE_SIZE;
+pub const BUILDER_PQ_DATA_SIZE: usize = XMSS_PUBKEY_SIZE;
 
 pub type XMSSSignature = [u8; XMSS_SIGNATURE_SIZE];
 pub type XMSSPubkey = [u8; XMSS_PUBKEY_SIZE];

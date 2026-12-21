@@ -2,7 +2,7 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use silver_ssz::{
     merkle::hash_list,
     progressive::ProgressiveHasher,
-    ssz_view::{BUILDER_PQ_DATA_SIZE, HEZE_XMSS_PUBKEY_SIZE, VALIDATOR_PQ_DATA_SIZE},
+    ssz_view::{BUILDER_PQ_DATA_SIZE, VALIDATOR_PQ_DATA_SIZE, XMSS_PUBKEY_SIZE},
 };
 
 use super::{
@@ -30,50 +30,67 @@ fn ssz<R: PqRegistration>(list: &[R]) -> Vec<u8> {
 }
 
 fn xmss_pubkey(id: u16) -> XmssPubkey {
-    let mut pubkey = [0xa5; HEZE_XMSS_PUBKEY_SIZE];
+    let mut pubkey = [0xa5; XMSS_PUBKEY_SIZE];
     pubkey[..2].copy_from_slice(&id.to_le_bytes());
     pubkey
 }
 
 fn registration(validator_index: u64, pubkey: u16) -> ValidatorPqRegistration {
     let mut pq_data = [validator_index as u8; VALIDATOR_PQ_DATA_SIZE];
-    pq_data[..HEZE_XMSS_PUBKEY_SIZE].copy_from_slice(&xmss_pubkey(pubkey));
-    ValidatorPqRegistration { validator_index, pq_data }
+    pq_data[..XMSS_PUBKEY_SIZE].copy_from_slice(&xmss_pubkey(pubkey));
+    ValidatorPqRegistration::own(validator_index, pq_data, pubkey, 0)
 }
 
-/// Roots pinned from the consensus-specs reference implementation
-/// (eth-remerkleable 0.1.31) over `ProgressiveList[ValidatorPQRegistration]`
-/// and `ProgressiveList[BuilderPQRegistration]`.
+/// consensus-specs Heze at `9954c20c`.
 #[test]
-fn remerkleable_pins() {
-    let validators: Vec<_> = (0..3u8)
+fn heze_reference_roots() {
+    let mut validators: Vec<_> = (0..2u8)
         .map(|i| {
             let mut pq_data = [0x60 + i; VALIDATOR_PQ_DATA_SIZE];
-            pq_data[..HEZE_XMSS_PUBKEY_SIZE].fill(0x50 + i);
-            ValidatorPqRegistration { validator_index: 7 + i as u64, pq_data }
+            pq_data[..XMSS_PUBKEY_SIZE].fill(0x50 + i);
+            ValidatorPqRegistration::own(
+                7 + u64::from(i),
+                pq_data,
+                0x0102 * u16::from(i + 1),
+                42 + i as u64,
+            )
         })
         .collect();
+    validators.push(ValidatorPqRegistration::consolidation(9, 7, 44));
     assert_eq!(
         validators[0].leaf(),
-        hex_b32("b23a3a11a050cade73c6ca9a803f403825225b9c3d2549c99b4a0abceaa249aa"),
+        hex_b32("f2985a8aa95c45e583ad9fffc5da9345e5fe48bc0b37b532fa9603851f203a8b"),
     );
-    let mut group = Group::new(Registry::from_ssz(&ssz(&validators)).unwrap());
+    assert_eq!(
+        validators[2].leaf(),
+        hex_b32("0a4f384ff7d150193a792557819b5170b0adbc453fcaf02d8b88be6f4ca5e361"),
+    );
+    let encoded = ssz(&validators);
+    assert_eq!(encoded.len(), 3 * ValidatorPqRegistration::SSZ_SIZE);
+    let decoded: Vec<_> = encoded
+        .chunks_exact(ValidatorPqRegistration::SSZ_SIZE)
+        .map(ValidatorPqRegistration::read_ssz)
+        .collect();
+    assert_eq!(decoded, validators);
+    let mut group = Group::new(Registry::from_ssz(&encoded).unwrap());
     let id = group.roll_fresh().commit();
     assert_eq!(
         group.view(id).hash_root(),
-        hex_b32("76fdc25426084733ea66b0211515b3d3a1598144d3d66b93643df04f3e28c8df"),
+        hex_b32("ea4749bbb14dc3ea9de7705934512d58f0fe6984dae50a1b292b570318e26e49"),
     );
 
     let builders: Vec<_> = (0..2u8)
         .map(|i| BuilderPqRegistration {
             builder_pubkey: [0x71 + i; 48],
             pq_data: [0x72 + i; BUILDER_PQ_DATA_SIZE],
+            slot: 42 + i as u64,
         })
         .collect();
     assert_eq!(
         builders[0].leaf(),
-        hex_b32("4890840efa3942efa194d95cfbc64eb7c99c70e71d92af9bcb407fbedd82e1b1"),
+        hex_b32("f24da61b67f10719afaf2e190a7d60414c264e76b22d559920fbe8689e312b4c"),
     );
+    assert_eq!(BuilderPqRegistration::read_ssz(&ssz(&builders[..1])), builders[0]);
     let mut group = RegistryGroup::<BuilderPqRegistration>::new(Registry::default());
     let mut fork = group.roll_fresh();
     assert_eq!(
@@ -84,7 +101,7 @@ fn remerkleable_pins() {
     let id = fork.commit();
     assert_eq!(
         group.view(id).hash_root(),
-        hex_b32("858138d28ad30add2e018f321e8bf4f3f14841759592af9f907fe692146c44ed"),
+        hex_b32("145ecc981f4e4646ee887cb430e92349315ff5dcbe8abf8e0d56231a4c45cb47"),
     );
 }
 
@@ -108,6 +125,37 @@ fn overwrite_keeps_position_and_removal_moves_the_last_in() {
     let view = group.view(id);
     assert_eq!(view.iter().collect::<Vec<_>>(), expected);
     assert_eq!(view.hash_root(), naive_root(&expected));
+}
+
+#[test]
+fn consolidations_hold_no_public_key() {
+    let mut group = Group::new(Registry::default());
+    let mut fork = group.roll_fresh();
+    fork.register(registration(0, 1));
+    fork.register(registration(1, 2));
+    fork.register(ValidatorPqRegistration::consolidation(2, 0, 0));
+    fork.register(ValidatorPqRegistration::consolidation(3, 0, 0));
+    assert_eq!(fork.len(), 4, "two consolidations with zero data coexist");
+
+    fork.register(ValidatorPqRegistration::consolidation(1, 0, 0));
+    assert!(!fork.is_xmss_pubkey_taken(&xmss_pubkey(2), &NOBODY), "consolidating frees the key");
+    assert!(fork.get(&1).is_some_and(|held| !held.is_for_itself()));
+    let first = fork.commit();
+
+    let [first] = group.finalize(first, &[first])[..] else { panic!("one survivor") };
+    let mut fork = group.roll_from(first);
+    assert!(!fork.is_xmss_pubkey_taken(&xmss_pubkey(2), &NOBODY));
+    fork.register(registration(3, 2));
+    assert!(fork.is_xmss_pubkey_taken(&xmss_pubkey(2), &NOBODY), "a registration claims its key");
+    let expected = [
+        registration(0, 1),
+        ValidatorPqRegistration::consolidation(1, 0, 0),
+        ValidatorPqRegistration::consolidation(2, 0, 0),
+        registration(3, 2),
+    ];
+    let second = fork.commit();
+    assert_eq!(group.view(second).iter().collect::<Vec<_>>(), expected);
+    assert_eq!(group.view(second).hash_root(), naive_root(&expected));
 }
 
 /// A builder that withdrew and deposited again registers under the same key:
@@ -172,6 +220,7 @@ fn apply_to_model(list: &mut Vec<ValidatorPqRegistration>, op: Op) {
         Op::Register(new) => {
             let taken = |held: &ValidatorPqRegistration| {
                 held.validator_index != new.validator_index &&
+                    new.xmss_pubkey().is_some() &&
                     held.xmss_pubkey() == new.xmss_pubkey()
             };
             if list.iter().any(taken) {
@@ -213,13 +262,19 @@ fn forks_match_the_list_model_across_finalizations() {
             let mut list = forks[parent].list.clone();
             let mut fork = group.roll_from(forks[parent].id);
             for _ in 0..rng.gen_range(0..6) {
-                let op = if rng.gen_bool(0.75) {
-                    Op::Register(registration(
-                        rng.gen_range(0..VALIDATORS),
-                        rng.gen_range(0..PUBKEYS),
+                let validator_index = rng.gen_range(0..VALIDATORS);
+                let op = if rng.gen_bool(0.6) {
+                    Op::Register(registration(validator_index, rng.gen_range(0..PUBKEYS)))
+                } else if rng.gen_bool(0.4) {
+                    let target_index =
+                        (validator_index + rng.gen_range(1..VALIDATORS)) % VALIDATORS;
+                    Op::Register(ValidatorPqRegistration::consolidation(
+                        validator_index,
+                        target_index,
+                        0,
                     ))
                 } else {
-                    Op::Remove(rng.gen_range(0..VALIDATORS))
+                    Op::Remove(validator_index)
                 };
                 match op {
                     Op::Register(new) => fork.register(new),
@@ -272,7 +327,7 @@ fn forks_match_the_list_model_across_finalizations() {
             for pubkey in 0..PUBKEYS {
                 assert_eq!(
                     writer.is_xmss_pubkey_taken(&xmss_pubkey(pubkey), &NOBODY),
-                    probe.list.iter().any(|held| *held.xmss_pubkey() == xmss_pubkey(pubkey)),
+                    probe.list.iter().any(|held| held.xmss_pubkey() == Some(&xmss_pubkey(pubkey))),
                     "seed {seed} round {round} pubkey {pubkey}",
                 );
             }

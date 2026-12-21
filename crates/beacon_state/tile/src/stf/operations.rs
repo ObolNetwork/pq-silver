@@ -596,8 +596,7 @@ mod tests {
             }],
         );
         let (mut view, ..) = state.view();
-        let validator =
-            ValidatorPqRegistration { validator_index: 0, pq_data: [7; VALIDATOR_PQ_DATA_SIZE] };
+        let validator = ValidatorPqRegistration::own(0, [7; VALIDATOR_PQ_DATA_SIZE], 0, 0);
         view.pq_registrations.validators.register(validator);
         view.pending.partial_withdrawals.push(PendingPartialWithdrawal {
             index: 0,
@@ -614,6 +613,7 @@ mod tests {
         let builder = BuilderPqRegistration {
             builder_pubkey: xmss_pubkey_padded(&[8; XMSS_PUBKEY_SIZE]),
             pq_data: [8; BUILDER_PQ_DATA_SIZE],
+            slot: 0,
         };
         view.builders.push(Builder {
             pubkey: builder.builder_pubkey,
@@ -661,10 +661,7 @@ mod tests {
                 &seeds,
             );
             let (mut view, ..) = state.view();
-            let registration = ValidatorPqRegistration {
-                validator_index: 0,
-                pq_data: [1; VALIDATOR_PQ_DATA_SIZE],
-            };
+            let registration = ValidatorPqRegistration::own(0, [1; VALIDATOR_PQ_DATA_SIZE], 0, 0);
             view.pq_registrations.validators.register(registration);
             process_consolidation_requests(&mut view, &cfg, &request);
             assert_eq!(view.pending.consolidations.reader().len(), 1);
