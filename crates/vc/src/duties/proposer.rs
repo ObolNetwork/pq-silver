@@ -6,7 +6,7 @@ use silver_common::{
     ForkName,
     body_offsets::BodyFork,
     ssz_hash::{hash_beacon_block_header_bytes, hash_tree_root_body},
-    ssz_hash_gloas::ExecutionRequestsView,
+    ssz_hash_gloas::{ExecutionRequestsView, RequestsLayout},
     ssz_hash_pq::ExecutionRequestsPqView,
     ssz_view::{
         BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView, ExecutionPayloadEnvelopeView,
@@ -58,21 +58,23 @@ impl Produced {
     fn header(&self, fork: BodyFork) -> Result<[u8; BEACON_BLOCK_HEADER_SIZE], &'static str> {
         if let Some(contents) = self.contents() {
             let envelope = contents?.envelope;
-            let envelope_ok = ExecutionPayloadEnvelopeView::check_size(envelope) &&
-                ExecutionPayloadView::check_canonical_gloas(
+            if !ExecutionPayloadEnvelopeView::check_size(envelope) ||
+                !ExecutionPayloadView::check_canonical_gloas(
                     ExecutionPayloadEnvelopeView::payload(envelope),
-                ) &&
-                if fork == BodyFork::Pq {
-                    ExecutionRequestsPqView::check_canonical(
-                        ExecutionPayloadEnvelopeView::execution_requests(envelope),
-                    )
-                } else {
-                    ExecutionRequestsView::check_canonical(
-                        ExecutionPayloadEnvelopeView::execution_requests(envelope),
-                    )
-                };
-            if !envelope_ok {
+                )
+            {
                 return Err("envelope malformed");
+            }
+            let requests = ExecutionPayloadEnvelopeView::execution_requests(envelope);
+            let valid = if fork == BodyFork::Pq {
+                ExecutionRequestsPqView::check_canonical(requests)
+            } else {
+                RequestsLayout::of(requests) ==
+                    Some(RequestsLayout::for_fork(fork == BodyFork::Heze)) &&
+                    ExecutionRequestsView::check_canonical(requests)
+            };
+            if !valid {
+                return Err("execution requests do not match the proposal fork");
             }
         }
         let block = self.block();
@@ -345,7 +347,9 @@ impl Proposer {
         let block_root = hash_beacon_block_header_bytes(&header);
         if let Some(contents) = self.produced.contents() {
             let envelope = contents?.envelope;
-            if ExecutionPayloadEnvelopeView::beacon_block_root(envelope) != &block_root ||
+            if ExecutionPayloadView::slot_number(ExecutionPayloadEnvelopeView::payload(envelope)) !=
+                slot ||
+                ExecutionPayloadEnvelopeView::beacon_block_root(envelope) != &block_root ||
                 ExecutionPayloadEnvelopeView::builder_index(envelope) != BUILDER_INDEX_SELF_BUILD
             {
                 return Err("envelope for another block");
@@ -487,6 +491,7 @@ mod tests {
     use silver_chain_spec::SpecConfig;
     use silver_common::{
         SLOTS_PER_EPOCH, block_root,
+        ssz_hash_gloas::{EMPTY_EXECUTION_REQUESTS, EMPTY_EXECUTION_REQUESTS_HEZE},
         ssz_view::SIGNED_BLS_FIXED,
         test_util::{SynthBid, SynthBlock, empty_signed_envelope},
     };
@@ -512,7 +517,11 @@ mod tests {
         ] {
             let root = block_root(block.bytes(), fork);
             let block = &block.bytes()[SIGNED_BLS_FIXED..];
-            let envelope = empty_signed_envelope(slot, root);
+            let mut envelope = empty_signed_envelope(slot, root);
+            if fork == BodyFork::Heze {
+                envelope.truncate(envelope.len() - EMPTY_EXECUTION_REQUESTS.len());
+                envelope.extend(EMPTY_EXECUTION_REQUESTS_HEZE);
+            }
             let envelope = &envelope[SIGNED_BLS_FIXED..];
             let end = 16 + block.len() + envelope.len();
             let mut ssz = Vec::new();
