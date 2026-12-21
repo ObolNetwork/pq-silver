@@ -241,7 +241,27 @@ fn heze_pending_consolidations() {
 
 #[test]
 fn pq_pending_consolidations() {
-    pending_consolidations("pq");
+    // The upstream Electra generator skips PQ because it writes withdrawal
+    // credentials. Run the same transfer on Orbit genesis, using the post-state
+    // roots from process_pending_consolidations in pyspec 9954c20c.
+    let path =
+        preset_tests_dir().join("pq/sanity/blocks/orb_devnet_0/late_mixed_vote/pre.ssz_snappy");
+    let mut state = loader_for("pq")(&path);
+    state.with_view(|view| {
+        let epoch = view.slot.reader().current_epoch();
+        view.validators.set_withdrawable_epoch(0, epoch);
+        view.pending.consolidations.push(silver_beacon_state_data::PendingConsolidation {
+            source_index: 0,
+            target_index: 1,
+        });
+        stf::process_pending_consolidations(view);
+    });
+    let expected = match silver_preset::PRESET_BASE {
+        "minimal" => "037e41750ada9c6b6af2a83677566020b6511e1843e823f122a989e0f7b154f8",
+        "mainnet" => "3397ee52f4af4aba06c1463e94290a398fe2a59392bec6c2bd11590304d869e0",
+        preset => panic!("no consolidation root for {preset}"),
+    };
+    assert_eq!(state.state_root(), ef_common::parse_root(expected));
 }
 
 fn pending_consolidations(fork: &str) {
