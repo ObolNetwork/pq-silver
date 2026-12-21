@@ -1,6 +1,7 @@
 use silver_common::{
     ForkName, GossipTopic,
     envelope_contents::SignedEnvelopeContents,
+    ssz_hash_gloas::RequestsLayout,
     ssz_view::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, SignedExecutionPayloadEnvelopePqView,
         SignedExecutionPayloadEnvelopeView,
@@ -53,7 +54,14 @@ pub(crate) fn post_payload_envelope(req: &Request<'_>, ctx: &ApiCtx, resp: &mut 
     if !ctx.spec.gloas_active_at_slot(slot) && !ctx.spec.is_pq_at_slot(slot) {
         return resp.error(400, "execution payload envelopes require Gloas");
     }
-    if req.eth_consensus_version != Some(ctx.spec.fork_at_slot(slot)) {
+    let fork = ctx.spec.fork_at_slot(slot);
+    if fork != ForkName::Pq &&
+        RequestsLayout::of(ExecutionPayloadEnvelopeView::execution_requests(envelope)) !=
+            Some(RequestsLayout::for_fork(fork == ForkName::Heze))
+    {
+        return resp.error(400, "execution requests do not match the envelope's fork");
+    }
+    if req.eth_consensus_version != Some(fork) {
         return resp.error(400, "Eth-Consensus-Version must name the envelope's fork");
     }
     resp.await_payload_envelope(&body, EnvelopePublication { blob_data_included }, validation);
@@ -241,10 +249,12 @@ mod tests {
         ctx.spec.heze_fork_epoch = 1;
         ctx.spec.pq_fork_epoch = 5;
         let start = ctx.spec.pq_fork_epoch * SLOTS_PER_EPOCH;
-        for (slot, version, bytes) in [
-            (start - 1, "heze", empty_signed_envelope(start - 1, [3; 32])),
-            (start, "izar", empty_signed_envelope_pq(start, [3; 32])),
-        ] {
+        let mut heze = empty_signed_envelope(start - 1, [3; 32]);
+        heze.truncate(heze.len() - RequestsLayout::Gloas.empty().len());
+        heze.extend_from_slice(RequestsLayout::Heze.empty());
+        for (slot, version, bytes) in
+            [(start - 1, "heze", heze), (start, "izar", empty_signed_envelope_pq(start, [3; 32]))]
+        {
             let req =
                 ParsedRequest { eth_consensus_version: Some(version), ..request(&bytes, false) };
             ctx.node_status.wall_slot = slot;

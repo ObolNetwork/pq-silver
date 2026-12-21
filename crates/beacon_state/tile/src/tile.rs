@@ -1395,7 +1395,12 @@ impl BeaconStateTile {
                 let slot = ExecutionPayloadView::slot_number(
                     ExecutionPayloadEnvelopeView::payload(message),
                 );
-                if !self.spec.fork_at_slot(slot).since_gloas() {
+                let fork = self.spec.fork_at_slot(slot);
+                if !fork.since_gloas() ||
+                    !stf::RequestsLayout::for_fork(fork).check_canonical(
+                        ExecutionPayloadEnvelopeView::execution_requests(message),
+                    )
+                {
                     return false;
                 }
                 slot

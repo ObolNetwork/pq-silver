@@ -10,13 +10,18 @@ use silver_common::{
         BEACON_BLOCK_HEADER_SIZE, EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_FIXED_GLOAS,
         PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PROPOSER_PREFERENCES_SIZE, PROPOSER_SLASHING_PQ_SIZE,
         SIGNED_BEACON_BLOCK_HEADER_PQ_SIZE, SIGNED_PQ_FIXED, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
-        SINGLE_ATT_PQ_SIZE, VRF_NODE_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey,
+        SINGLE_ATT_PQ_SIZE, VRF_NODE_SIZE, XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey,
     },
+    test_util::{SynthBid, SynthBlock, empty_signed_envelope_pq},
 };
 use silver_slashing::{DoubleProposals, Selection, SignedHeader};
 use silver_ssz::ssz_view::SingleAttestationPqView;
 
 use super::*;
+use crate::{
+    stf::RequestsLayout,
+    tile::payload_attributes::{PayloadBasis, PayloadContext},
+};
 
 const VALIDATORS: usize = 128;
 
@@ -365,6 +370,161 @@ fn unsigned_self_built_envelope(slot: Slot, block_root: B256) -> Vec<u8> {
     signed
 }
 
+fn live_spec() -> SpecConfig {
+    SpecConfig { heze_fork_epoch: 1, pq_fork_epoch: 5, ..pq_spec() }
+}
+
+#[test]
+fn heze_head_ignores_preferences_and_rejects_pre_fork_pq_payload_votes() {
+    let spec = live_spec();
+    let start = spec.pq_fork_epoch * SLOTS_PER_EPOCH;
+    let (mut tile, mut gossip, _rpc, _spine, mut adapter) =
+        tile_with_producers_on(start, BeaconState::empty_test(0), spec);
+    seed_tile(&mut tile, VALIDATORS, start - 1);
+    adapter.consume(|_: PeerEvent, _| {});
+    let mut signed = [0u8; SIGNED_PROPOSER_PREFERENCES_PQ_SIZE];
+    signed[..32].copy_from_slice(&ANCHOR_ROOT);
+    signed[32..40].copy_from_slice(&start.to_le_bytes());
+    let mut msg = gossip_msg(&mut gossip, &signed, GossipTopic::ProposerPreferences);
+    msg.domain = GossipDomain::new(tile.spec.fork_digest_at(5, &[0; 32]), ForkName::Pq);
+    tile.on_gossip(msg, &mut adapter.producers);
+    assert_eq!(gossip_verdicts(&mut adapter), (0, 0));
+    assert!(!tile.seen_proposer_preferences.contains(start, &ANCHOR_ROOT));
+    let mut message = [0; PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE];
+    message[40..48].copy_from_slice(&(start - 1).to_le_bytes());
+    assert!(matches!(tile.prepare_pq_ptc(&message), Err(Feedback::Reject { .. })));
+
+    let envelope = empty_signed_envelope_pq(start, [4; 32]);
+    let mut msg = gossip_msg(&mut gossip, &envelope, GossipTopic::ExecutionPayload);
+    msg.domain = GossipDomain::new(tile.spec.fork_digest_at(4, &[0; 32]), ForkName::Heze);
+    tile.on_gossip(msg, &mut adapter.producers);
+    assert_eq!(gossip_verdicts(&mut adapter), (0, 1));
+}
+
+#[test]
+fn first_izar_proposer_and_orphan_share_the_parent_upgrade() {
+    use silver_beacon_state_data::ValidatorPqRegistration;
+
+    let spec = live_spec();
+    let start = spec.pq_fork_epoch * SLOTS_PER_EPOCH;
+    let (mut tile, _gp, _rpc, _spine, _adapter) =
+        tile_with_producers_on(start, BeaconState::empty_test(0), spec);
+    let (_, seeds) = build_seed_finalized(SLOTS_PER_EPOCH as usize + 1, false);
+    let epoch = EpochStateFinalized::from_state(EpochState {
+        fork: Fork { current_version: tile.spec.heze_fork_version, ..Default::default() },
+        finalized_checkpoint: Checkpoint { epoch: 3, root: ANCHOR_ROOT },
+        ..Default::default()
+    });
+    let mut state = BeaconState::for_test(epoch, &seeds, start - 1);
+    state.immutable.pq_fork_epoch = tile.spec.pq_fork_epoch;
+    arm_tile_state(&mut tile, state, &seeds, start - 1);
+    let mut fork = tile.state.apply_block_view(tile.last_applied);
+    fork.view.adopt_gloas();
+    fork.view.slot.state_mut().latest_block_header.slot = start - 1;
+    fork.view.slot.state_mut().latest_block_header.state_root = [1; 32];
+    // The old schedule names validator zero. Only the other validators register.
+    let keys: Vec<_> = (1..=SLOTS_PER_EPOCH).map(|i| SecretKey::new(&[i as u8; 32])).collect();
+    for (i, key) in keys.iter().enumerate() {
+        let mut data = [0; 80];
+        data[..XMSS_PUBKEY_SIZE].copy_from_slice(&key.public_key());
+        fork.view.pq_registrations.validators.register(ValidatorPqRegistration::own(
+            i as u64 + 1,
+            data,
+            32,
+            3 * SLOTS_PER_EPOCH,
+        ));
+    }
+    let parent = fork.commit();
+    tile.last_applied = parent;
+    tile.fork_choice.nodes[0].state_id = parent;
+    assert_eq!(tile.signing_state(parent, start - 1), parent);
+    let proposer = tile.proposer_on_head(start).unwrap();
+    assert_ne!(proposer, 0);
+    let key = &keys[proposer as usize - 1];
+    let advanced = tile.precomputed_epochs.find(ANCHOR_ROOT, 5).unwrap();
+    assert_eq!(tile.signing_state(parent, start + 1), advanced);
+    assert_eq!(tile.state_at(parent, start), advanced);
+    assert_eq!(tile.canonical_state_id(), parent);
+    assert!(!tile.state.read_view(parent).is_pq());
+    assert_eq!(
+        tile.state.read_view(advanced).validator_xmss_pubkey(proposer as usize),
+        Some(&key.public_key())
+    );
+
+    let mut block = SynthBlock::pq(start, SynthBid::new(&[])).parent_root([2; 32]).into_bytes();
+    block[SIGNED_PQ_FIXED + 8..SIGNED_PQ_FIXED + 16].copy_from_slice(&proposer.to_le_bytes());
+    let root = SignedBlockLayout::Pq.block_root(&block);
+    let signing_root = bls::compute_signing_root(&root, &domain(bls::DOMAIN_BEACON_PROPOSER));
+    block[4..SIGNED_PQ_FIXED].copy_from_slice(&key.sign(&signing_root, 1));
+    let error = tile.parse_and_verify_block(&block, false).err().unwrap();
+    assert!(matches!(error, PrecheckError::ParentMissing { scheduled: true, .. }), "{error:?}");
+    block[4] ^= 1;
+    assert!(matches!(
+        tile.parse_and_verify_block(&block, false),
+        Err(PrecheckError::InvalidSignature { .. })
+    ));
+}
+
+#[test]
+fn izar_payload_attributes_check_the_heze_commitment_before_conversion() {
+    let spec = live_spec();
+    let start = spec.pq_fork_epoch * SLOTS_PER_EPOCH;
+    let (mut tile, _gp, _spine, _adapter) = pq_tile(&[7; XMSS_PUBKEY_SIZE], start, start);
+    tile.spec = Arc::new(spec);
+    let mut fork = tile.state.apply_block_view(tile.last_applied);
+    let parent = fork.view.slot.state_mut();
+    parent.latest_block_header.slot = start - 1;
+    parent.latest_execution_payload_bid.slot = start - 1;
+    parent.latest_execution_payload_bid.execution_requests_root = RequestsLayout::Heze.empty_root();
+    tile.last_applied = fork.commit();
+    let basis = PayloadBasis {
+        slot: start,
+        proposer: 0,
+        head_root: ANCHOR_ROOT,
+        safe_block_hash: [0; 32],
+        finalized_block_hash: [0; 32],
+        parent_block_number: None,
+        timestamp: 0,
+        context: PayloadContext {
+            fork: ForkName::Pq,
+            full_parent: true,
+            head_block_hash: [0; 32],
+            fee_recipient: [0; 20],
+            target_gas_limit: 0,
+        },
+    };
+    assert!(tile.payload_inputs(&basis).is_ok());
+}
+
+#[test]
+fn rpc_context_tracks_the_item_across_the_upgrade() {
+    let spec = live_spec();
+    let start = spec.pq_fork_epoch * SLOTS_PER_EPOCH;
+    let (tile, _gp, _rpc, _spine, _adapter) =
+        tile_with_producers_on(start, BeaconState::empty_test(0), spec);
+    let digest = |epoch| {
+        tile.spec.fork_digest_at(epoch, &tile.state.state().immutable.genesis_validators_root)
+    };
+    let block = SynthBlock::heze(start - 1, SynthBid::new(&[])).into_bytes();
+    let envelope = unsigned_self_built_envelope(start, ANCHOR_ROOT);
+    let mut heze = empty_signed_envelope(start - 1, ANCHOR_ROOT);
+    assert!(!tile.valid_rpc_response(GossipTopic::ExecutionPayload, digest(4), &heze));
+    heze.truncate(heze.len() - RequestsLayout::Gloas.empty().len());
+    heze.extend_from_slice(RequestsLayout::Heze.empty());
+    for (topic, bytes, epoch, wrong) in [
+        (GossipTopic::BeaconBlock, block, 4, 5),
+        (GossipTopic::BeaconBlock, SynthBlock::pq(start, SynthBid::new(&[])).into_bytes(), 5, 4),
+        (GossipTopic::ExecutionPayload, envelope, 5, 4),
+        (GossipTopic::ExecutionPayload, heze, 4, 5),
+    ] {
+        assert!(tile.valid_rpc_response(topic, digest(epoch), &bytes));
+        assert!(!tile.valid_rpc_response(topic, digest(wrong), &bytes));
+    }
+    let wrong_scheme = empty_block_at(start, 0, ANCHOR_ROOT);
+    assert!(!tile.valid_rpc_response(GossipTopic::BeaconBlock, digest(5), &wrong_scheme));
+    assert!(!tile.valid_rpc_response(GossipTopic::BeaconBlock, digest(4), &wrong_scheme));
+}
+
 #[test]
 fn live_rpc_rejects_wrong_pq_context_before_parking() {
     let (mut tile, _gp, mut rpc, _spine, mut adapter) =
@@ -374,9 +534,9 @@ fn live_rpc_rejects_wrong_pq_context_before_parking() {
     let bytes = unsigned_self_built_envelope(1, root);
     let mut digest =
         tile.spec.fork_digest_at(0, &tile.state.state().immutable.genesis_validators_root);
-    assert!(tile.valid_pq_response(GossipTopic::ExecutionPayload, digest, &bytes));
+    assert!(tile.valid_rpc_response(GossipTopic::ExecutionPayload, digest, &bytes));
     digest[0] ^= 1;
-    assert!(!tile.valid_pq_response(GossipTopic::ExecutionPayload, digest, &bytes));
+    assert!(!tile.valid_rpc_response(GossipTopic::ExecutionPayload, digest, &bytes));
     let response = RpcInbound::Response(RpcResponseInbound {
         application_id: RequestId { kind: DataKind::Envelope, origin: Origin::Live, seq: 1 }.into(),
         stream_id: TEST_STREAM_ID,
