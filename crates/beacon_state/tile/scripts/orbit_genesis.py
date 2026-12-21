@@ -87,6 +87,14 @@ def mixed_block(spec, genesis_state):
     return signed, post
 
 
+def single_fork_fixture_config(config):
+    # Pyspec composes Izar then PQ, while the devnet runs them as one fork.
+    fixture = config.copy()
+    fixture["IZAR_FORK_VERSION"] = fixture.pop("PQ_FORK_VERSION")
+    fixture["IZAR_FORK_EPOCH"] = fixture.pop("PQ_FORK_EPOCH")
+    return fixture
+
+
 def generate(preset, output):
     if not __debug__ or not xmss.xmss_active:
         raise RuntimeError("Orbit fixtures require assertions and XMSS verification")
@@ -103,7 +111,7 @@ def generate(preset, output):
         dumper.dump_data(case, "roots", {"root": "0x" + obj.hash_tree_root().hex()})
     for name, obj in (("pre", state), ("blocks_0", signed), ("post", post)):
         dumper.dump_ssz(out, name, obj.encode_bytes())
-    dumper.dump_cfg(out, "config", config)
+    dumper.dump_cfg(out, "config", single_fork_fixture_config(config))
     dumper.dump_meta(out, {"blocks_count": 1})
     roots = {
         "genesis": state.hash_tree_root(),
