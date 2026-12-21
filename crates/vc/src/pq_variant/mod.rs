@@ -1,6 +1,10 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
+use silver_beacon_state_data::{
+    BLSPubkey,
+    pq::{KeyScheme, xmss_pubkey},
+};
 use silver_common::{
-    json_fields::{bytes, uint64},
+    json_fields::{BoundedHex, uint64},
     ssz_view::XMSSPubkey,
 };
 pub(crate) mod keys;
@@ -31,11 +35,26 @@ impl AttesterDuty {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum DutyKey {
-    Bls(#[serde(deserialize_with = "bytes")] [u8; 48]),
-    Xmss(#[serde(deserialize_with = "bytes")] XMSSPubkey),
+    Bls(BLSPubkey),
+    Xmss(XMSSPubkey),
+}
+
+impl<'de> Deserialize<'de> for DutyKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = BoundedHex::<{ size_of::<BLSPubkey>() }>::deserialize(deserializer)?;
+        if let Ok(key) = XMSSPubkey::try_from(bytes.as_bytes()) {
+            return Ok(Self::Xmss(key))
+        }
+        let key = BLSPubkey::try_from(bytes.as_bytes())
+            .map_err(|_| de::Error::custom("invalid validator public key length"))?;
+        if KeyScheme::Xmss.is_legacy(&key) {
+            Ok(Self::Bls(key))
+        } else {
+            Ok(Self::Xmss(*xmss_pubkey(&key)))
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]

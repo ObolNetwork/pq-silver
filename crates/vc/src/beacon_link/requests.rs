@@ -6,6 +6,7 @@ use std::{
 };
 
 use flux_network::http::HttpResponse;
+use silver_beacon_state_data::pq::xmss_pubkey_padded;
 use silver_chain_spec::SpecConfig;
 use silver_common::{
     ForkName,
@@ -305,7 +306,7 @@ impl BeaconRequests {
         let path = self.path(format_args!("/eth/v1/beacon/states/head/validators"));
         let start = self.bodies.len();
         self.bodies.extend_from_slice(b"{\"ids\":");
-        self.push_array(pubkeys, |this, pubkey| this.push_hex(pubkey));
+        self.push_array(pubkeys, |this, pubkey| this.push_hex(&xmss_pubkey_padded(pubkey)));
         self.bodies.push(b'}');
         self.push(BeaconRequest::ValidatorIndices, path, start)
     }
@@ -673,7 +674,7 @@ pub mod tests {
 
         let path = "/eth/v1/beacon/states/head/validators";
         let ids = format!(
-            r#"{{"ids":["0x{}","0x{}"]}}"#,
+            r#"{{"ids":["0x0000000000000000{}","0x0000000000000000{}"]}}"#,
             "aa".repeat(size_of::<XMSSPubkey>()),
             "bb".repeat(size_of::<XMSSPubkey>())
         );

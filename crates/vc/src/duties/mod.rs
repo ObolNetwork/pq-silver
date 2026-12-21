@@ -1265,7 +1265,7 @@ mod tests {
             let pubkey = if epoch == 1 {
                 format!("0x{}", hex::encode([1; 48]))
             } else {
-                pubkey_hex(PUBKEY_A)
+                format!("0x0000000000000000{}", hex::encode(PUBKEY_A))
             };
             let answer = json!({"dependent_root":hex32(1),"data":[{"pubkey":pubkey,"validator_index":"7","committee_index":"3","committees_at_slot":"4","committee_length":"1","slot":slot.to_string()}]});
             h.event(BeaconEvent::AttesterDuties { id, duties: AttesterDuties(leaked(answer)) });

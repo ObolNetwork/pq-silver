@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 use serde_json::value::RawValue;
 use silver_common::{
     json_fields::{bytes, each_array_entry, uint64},
@@ -106,8 +106,15 @@ struct ValidatorEntry {
 
 #[derive(Deserialize)]
 struct Validator {
-    #[serde(deserialize_with = "bytes")]
+    #[serde(deserialize_with = "validator_xmss_key")]
     pubkey: XMSSPubkey,
+}
+
+fn validator_xmss_key<'de, D: Deserializer<'de>>(deserializer: D) -> Result<XMSSPubkey, D::Error> {
+    match DutyKey::deserialize(deserializer)? {
+        DutyKey::Xmss(key) => Ok(key),
+        DutyKey::Bls(_) => Err(de::Error::custom("expected an XMSS validator public key")),
+    }
 }
 
 impl ValidatorIndices<'_> {
@@ -307,6 +314,31 @@ pub mod tests {
             .unwrap();
         assert_eq!(count, 2);
         assert_eq!(seen, [(PUBKEY_A, 7), (PUBKEY_B, 9)]);
+    }
+
+    #[test]
+    fn padded_validator_keys_match_lookups_and_all_duty_shapes() {
+        let short = hex::encode(PUBKEY_A);
+        let padded = format!("0000000000000000{short}");
+        let json = validators_json(&[(PUBKEY_A, 7)]).replace(&short, &padded);
+        let mut seen = Vec::new();
+        ValidatorIndices(json.as_bytes())
+            .for_each(1, |key, index| seen.push((*key, index)))
+            .unwrap();
+        assert_eq!(seen, [(PUBKEY_A, 7)]);
+
+        let invalid = json.replace(&padded, &format!("0100000000000000{short}"));
+        assert!(
+            ValidatorIndices(invalid.as_bytes())
+                .for_each(1, |_, _| panic!("accepted a BLS key as XMSS"))
+                .is_err()
+        );
+
+        let duties = duties_json(1, &[(PUBKEY_A, 7, 3, 65)]).replace(&short, &padded);
+        let mut keys = Vec::new();
+        AttesterDuties(duties.as_bytes()).for_each(1, |duty| keys.push(duty.pubkey)).unwrap();
+        SlotDuties(duties.as_bytes()).for_each(1, |duty| keys.push(duty.pubkey)).unwrap();
+        assert_eq!(keys, [DutyKey::Xmss(PUBKEY_A), DutyKey::Xmss(PUBKEY_A)]);
     }
 
     #[test]
