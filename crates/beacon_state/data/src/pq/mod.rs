@@ -5,6 +5,8 @@ use silver_ssz::ssz_view::{
 
 pub use crate::pq_variant::{MIN_ATTESTATION_INCLUSION_DELAY_PQ, PQ_FORK_VERSION};
 use crate::{
+    BeaconState, BuildersGroup, EpochState, EpochStateFinalized, FinalizedBuilders,
+    FinalizedValidators, Fork, HashFormat, Slot, ValidatorsGroup,
     merkle::hash_fixed_bytes,
     types::{B256, BLSPubkey},
 };
@@ -129,6 +131,26 @@ pub fn xmss_pubkey(padded: &BLSPubkey) -> &XMSSPubkey {
 /// The secret `proof` reveals, which the RANDAO mix takes in.
 pub fn vrf_secret(proof: &VRFProof) -> &VRFNode {
     proof[..VRF_NODE_SIZE].try_into().unwrap()
+}
+
+impl BeaconState {
+    #[doc(hidden)]
+    pub fn empty_pq_test(slot: Slot) -> Self {
+        let epoch = EpochStateFinalized::from_state(EpochState {
+            fork: Fork { current_version: PQ_FORK_VERSION, ..Default::default() },
+            ..Default::default()
+        });
+        let mut state = Self::for_test(epoch, &[], slot);
+        state.immutable.pq_fork_epoch = 0;
+        state.immutable.pq_fork_version = PQ_FORK_VERSION;
+        state.validators = ValidatorsGroup::new(
+            FinalizedValidators::try_new_xmss(&[]).unwrap(),
+            HashFormat::Progressive,
+        );
+        state.builders =
+            BuildersGroup::new(FinalizedBuilders::from_ssz(&[], KeyScheme::Xmss).unwrap());
+        state
+    }
 }
 
 #[cfg(test)]

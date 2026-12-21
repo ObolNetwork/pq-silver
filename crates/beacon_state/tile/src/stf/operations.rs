@@ -4,7 +4,7 @@ use blst::min_pk::PublicKey;
 use flux_profiler::timed;
 use rustc_hash::FxHashSet;
 use silver_beacon_state_data::{
-    BalancesWriteView, Epoch, Immutable, PENDING_CONSOLIDATIONS_LIMIT,
+    BalancesWriteView, EFFECTIVE_BALANCE_INCREMENT, Epoch, Immutable, PENDING_CONSOLIDATIONS_LIMIT,
     PENDING_PARTIAL_WITHDRAWALS_LIMIT, PREREGISTRATION_EXPIRY_EPOCHS, PendingConsolidation,
     PendingDeposit, PendingPartialWithdrawal, PendingView, PendingWriteView, SLOTS_PER_EPOCH,
     SpecConfig, StateWriterView, ValidatorPreregistration, ValidatorsView, ValidatorsWriteView,
@@ -262,11 +262,7 @@ fn process_withdrawal_request(
         None => return,
     };
 
-    let creds = *view.validators.credentials(vi as usize);
-    if !creds.has_execution_credential() {
-        return;
-    }
-    if creds.execution_address() != source_address {
+    if view.validators.reader().execution_address(vi as usize) != Some(source_address) {
         return;
     }
     if !is_active(&view.validators.reader(), vi, current_epoch) {
@@ -294,7 +290,11 @@ fn process_withdrawal_request(
     let has_sufficient_eff = effective_balance >= MIN_ACTIVATION_BALANCE;
     let has_excess = balance > MIN_ACTIVATION_BALANCE + pending_balance;
 
-    if creds.has_compounding_credential() && has_sufficient_eff && has_excess {
+    if has_sufficient_eff &&
+        has_excess &&
+        (scheme == KeyScheme::Xmss ||
+            view.validators.credentials(vi as usize).has_compounding_credential())
+    {
         let to_withdraw = min(balance - MIN_ACTIVATION_BALANCE - pending_balance, amount);
         let exit_queue_epoch =
             compute_exit_epoch_and_update_churn(cfg, &mut view.slot, to_withdraw, current_epoch);
@@ -320,9 +320,6 @@ pub fn process_consolidation_requests(view: &mut StateWriterView, cfg: &SpecConf
     }
 }
 
-/// One EL consolidation request. A source==target request switches the source
-/// validator to compounding credentials; otherwise validate both validators and
-/// queue a full consolidation. Failed preconditions drop the request (no-op).
 #[timed]
 fn process_consolidation_request(
     view: &mut StateWriterView,
@@ -347,6 +344,9 @@ fn process_consolidation_request(
         (scheme.request_pubkey(source_pubkey), scheme.request_pubkey(target_pubkey));
 
     if source_pubkey == target_pubkey {
+        if scheme == KeyScheme::Xmss {
+            return;
+        }
         if let Some(src) = validators.find_by_pubkey(&source_key) {
             let creds = *validators.credentials(src as usize);
             if creds.execution_address() == source_address &&
@@ -379,14 +379,18 @@ fn process_consolidation_request(
         None => return,
     };
 
-    let source_creds = *validators.credentials(source_idx as usize);
-    if !source_creds.has_execution_credential() {
+    if validators.reader().execution_address(source_idx as usize) != Some(source_address) {
         return;
     }
-    if source_creds.execution_address() != source_address {
-        return;
-    }
-    if !validators.credentials(target_idx as usize).has_compounding_credential() {
+    if scheme == KeyScheme::Xmss {
+        let combined =
+            balances.get(source_idx as usize).saturating_add(balances.get(target_idx as usize));
+        let limit = validators.reader().max_effective_balance(target_idx as usize) +
+            EFFECTIVE_BALANCE_INCREMENT;
+        if combined > limit {
+            return;
+        }
+    } else if !validators.credentials(target_idx as usize).has_compounding_credential() {
         return;
     }
     if !is_active(&validators.reader(), source_idx, current_epoch) ||
@@ -543,15 +547,11 @@ fn switch_to_compounding_validator(
         balances.set(vi, MIN_ACTIVATION_BALANCE);
         let pubkey = *validators.pubkey(vi as usize);
         // An empty signature marks the deposit as the validator's own excess.
-        let signature = match validators.reader().scheme() {
-            KeyScheme::Bls => G2_POINT_AT_INFINITY,
-            KeyScheme::Xmss => [0; 96],
-        };
         pending.deposits.push(PendingDeposit {
             pubkey,
             withdrawal_credentials: creds,
             amount: excess,
-            signature,
+            signature: G2_POINT_AT_INFINITY,
             slot: 0, // GENESIS_SLOT
         });
     }
@@ -572,6 +572,94 @@ mod tests {
         test_signing::{INVALID_PUBKEYS, pubkey_bytes, pubkey_pk, sign_bls_to_execution_change},
         test_state::TestState,
     };
+
+    fn request_state(pq: bool) -> (BeaconState, SpecConfig) {
+        let cfg = SpecConfig {
+            gloas_fork_epoch: 0,
+            heze_fork_epoch: 0,
+            pq_fork_epoch: if pq { 0 } else { FAR_FUTURE_EPOCH },
+            consolidation_churn_limit_quotient: 1,
+            ..SpecConfig::reference()
+        };
+        let slot = cfg.shard_committee_period * SLOTS_PER_EPOCH;
+        let state =
+            if pq { BeaconState::empty_pq_test(slot) } else { BeaconState::empty_test(slot) };
+        (state, cfg)
+    }
+
+    fn add_active(view: &mut StateWriterView, key: u8, balance: u64) {
+        let credentials = Withdrawals::eth1(&[key; 20]);
+        let index = match view.validators.reader().scheme() {
+            KeyScheme::Xmss => {
+                view.append_xmss_validator(&[key; XMSS_PUBKEY_SIZE], [0; 40], credentials)
+            }
+            KeyScheme::Bls => view.append_validator(
+                xmss_pubkey_padded(&[key; XMSS_PUBKEY_SIZE]),
+                PublicKey::default(),
+                credentials,
+            ),
+        };
+        view.validators.set_activation_epoch(index, 0);
+        view.validators.set_effective_balance(index, MIN_ACTIVATION_BALANCE);
+        view.balances.set(index, balance);
+    }
+
+    #[test]
+    fn only_pre_izar_self_consolidation_switches_to_compounding() {
+        for pq in [false, true] {
+            let (mut state, cfg) = request_state(pq);
+            let mut fork = state.fresh_fork_writer();
+            let view = &mut fork.view;
+            add_active(view, 1, MIN_ACTIVATION_BALANCE + 10);
+            let key = *view.validators.pubkey(0);
+            let request = [&[1; 20][..], &key, &key].concat();
+            process_consolidation_requests(view, &cfg, &request);
+            assert_eq!(view.pending.deposits.reader().len(), usize::from(!pq));
+            assert_eq!(view.balances.get(0), MIN_ACTIVATION_BALANCE + if pq { 10 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn izar_partial_withdrawal_checks_address_without_requiring_compounding() {
+        for pq in [false, true] {
+            let (mut state, cfg) = request_state(pq);
+            let mut fork = state.fresh_fork_writer();
+            let view = &mut fork.view;
+            add_active(view, 1, MIN_ACTIVATION_BALANCE + 10);
+            let key = *view.validators.pubkey(0);
+            for address in [2, 1] {
+                let request = [&[address; 20][..], &key, &10u64.to_le_bytes()].concat();
+                process_withdrawal_requests(view, &cfg, &request);
+                assert_eq!(
+                    view.pending.partial_withdrawals.reader().len(),
+                    usize::from(pq && address == 1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn izar_consolidation_allows_one_increment_above_the_target_limit() {
+        for pq in [false, true] {
+            let (mut state, cfg) = request_state(pq);
+            let mut fork = state.fresh_fork_writer();
+            let view = &mut fork.view;
+            add_active(view, 1, MIN_ACTIVATION_BALANCE);
+            add_active(view, 2, EFFECTIVE_BALANCE_INCREMENT + 1);
+            view.slot.epoch_balances_mut().total_active = 2 * MIN_ACTIVATION_BALANCE;
+            let request =
+                [&[1; 20][..], view.validators.pubkey(0), view.validators.pubkey(1)].concat();
+            process_consolidation_requests(view, &cfg, &request);
+            assert_eq!(view.pending.consolidations.reader().len(), 0);
+            view.balances.set(1, EFFECTIVE_BALANCE_INCREMENT);
+            let mut wrong = request.clone();
+            wrong[0] ^= 1;
+            process_consolidation_requests(view, &cfg, &wrong);
+            assert_eq!(view.pending.consolidations.reader().len(), 0);
+            process_consolidation_requests(view, &cfg, &request);
+            assert_eq!(view.pending.consolidations.reader().len(), usize::from(pq));
+        }
+    }
 
     #[test]
     fn pq_exits_keep_registrations() {

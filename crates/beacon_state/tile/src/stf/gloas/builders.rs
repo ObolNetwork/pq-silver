@@ -124,6 +124,10 @@ pub fn process_builder_deposit_request(
         Some(builder_index) => {
             // An exited-and-swept builder re-enters the withdrawal sweep.
             let b = *view.builders.reader().get(builder_index).unwrap();
+            if scheme.is_legacy(&pubkey) && b.execution_address != *credentials.execution_address()
+            {
+                return;
+            }
             if b.withdrawable_epoch != FAR_FUTURE_EPOCH && b.balance == 0 {
                 view.builders.set_withdrawable_epoch(
                     builder_index,
@@ -198,7 +202,11 @@ pub fn process_builder_exit_request(
     let source_address = *BuilderExitRequestView::source_address(request);
     let pubkey = *BuilderExitRequestView::pubkey(request);
 
-    let registry_pubkey = view.builders.reader().scheme().request_pubkey(&pubkey);
+    let scheme = view.builders.reader().scheme();
+    if scheme.is_legacy(&pubkey) {
+        return;
+    }
+    let registry_pubkey = scheme.request_pubkey(&pubkey);
     let Some(builder_index) = view.builders.reader().find_by_pubkey(&registry_pubkey) else {
         return;
     };
@@ -224,5 +232,69 @@ fn initiate_builder_exit(view: &mut StateWriterView, cfg: &SpecConfig, builder_i
     if !cfg.is_pq_at(current_epoch) {
         let pubkey = view.builders.reader().get(builder_index).unwrap().pubkey;
         view.pq_registrations.builders.remove(&pubkey);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use silver_beacon_state_data::BeaconState;
+
+    use super::*;
+
+    #[test]
+    fn legacy_exit_cannot_name_an_xmss_builder_by_suffix() {
+        for pq in [false, true] {
+            let cfg = SpecConfig {
+                pq_fork_epoch: if pq { 0 } else { FAR_FUTURE_EPOCH },
+                ..SpecConfig::reference()
+            };
+            let mut state =
+                if pq { BeaconState::empty_pq_test(0) } else { BeaconState::empty_test(0) };
+            let mut fork = state.fresh_fork_writer();
+            let view = &mut fork.view;
+            let legacy = [7; 48];
+            let pubkey = if pq { xmss_pubkey_padded(&[7; 40]) } else { legacy };
+            view.builders.push(Builder {
+                pubkey,
+                execution_address: [5; 20],
+                withdrawable_epoch: FAR_FUTURE_EPOCH,
+                ..Default::default()
+            });
+            process_builder_exit_request(view, &cfg, 1, &[&[5; 20][..], &legacy].concat());
+            assert_eq!(view.builders.reader().get(0).unwrap().is_active(1), pq);
+            if pq {
+                process_builder_exit_request(view, &cfg, 1, &[&[5; 20][..], &pubkey].concat());
+                assert!(!view.builders.reader().get(0).unwrap().is_active(1));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_top_up_requires_the_registered_address_only_at_izar() {
+        for pq in [false, true] {
+            let mut state =
+                if pq { BeaconState::empty_pq_test(0) } else { BeaconState::empty_test(0) };
+            let mut fork = state.fresh_fork_writer();
+            let view = &mut fork.view;
+            let legacy = [7; 48];
+            let mut credentials = [3; 32];
+            credentials[0] = Withdrawals::BUILDER_PREFIX;
+            let key = view.builders.reader().scheme().compute_deposit_pubkey(&legacy, &credentials);
+            let mut builder = Builder {
+                pubkey: key,
+                execution_address: [5; 20],
+                withdrawable_epoch: FAR_FUTURE_EPOCH,
+                ..Default::default()
+            };
+            view.builders.push(builder);
+            let request = [&legacy[..], &credentials, &42u64.to_le_bytes(), &[0; 96]].concat();
+            process_builder_deposit_request(view, &SpecConfig::reference(), &request);
+            assert_eq!(view.builders.reader().get(0).unwrap().balance, if pq { 0 } else { 42 });
+            builder.execution_address = [3; 20];
+            view.builders.set_builder(0, builder);
+            process_builder_deposit_request(view, &SpecConfig::reference(), &request);
+            assert_eq!(view.builders.reader().get(0).unwrap().balance, 42);
+            assert_eq!(view.builders.len(), 1);
+        }
     }
 }

@@ -92,7 +92,7 @@ pub(crate) fn get_pending_partial_withdrawals(
         out.len() + MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP,
         MAX_WITHDRAWALS_PER_PAYLOAD - 1,
     );
-    let validators = &view.validators;
+    let validators = view.validators.reader();
     let ppw = view.pending.partial_withdrawals.reader();
     let mut processed = 0;
     for i in 0..ppw.len() {
@@ -104,12 +104,13 @@ pub(crate) fn get_pending_partial_withdrawals(
         let balance = balance_after(view, out, vi);
         if validators.exit_epoch(vi as usize) == FAR_FUTURE_EPOCH &&
             validators.effective_balance(vi as usize) >= MIN_ACTIVATION_BALANCE &&
-            balance > MIN_ACTIVATION_BALANCE
+            balance > MIN_ACTIVATION_BALANCE &&
+            let Some(&address) = validators.execution_address(vi as usize)
         {
             out.push(Withdrawal {
                 index: *wi,
                 validator_index: vi,
-                address: *validators.credentials(vi as usize).execution_address(),
+                address,
                 amount: min(balance - MIN_ACTIVATION_BALANCE, pw.amount),
             });
             *wi += 1;
@@ -127,7 +128,7 @@ pub(crate) fn get_validators_sweep_withdrawals(
     out: &mut PayloadWithdrawals,
     wi: &mut u64,
 ) {
-    let validators = &view.validators;
+    let validators = view.validators.reader();
     let n = validators.count() as u64;
     if n == 0 {
         return;
@@ -138,10 +139,9 @@ pub(crate) fn get_validators_sweep_withdrawals(
         if out.len() >= MAX_WITHDRAWALS_PER_PAYLOAD {
             break;
         }
-        let creds = *validators.credentials(vi as usize);
-        if creds.has_execution_credential() {
+        if let Some(&address) = validators.execution_address(vi as usize) {
             let balance = balance_after(view, out, vi);
-            let max_eb = creds.max_effective_balance();
+            let max_eb = validators.max_effective_balance(vi as usize);
             let amount =
                 if validators.withdrawable_epoch(vi as usize) <= current_epoch && balance > 0 {
                     Some(balance)
@@ -151,12 +151,7 @@ pub(crate) fn get_validators_sweep_withdrawals(
                     None
                 };
             if let Some(amount) = amount {
-                out.push(Withdrawal {
-                    index: *wi,
-                    validator_index: vi,
-                    address: *creds.execution_address(),
-                    amount,
-                });
+                out.push(Withdrawal { index: *wi, validator_index: vi, address, amount });
                 *wi += 1;
             }
         }
@@ -311,4 +306,58 @@ fn apply_withdrawals(
         view.pending.partial_withdrawals.drain(processed_partials);
     }
     update_next_withdrawal_validator_index(view, expected);
+}
+
+#[cfg(test)]
+mod tests {
+    use silver_beacon_state_data::{
+        BeaconState, EFFECTIVE_BALANCE_INCREMENT, PendingPartialWithdrawal, Withdrawals,
+    };
+
+    use super::*;
+    use crate::stf::process_effective_balance_updates;
+
+    #[test]
+    fn sweeps_respect_the_record_address_and_balance_limit() {
+        for pq in [false, true] {
+            let mut state =
+                if pq { BeaconState::empty_pq_test(0) } else { BeaconState::empty_test(0) };
+            let mut fork = state.fresh_fork_writer();
+            let view = &mut fork.view;
+            let excess = 3 * EFFECTIVE_BALANCE_INCREMENT;
+            for key in 1..=4 {
+                let credentials =
+                    if key == 4 { Withdrawals::default() } else { Withdrawals::eth1(&[key; 20]) };
+                let index = if pq {
+                    view.append_xmss_validator(&[key; 40], [0; 40], credentials)
+                } else {
+                    view.append_validator([key; 48], Default::default(), credentials)
+                };
+                view.balances.set(index, MIN_ACTIVATION_BALANCE + excess);
+            }
+            process_effective_balance_updates(view, &mut Vec::new());
+            assert_eq!(view.validators.effective_balance(0), MIN_ACTIVATION_BALANCE);
+            view.validators.set_withdrawable_epoch(1, 0);
+            view.validators.set_withdrawable_epoch(3, 0);
+            for index in [3, 2] {
+                view.pending.partial_withdrawals.push(PendingPartialWithdrawal {
+                    index,
+                    amount: excess,
+                    withdrawable_epoch: 0,
+                });
+            }
+            let mut out = PayloadWithdrawals::new();
+            let mut wi = 0;
+            assert_eq!(get_pending_partial_withdrawals(view, 0, &mut out, &mut wi), 2);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].address, [3; 20]);
+            assert_eq!(out[0].amount, excess);
+            get_validators_sweep_withdrawals(view, 0, &mut out, &mut wi);
+            assert_eq!(out.len(), 3);
+            assert_eq!(out[1].address, [1; 20]);
+            assert_eq!(out[1].amount, excess);
+            assert_eq!(out[2].address, [2; 20]);
+            assert_eq!(out[2].amount, MIN_ACTIVATION_BALANCE + excess);
+        }
+    }
 }

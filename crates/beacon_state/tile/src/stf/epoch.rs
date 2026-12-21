@@ -742,13 +742,11 @@ pub fn process_effective_balance_updates(
         let n = validators.count();
         let mut eff = validators.iter_effective_balances();
         let mut bal = view.balances.iter();
-        let mut creds = validators.iter_credentials();
         for i in 0..n {
             let effective_balance = eff.next().unwrap();
             let b = bal.next().unwrap();
-            let max_eff = creds.next().unwrap().max_effective_balance();
             let new = if b + hys_down < effective_balance || effective_balance + hys_up < b {
-                (b - b % EFFECTIVE_BALANCE_INCREMENT).min(max_eff)
+                (b - b % EFFECTIVE_BALANCE_INCREMENT).min(validators.max_effective_balance(i))
             } else {
                 effective_balance
             };
