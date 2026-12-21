@@ -1,9 +1,7 @@
-use core::cmp::Reverse;
-
 use rustc_hash::FxHashSet;
 use silver_beacon_state_data::{
-    Epoch, EpochWriteView, FAR_FUTURE_EPOCH, MIN_SEED_LOOKAHEAD, RandaoMixesView, SpecConfig,
-    StateWriterView, ValidatorsView,
+    Epoch, EpochWriteView, FAR_FUTURE_EPOCH, MAX_EFFECTIVE_BALANCE_IZAR, MIN_SEED_LOOKAHEAD,
+    RandaoMixesView, SpecConfig, StateWriterView, ValidatorsView,
     pq_variant::{AttestingSet, StateTail},
 };
 
@@ -37,7 +35,7 @@ fn ranked_eligible(
     }));
     ranked.sort_by_cached_key(|&index| {
         let tie = seed.mixed_with(&[u64::from(index)]).first_u64();
-        (Reverse(validators.effective_balance(index as usize)), tie, index)
+        (MAX_EFFECTIVE_BALANCE_IZAR - validators.effective_balance(index as usize), tie, index)
     });
     ranked
 }
@@ -223,13 +221,13 @@ mod tests {
             0,
             tail,
         );
-        // Independent SHA-256 / compute_shuffled_index vectors, all mixes zero.
+        // Proposers from pq-orbit 9954c20c, all mixes zero.
         let (orbits, shuffled, proposers) = match SHUFFLE_ROUND_COUNT {
             90 => ([[1, 8, 13], [1, 4, 14], [4, 9, 14]], [7, 14, 9, 6, 4, 12, 5], [
-                7, 7, 8, 5, 5, 4, 12, 7,
+                7, 6, 8, 12, 14, 3, 4, 9,
             ]),
             10 => ([[1, 13, 14], [0, 13, 14], [3, 4, 9]], [12, 3, 6, 5, 9, 7, 4], [
-                8, 12, 6, 12, 14, 5, 3, 14,
+                8, 7, 12, 12, 12, 7, 3, 14,
             ]),
             _ => unreachable!(),
         };

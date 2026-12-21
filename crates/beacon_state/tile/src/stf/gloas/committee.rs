@@ -91,7 +91,7 @@ pub(crate) fn balance_weighted_draws(
     seed: &Seed,
 ) -> impl Iterator<Item = usize> {
     let total = count as u64;
-    let mut draws = seed.draws();
+    let mut draws = seed.draws(validators.scheme() == KeyScheme::Xmss);
     (0u64..).filter_map(move |i| {
         let position = (i % total) as usize;
         let effective_balance = validators.effective_balance(candidate(position) as usize);

@@ -1091,7 +1091,7 @@ pub fn process_sync_committee_updates(
     // overwrites its pubkeys.
     let indices = sync_committee_indices(&view.validators.reader(), &new_committee.pubkeys);
 
-    let mut sampler = seed.sampler(active_scratch.len());
+    let mut sampler = seed.sampler(active_scratch.len(), false);
     let mut selected = 0usize;
     while selected < SYNC_COMMITTEE_SIZE {
         let (candidate, accepted) = sampler.next(active_scratch, eff_scratch);
@@ -1153,9 +1153,10 @@ pub(crate) fn get_beacon_proposer_indices(
     } else {
         view.validators.reader().active_indices_into(target_epoch, active_scratch);
     }
+    let is_pq = epoch.is_pq(view.imm);
     std::array::from_fn(|i| {
         let slot = target_epoch * SLOTS_PER_EPOCH + i as u64;
-        seed.proposer_index(active_scratch, effective_balances, slot) as u64
+        seed.proposer_index(active_scratch, effective_balances, slot, is_pq) as u64
     })
 }
 

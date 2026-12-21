@@ -8,7 +8,7 @@ use crate::{
     decompose::common::{u32_le, u64_le, validate_offsets},
     merkle::{merkleize, mix_in_length, uint64_chunk},
     progressive::ProgressiveHasher,
-    types::MAX_EFFECTIVE_BALANCE_COMPOUNDING,
+    types::MAX_EFFECTIVE_BALANCE_IZAR,
 };
 
 const OFFSET: usize = size_of::<u32>();
@@ -206,7 +206,7 @@ impl StateTail {
         current: Epoch,
         validators: usize,
     ) -> Result<(), DecomposeError> {
-        if self.core_entry_balance >= 3 * MAX_EFFECTIVE_BALANCE_COMPOUNDING {
+        if self.core_entry_balance >= 3 * MAX_EFFECTIVE_BALANCE_IZAR {
             return Err(DecomposeError::InvalidAttestingSet {
                 epoch: current,
                 reason: "core entry balance exceeds the maximum pending cost",
@@ -374,7 +374,9 @@ mod tests {
         }
         set.orbit = vec![2, 9];
         tail.set(set);
-        tail.core_entry_balance = 3 * MAX_EFFECTIVE_BALANCE_COMPOUNDING;
+        tail.core_entry_balance = 3 * MAX_EFFECTIVE_BALANCE_IZAR - 1;
+        tail.validate_checkpoint(&cfg, 0, 10).unwrap();
+        tail.core_entry_balance += 1;
         assert!(tail.validate_checkpoint(&cfg, 0, 10).is_err());
     }
 

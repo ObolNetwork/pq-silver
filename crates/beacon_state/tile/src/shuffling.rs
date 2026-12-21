@@ -1,6 +1,7 @@
 use core::ops::Range;
 
 use flux_profiler::timed;
+pub use silver_beacon_state_data::MAX_EFFECTIVE_BALANCE_IZAR as MAX_EFFECTIVE_BALANCE;
 use silver_beacon_state_data::{B256, Epoch, RandaoMixesView};
 use silver_common::merkle::sha256;
 use silver_preset::SHUFFLE_ROUND_COUNT;
@@ -54,12 +55,12 @@ impl Seed {
     /// Rejection-sampling stream over `active_indices`, weighted by effective
     /// balance.
     #[inline]
-    pub fn sampler(&self, active_count: usize) -> WeightedSampler {
+    pub fn sampler(&self, active_count: usize, is_pq: bool) -> WeightedSampler {
         WeightedSampler {
             pivots: self.pivots(active_count),
             n: active_count,
             i: 0,
-            draws: self.draws(),
+            draws: self.draws(is_pq),
         }
     }
 
@@ -71,11 +72,12 @@ impl Seed {
         active_indices: &[u32],
         effective_balances: &[u64],
         slot: u64,
+        is_pq: bool,
     ) -> usize {
         if active_indices.is_empty() {
             return 0;
         }
-        let mut sampler = self.for_slot(slot).sampler(active_indices.len());
+        let mut sampler = self.for_slot(slot).sampler(active_indices.len(), is_pq);
         loop {
             let (candidate, accepted) = sampler.next(active_indices, effective_balances);
             if accepted {
@@ -86,8 +88,13 @@ impl Seed {
 
     /// Cursor over this seed's random draws, 16 to a hash.
     #[inline]
-    pub fn draws(&self) -> RandomDraws {
-        RandomDraws { seed: *self, block: usize::MAX, hash: [0u8; 32] }
+    pub fn draws(&self, is_pq: bool) -> RandomDraws {
+        RandomDraws {
+            max_balance: if is_pq { MAX_EFFECTIVE_BALANCE } else { MAX_EFFECTIVE_BALANCE_ELECTRA },
+            seed: *self,
+            block: usize::MAX,
+            hash: [0u8; 32],
+        }
     }
 
     /// Shuffle a list of indices in place using the swap-or-not algorithm.
@@ -213,6 +220,7 @@ fn swap_iff_bit(indices: &mut [u32], i: usize, j: usize, bit: u8) {
 /// last hashed; every weighted selection walks `i` upward, so that is the
 /// whole cache.
 pub struct RandomDraws {
+    max_balance: u64,
     seed: Seed,
     block: usize,
     hash: B256,
@@ -233,7 +241,7 @@ impl RandomDraws {
     /// MAX_EFFECTIVE_BALANCE` — the spec's balance-weighted rejection rule.
     #[inline]
     pub fn accept(&mut self, i: u64, effective_balance: u64) -> bool {
-        effective_balance * MAX_RANDOM_16 >= MAX_EFFECTIVE_BALANCE * self.at(i)
+        effective_balance * MAX_RANDOM_16 >= self.max_balance * self.at(i)
     }
 }
 
@@ -248,7 +256,7 @@ pub struct WeightedSampler {
     draws: RandomDraws,
 }
 
-pub const MAX_EFFECTIVE_BALANCE: u64 = 2_048_000_000_000;
+const MAX_EFFECTIVE_BALANCE_ELECTRA: u64 = 2_048_000_000_000;
 const MAX_RANDOM_16: u64 = 0xFFFF;
 
 impl WeightedSampler {
@@ -265,6 +273,18 @@ impl WeightedSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weighted_draws_use_the_fork_balance_limit() {
+        let seed = Seed::new(&[0; 32], 0, DOMAIN_BEACON_PROPOSER);
+        let mut heze = seed.draws(false);
+        let mut izar = seed.draws(true);
+        for i in 0..32 {
+            assert!(heze.accept(i, MAX_EFFECTIVE_BALANCE_ELECTRA));
+            assert!(izar.accept(i, MAX_EFFECTIVE_BALANCE));
+        }
+        assert!((0..32).any(|i| !izar.accept(i, MAX_EFFECTIVE_BALANCE_ELECTRA)));
+    }
 
     #[test]
     fn shuffle_preserves_elements() {
