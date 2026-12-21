@@ -4,6 +4,8 @@ PQ_COMMIT := 9954c20cef5b2e7978788f819f6b6e1db1d53a33
 PQ_SPEC_REPO ?= https://github.com/ethereum/consensus-specs.git
 PQ_SPEC := $(CURDIR)/target/consensus-specs-$(PQ_COMMIT)
 PQ_TESTS := $(abspath $(OUTPUT_DIR))/tests
+PQ_LEAN_PQ := 0.25.0
+PQ_READY := $(PQ_SPEC)/.lean-pq-$(PQ_LEAN_PQ)
 PQ_SRC := tests/core/pyspec/eth_consensus_specs/test
 PQ_WORKERS ?= 2
 PQ_BOOST_minimal := $(PQ_SRC)/gloas/fork_choice/test_should_apply_proposer_boost.py
@@ -64,12 +66,20 @@ $(PQ_SPEC)/.built:
 	cd "$(PQ_SPEC)" && .venv/bin/python -m pysetup.generate_specs --all-forks
 	touch "$@"
 
-$(PQ_TESTS)/general/pq/.xmss-$(PQ_COMMIT): $(PQ_SPEC)/.built pq_variant.mk
+# The pinned pyspec still uses 0.24. Match the devnet bindings and their
+# big-endian leaf index in both the reader and the malformed-signature case.
+$(PQ_READY): $(PQ_SPEC)/.built pq_variant.mk
+	cd "$(PQ_SPEC)" && PATH="$$PWD/.tools/bin:$$PATH" uv pip install --python .venv/bin/python "py-lean-pq==$(PQ_LEAN_PQ)"
+	cd "$(PQ_SPEC)" && sed -i 's/little-endian/big-endian/g; s/"little"/"big"/g' \
+		$(PQ_SRC)/../utils/xmss.py $(PQ_SRC)/pq/xmss/test_verify.py
+	touch "$@"
+
+$(PQ_TESTS)/general/pq/.xmss-$(PQ_COMMIT): $(PQ_READY) pq_variant.mk
 	cd "$(PQ_SPEC)" && .venv/bin/python -m pytest -q -p no:cacheprovider --fork=pq --preset=general \
 		--reftests --reftests-output="$(PQ_TESTS)" $(PQ_SRC)/pq/xmss/test_verify.py
 	touch "$@"
 
-$(PQ_TESTS)/%/pq/.cases-$(PQ_COMMIT): $(PQ_SPEC)/.built pq_variant.mk
+$(PQ_TESTS)/%/pq/.cases-$(PQ_COMMIT): $(PQ_READY) pq_variant.mk
 	# Discard old upstream cases only. The independent signed fixture lives in orb_devnet_0.
 	rm -rf "$(PQ_TESTS)/$*/pq"/*/*/pyspec_tests
 	cd "$(PQ_SPEC)" && .venv/bin/python -m pytest -q -p no:cacheprovider --fork=pq --preset=$* \
@@ -92,7 +102,7 @@ $(PQ_TESTS)/%/pq/.cases-$(PQ_COMMIT): $(PQ_SPEC)/.built pq_variant.mk
 		$(PQ_VOTES_$*)
 	touch "$@"
 
-$(PQ_TESTS)/%/pq/.spec-$(PQ_COMMIT): $(PQ_SPEC)/.built scripts/orbit_genesis.py
+$(PQ_TESTS)/%/pq/.spec-$(PQ_COMMIT): $(PQ_READY) scripts/orbit_genesis.py
 	"$(PQ_SPEC)/.venv/bin/python" scripts/orbit_genesis.py "$*" "$(PQ_TESTS)"
 	touch "$@"
 
