@@ -8,13 +8,30 @@ participants:
     vc_image: ethpandaops/prysm-validator:orb-devnet-1
     use_separate_vc: true
     supernode: true
-    validator_count: 75
+    validator_count: 64
     vc_extra_mounts:
       /orb: mnemonic
     vc_extra_params:
       - --enable-beacon-rest-api
       - --pq-mnemonic-file=/orb/mnemonic
-      - --pq-accounts=0:74
+      - --pq-accounts=0:63
+      - --xmss-leaves=0:1023
+      - --vrf-slots=0:1023
+  - el_type: geth
+    el_image: geth:orb-devnet-1
+    cl_type: lodestar
+    cl_image: ethpandaops/lodestar:orb-devnet-1
+    vc_type: prysm
+    vc_image: ethpandaops/prysm-validator:orb-devnet-1
+    use_separate_vc: true
+    supernode: true
+    validator_count: 64
+    vc_extra_mounts:
+      /orb: mnemonic
+    vc_extra_params:
+      - --enable-beacon-rest-api
+      - --pq-mnemonic-file=/orb/mnemonic
+      - --pq-accounts=64:127
       - --xmss-leaves=0:1023
       - --vrf-slots=0:1023
   - el_type: geth
@@ -25,13 +42,13 @@ participants:
     vc_image: ethpandaops/prysm-validator:orb-devnet-1
     use_separate_vc: true
     supernode: true
-    validator_count: 75
+    validator_count: 64
     vc_extra_mounts:
       /orb: mnemonic
     vc_extra_params:
       - --enable-beacon-rest-api
       - --pq-mnemonic-file=/orb/mnemonic
-      - --pq-accounts=75:149
+      - --pq-accounts=128:191
       - --xmss-leaves=0:1023
       - --vrf-slots=0:1023
   - el_type: geth
@@ -42,13 +59,13 @@ participants:
     vc_image: ethpandaops/prysm-validator:orb-devnet-1
     use_separate_vc: true
     supernode: true
-    validator_count: 75
+    validator_count: 64
     vc_extra_mounts:
       /orb: mnemonic
     vc_extra_params:
       - --enable-beacon-rest-api
       - --pq-mnemonic-file=/orb/mnemonic
-      - --pq-accounts=150:224
+      - --pq-accounts=192:255
       - --xmss-leaves=0:1023
       - --vrf-slots=0:1023
 
@@ -68,14 +85,14 @@ network_params:
   withdrawal_type: "0x02"
   withdrawal_address: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
   prefunded_accounts: '{"0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266": {"balance": "10000ETH"}}'
-  validator_balance_tiers: "1000-2000:1,32-100:2"
-  validator_balance_tier_chunk: 25
+  validator_balance_tiers: "2048-2048:1,2048-2048:1,32-100:1,32-32:1"
+  validator_balance_tier_chunk: 16
   attestation_subnet_count_pq: 1
 
 ethereum_genesis_generator_params:
   image: ethereum-genesis-generator:orb-devnet-1
   extra_env:
     IZAR_FORK_VERSION: "0x09000000"
-    IZAR_FORK_EPOCH: "5"
+    IZAR_FORK_EPOCH: "10"
 
 additional_services: []

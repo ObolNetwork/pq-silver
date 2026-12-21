@@ -23,19 +23,15 @@ def root(value):
 
 
 def check_balances(balances):
-    # One high and two low chunks. Each participant can start at a different chunk.
-    for start in range(0, len(balances), 75):
-        high = 0
-        for offset in range(start, start + 75, 25):
-            chunk = balances[offset : offset + 25]
-            if all(1000 * 10**9 <= balance <= 2000 * 10**9 for balance in chunk):
-                high += 1
-            else:
-                require(
-                    all(32 * 10**9 <= balance <= 100 * 10**9 for balance in chunk),
-                    f"Unexpected balance range in chunk starting at validator {offset}",
-                )
-        require(high == 1, f"Expected one high-balance chunk starting in group {start}")
+    for index, balance in enumerate(balances):
+        offset = index % 64
+        if offset < 32:
+            valid = balance == 2048 * 10**9
+        elif offset < 48:
+            valid = 32 * 10**9 <= balance <= 100 * 10**9
+        else:
+            valid = balance == 32 * 10**9
+        require(valid, f"Unexpected genesis balance for validator {index}")
 
 
 def check_genesis(network, heze_state=None):
@@ -45,7 +41,7 @@ def check_genesis(network, heze_state=None):
         "FULU_FORK_EPOCH": 0,
         "GLOAS_FORK_EPOCH": 0,
         "HEZE_FORK_EPOCH": 1,
-        "IZAR_FORK_EPOCH": 5,
+        "IZAR_FORK_EPOCH": 10,
         "ATTESTATION_SUBNET_COUNT_PQ": 1,
         "SUBNETS_PER_NODE_PQ": 1,
         "CORE_SIZE": 7168,
@@ -63,7 +59,7 @@ def check_genesis(network, heze_state=None):
         version = int(version, 16)
     require(state.slot == 0 and state.fork.epoch == 0, "Expected Gloas at genesis")
     require(state.fork.current_version == version.to_bytes(4, "big"), "Wrong Gloas fork version")
-    require(len(state.validators) == len(state.balances) == 225, "Expected 225 validators")
+    require(len(state.validators) == len(state.balances) == 256, "Expected 256 validators")
     require(
         state.genesis_validators_root == state.validators.hash_tree_root(), "Wrong registry root"
     )
@@ -106,23 +102,29 @@ def check_genesis(network, heze_state=None):
 def check_registrations(path, registry_root):
     state = heze.BeaconState.decode_bytes(path.read_bytes())
     require(state.genesis_validators_root == registry_root, "Heze state belongs to another genesis")
-    require(32 <= state.slot < 160, "Expected a Heze state")
+    require(32 <= state.slot < 320, "Expected a Heze state")
     records = {int(r.validator_index): r for r in state.validator_pq_registrations}
-    require(set(records) == set(range(225)), "Incomplete Heze registrations")
+    expected = {i for i in range(256) if i % 64 < 48}
+    require(
+        set(records) == expected and len(state.validator_pq_registrations) == len(expected),
+        "Missing, duplicate or unexpected Heze registration",
+    )
     for index, record in records.items():
-        require(32 <= record.slot < 96, f"Late or premature registration for {index}")
-        if index == 224:
+        require(
+            32 <= record.slot <= min(state.slot, 256), f"Late or premature registration for {index}"
+        )
+        if index % 64 < 16 and index % 4:
             require(
-                record.target_index == 0
+                record.target_index == index - index % 4
                 and not any(record.pq_data)
                 and record.sweep_threshold == 0,
-                "Expected consolidation into validator 0",
+                f"Wrong consolidation for validator {index}",
             )
         else:
             require(
                 record.target_index == index
                 and any(record.pq_data)
-                and record.sweep_threshold == 4096,
+                and record.sweep_threshold == (8192 if index % 64 < 16 else 2048),
                 f"Bad registration for {index}",
             )
     print("Last registration slot", max(r.slot for r in records.values()))
@@ -136,7 +138,7 @@ def beacon(url, endpoint):
 
 
 def compare_nodes(urls, genesis, minimum_epoch):
-    for epoch in (3, 5, 6):
+    for epoch in (8, 10, 11):
         if epoch > minimum_epoch:
             continue
         slot = epoch * int(spec.SLOTS_PER_EPOCH)

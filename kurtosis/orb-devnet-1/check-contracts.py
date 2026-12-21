@@ -1,20 +1,22 @@
 """Exercise both EIP-8483 request forms against genesis bytecode without an EL."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
 from eth_tester import EthereumTester, PyEVMBackend
 from eth_utils import to_canonical_address
-from register import CHAIN_ID, CONTRACT, FEE, VERIFIER, requests_for, require
+from register import CHAIN_ID, CODE_HASHES, CONTRACT, FEE, requests_for, require
 
 
 def check_contracts(genesis, calls):
     require(genesis["config"]["chainId"] == CHAIN_ID, "Wrong genesis chain ID")
     state = PyEVMBackend.generate_genesis_state()
     alloc = {address.lower(): account for address, account in genesis["alloc"].items()}
-    for address in (CONTRACT, VERIFIER):
+    for address, expected in CODE_HASHES.items():
         code = bytes.fromhex(alloc[address.lower()]["code"][2:])
+        require(hashlib.sha256(code).hexdigest() == expected, f"Wrong code at {address}")
         state[to_canonical_address(address)] = {
             "balance": 0,
             "nonce": 1,
@@ -27,7 +29,7 @@ def check_contracts(genesis, calls):
     backend.chain.__class__.chain_id = CHAIN_ID
     tester = EthereumTester(backend)
     sender = tester.get_accounts()[0]
-    for data in (calls[0], calls[-1]):
+    for data in (calls[0], calls[1]):
         tx = {
             "from": sender,
             "to": CONTRACT,
