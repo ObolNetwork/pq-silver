@@ -84,8 +84,17 @@ synthetic keys in a temporary copy and sends no messages to the network.
 
 ### orb-devnet-1
 
-This local smoke test starts 225 BLS validators on Gloas. Heze starts at epoch 1 and Izar activates Orbit at epoch 5.
-Each participant owns 75 accounts. One chunk of 25 gets 1,000–2,000 ETH each. Two chunks get 32–100 ETH each.
+This local smoke test starts 256 BLS validators on Gloas. Heze starts at epoch 1 and Izar activates Orbit at epoch 10.
+Prysm, Lodestar and two Silver nodes each have a Prysm VC with 64 accounts.
+Each wallet has four consecutive tiers.
+
+| Local accounts | ETH per validator | Heze requests |
+|---|---|---|
+| 0–15 | 2,048 | Each quartet consolidates into its first account with an 8,192 ETH threshold. |
+| 16–31 | 2,048 | Register individually with a 2,048 ETH threshold. |
+| 32–47 | 32–100 | Register individually with a 2,048 ETH threshold. |
+| 48–63 | 32 | Skip registration so all 64 exit at Izar. |
+
 This small network exercises the transition. It cannot fill the 7,168-validator core or test a full orbit.
 
 Use Kurtosis CLI and engine 1.22.2, Docker, Git, Go 1.26 with cgo, GNU sed and uv.
@@ -95,12 +104,13 @@ Build Silver after the fork streams merge. Supply these local images before laun
   The EL branch is undecided. Check the validator contract at `0x8874C93c00294137fc7f76089058d1cdf40A8483`
   and the builder contract at `0xB02e5E352e1aBbD14eBB6968110CAc90270b8483`.
 - `ethpandaops/prysm-beacon-chain:orb-devnet-1` and `ethpandaops/prysm-validator:orb-devnet-1` should match Prysm `073dc4b`.
-  All three VCs use Prysm until Silver supports both signing schemes.
   Keep the package's BLS wallets and give each VC the same account range for XMSS.
   Prysm reserves leaf zero for registration.
+- `ethpandaops/lodestar:orb-devnet-1` was checked at `cfebb02a` against the generated Gloas genesis and fork schedule.
 
 From the repository root, prepare a new directory for every chain.
-The pinned generator includes the balance tiers, registration contracts and leanXMSS verifier from `ethereum/lean-xmss@627950c`.
+The generator deploys the three contracts from `ethereum/sys-asm@38c6ece0`, including the standalone leanXMSS verifier.
+The pinned eth2-val-tools uses leanVM 0.25, matching `bindings-v0.25.0` at `9e2be15f`.
 The package generates BLS wallets because its PQ mode requires PQ at genesis.
 The generator writes the Izar keys directly into the CL config.
 
@@ -133,12 +143,13 @@ uv run --no-project --with eth-account==0.13.7 python kurtosis/orb-devnet-1/regi
 ```
 
 The script checks the chain, deployed code and BLS keys before sending.
-It waits for genesis, then submits 224 registrations with a 4,096 ETH sweep threshold and consolidates account 224 into account 0.
-Heze dequeues requests from epoch 1. The script checks receipts and the self-registrations before slot 96.
+It waits for genesis, then submits 144 self-registrations and 48 consolidations at 0.0005 ETH per request.
+Each consolidation follows its target in nonce order. The proof file also includes unused proofs for consolidation sources.
+Heze dequeues requests from epoch 1. The script checks receipts and the self-registrations through slot 256.
 The API excludes consolidations, so check the full Heze state too.
-The upgrade drops records newer than the finalized checkpoint. Inclusion before epoch 3 leaves time for finalization by epoch 5.
+The upgrade drops records newer than the finalized checkpoint. Requests must be processed by slot 256, the first slot of epoch 8, and finalized by the upgrade.
 
-After slot 96 and before epoch 5, capture the Heze state. Use the spec environment built by `make pq`.
+After slot 256 and before epoch 10, capture the Heze state. Use the spec environment built by `make pq`.
 The downloaded directory must contain `config.yaml` and `genesis.ssz`.
 
 ```bash
@@ -157,12 +168,13 @@ uv run --no-project --with eth-tester==0.14.0b1 --with py-evm==0.12.1b1 \
   python kurtosis/orb-devnet-1/check-contracts.py "$network/genesis.json" "$work/registrations.jsonl"
 ```
 
-Once epoch 7 finalizes, compare genesis, head, finalized checkpoint and state roots at epochs 3, 5 and 6.
-Repeat if a new head arrived during the snapshot. Check that telemetry changes from `cl-attestation` to `orbit` at epoch 5.
+Once epoch 12 finalizes, compare genesis, head, finalized checkpoint and state roots at epochs 8, 10 and 11.
+Repeat if a new head arrived during the snapshot. Check that telemetry changes from `cl-attestation` to `orbit` at epoch 10.
 
 ```bash
 "$spec/.venv/bin/python" kurtosis/check-orbit.py "$network" "$prysm" \
-  "$(endpoint cl-2-silver-geth http)" "$(endpoint cl-3-silver-geth http)" --minimum-epoch 7
+  "$(endpoint cl-2-lodestar-geth http)" "$(endpoint cl-3-silver-geth http)" \
+  "$(endpoint cl-4-silver-geth http)" --minimum-epoch 12
 ```
 
 ## Host process

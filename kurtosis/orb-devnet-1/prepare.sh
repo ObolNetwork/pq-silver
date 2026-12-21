@@ -30,6 +30,15 @@ cd ..
 tools=eth2-val-tools/bin/eth2-val-tools
 mnemonic="$("$tools" mnemonic)"
 sed "s/ORB_MNEMONIC/$mnemonic/g" "$here/../net-pq.yaml" >net.yaml
-"$tools" pq-registration --mnemonic="$mnemonic" --chain-id=3151908 --source-max=225 \
-    --xmss-leaves=0:1023 --vrf-slots=0:1023 --sweep-threshold=4096 >registrations.jsonl
+proofs() {
+    "$tools" pq-registration --mnemonic="$mnemonic" --chain-id=3151908 \
+        --source-min="$1" --source-max="$2" --sweep-threshold="$3" \
+        --xmss-leaves=0:1023 --vrf-slots=0:1023
+}
+
+# Leave the last 16 accounts of each BLS wallet unregistered.
+for first in 0 64 128 192; do
+    proofs "$first" "$((first + 16))" 8192
+    proofs "$((first + 16))" "$((first + 48))" 2048
+done >registrations.jsonl
 printf '%s\n' "$PWD"
