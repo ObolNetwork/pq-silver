@@ -1,6 +1,6 @@
 CRYPTOGRAPHY_SPECS_COMMIT ?= d1331f02e308fe6d0aedda8601e4d5b0fc360318
 # leanVM bundles the independent Python reference vectors for 160-bit XMSS.
-XMSS_SPECS_COMMIT ?= bf2fbc09607809b6f000755e0a2d435c1005b074
+XMSS_SPECS_COMMIT ?= 9e2be15fa108cebd2b374f20e7e5955af6cacdbf
 OUTPUT_DIR := ./cryptography-specs-tests
 STAMP := $(OUTPUT_DIR)/.commit-$(CRYPTOGRAPHY_SPECS_COMMIT)
 XMSS_STAMP := $(OUTPUT_DIR)/.xmss-$(XMSS_SPECS_COMMIT)

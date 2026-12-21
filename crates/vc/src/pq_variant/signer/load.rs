@@ -100,7 +100,7 @@ pub fn load(
     let ranges = Ranges::parse(&json).map_err(Error::ConfigError)?;
     let mut registered = HashMap::<PublicParam, _>::new();
     for &(pubkey, root) in registry {
-        let parameter = *pubkey.last_chunk().unwrap();
+        let parameter = *pubkey.first_chunk().unwrap();
         registered.entry(parameter).and_modify(|key| *key = None).or_insert(Some((pubkey, root)));
     }
 

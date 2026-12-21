@@ -1,12 +1,12 @@
 #[cfg(test)]
 mod tests {
     #[test]
-    fn consensus_spec_known_answer() {
+    fn lean_xmss_known_answer() {
         use silver_crypto_simd::xmss::{Item, leaf_index, verify, verify_batch};
 
         use crate::ssz_view::{SigningRoot, XMSS_PUBKEY_SIZE, XMSSPubkey, XMSSSignature};
 
-        // consensus-specs pq-orbit eda0e51e, utils/xmss_kat.json
+        // ethereum/lean-xmss 627950c, python_key2_4 in leanVM 0.25 reference.hex
         let vector: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/xmss_kat.json")).unwrap();
         let decode = |name: &str| hex::decode(vector[name].as_str().unwrap()).unwrap();

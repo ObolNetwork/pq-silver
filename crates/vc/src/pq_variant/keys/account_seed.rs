@@ -263,7 +263,7 @@ mod tests {
         ]);
     }
 
-    /// eth2-val-tools 0.24, internal/pq/keygen/keygen_test.go, testLeaves.
+    /// eth2-val-tools a75bec2, internal/pq/keygen/keygen_test.go, testLeaves.
     #[test]
     fn derives_the_generators_pruned_pubkey() {
         let seed = mnemonic_seed(ABANDON, "TREZOR");
@@ -272,7 +272,7 @@ mod tests {
         let built = lean_xmss::LeanXmssExpandedSecretKey::pruned(&key.privkey, 0..=15).unwrap();
         assert_eq!(
             hex::encode(built.public_key().to_bytes()),
-            "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06",
+            "2800e8e0ff40c6fe75454b44d343a50f126e1d06a7bf79c61f70c4fa58f1ada34499a949a72a7b58",
         );
     }
 

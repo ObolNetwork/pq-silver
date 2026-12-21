@@ -1,5 +1,4 @@
 //! ethereum/lean-xmss reference vectors distributed with the pinned leanVM.
-//! The reference stores the leaf index separately. Consensus prepends it in BE.
 
 use std::{collections::HashMap, fs, path::Path};
 
@@ -15,12 +14,11 @@ fn vectors() -> Vec<(String, bool, Signed)> {
     let mut cases = Vec::new();
     for line in data.lines().filter(|line| !line.starts_with('#')) {
         let fields: Vec<_> = line.split_whitespace().collect();
-        let index = fields[2].parse::<u32>().unwrap();
-        let mut signed: Signed = if let Some(base) = fields[3].strip_prefix('@') {
+        let signed: Signed = if let Some(base) = fields[2].strip_prefix('@') {
             // Compressed rows patch an earlier case by offset in each field.
             let mut value = bases[base].clone();
-            let parts = [&mut value.key[..], &mut value.message[..], &mut value.sig[4..]];
-            for (part, patch) in parts.into_iter().zip(&fields[4..]) {
+            let parts = [&mut value.key[..], &mut value.message[..], &mut value.sig[..]];
+            for (part, patch) in parts.into_iter().zip(&fields[3..]) {
                 for run in patch.split(',').filter(|s| *s != "-") {
                     let (offset, bytes) = run.split_once(':').unwrap();
                     let start = usize::from_str_radix(offset, 16).unwrap();
@@ -29,19 +27,16 @@ fn vectors() -> Vec<(String, bool, Signed)> {
             }
             value
         } else {
-            let mut sig = [0; super::SIGNATURE_LEN];
-            hex::decode_to_slice(fields[5], &mut sig[4..]).unwrap();
             Signed {
-                key: hex::decode(fields[3]).unwrap().try_into().unwrap(),
-                message: hex::decode(fields[4]).unwrap().try_into().unwrap(),
-                sig,
+                key: hex::decode(fields[2]).unwrap().try_into().unwrap(),
+                message: hex::decode(fields[3]).unwrap().try_into().unwrap(),
+                sig: hex::decode(fields[4]).unwrap().try_into().unwrap(),
             }
         };
-        signed.sig[..4].copy_from_slice(&index.to_be_bytes());
         bases.insert(fields[0], signed.clone());
         cases.push((fields[0].to_owned(), fields[1] == "accept", signed));
     }
-    assert_eq!(cases.len(), 32);
+    assert_eq!(cases.len(), 33);
     cases
 }
 

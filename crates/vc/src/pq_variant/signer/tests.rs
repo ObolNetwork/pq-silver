@@ -54,7 +54,7 @@ fn files_at(dir: &Path, first_account: usize) -> (SignerConfig, [Registered; 2])
         vrf.extend(tree.cache_to_bytes());
         (pubkey, root)
     });
-    let params = r#"{"leanvm":"0.24","xmss_leaves":"1022:1025","vrf_slots":"1023:1037"}"#;
+    let params = r#"{"leanvm":"0.25","xmss_leaves":"1022:1025","vrf_slots":"1023:1037"}"#;
     fs::write(dir.join("keys.json"), params).unwrap();
     for (name, contents) in [("keys.bin", bin), ("keys.xmss", xmss), ("keys.vrf", vrf)] {
         let file = fs::File::create(dir.join(name)).unwrap();
@@ -206,7 +206,7 @@ fn genesis_builder_collision_stops_our_signer_before_reserving_a_leaf() {
 #[test]
 fn pr4_validator_signs_across_an_offline_restart() {
     let dir = tempfile::tempdir().unwrap();
-    // Public test key and password from eth2-val-tools PR 4 via pq-common 55d81b81.
+    // eth2-val-tools a75bec2 with its public testMnemonic and testPassphrase.
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pr4");
     let stem = fixture.join("7f975911eaca7091-1-validator");
     let metadata = fs::read(stem.with_extension("bin")).unwrap();
@@ -218,7 +218,7 @@ fn pr4_validator_signs_across_an_offline_restart() {
     fs::copy(fixture.join("voting-keystore.json"), key_dir.join(&id).join("voting-keystore.json"))
         .unwrap();
     let secret = dir.path().join(&id);
-    fs::write(&secret, "G1jbh8dgE0NXOccGsmjNSSL2bcjPJyCtr9o3QmzBspI=").unwrap();
+    fs::write(&secret, "JH0stH3ZOjkheU40QFi6DQXjy3C-JztMUMPHtUxf0y4=").unwrap();
     fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
     let keys = load_keys(
         &SignerConfig {
@@ -498,7 +498,7 @@ fn pruned_keys_can_be_built_from_parameters_and_checked_against_genesis() {
     config.xmss_cache_url = None;
     let (pk, root) = registry[1];
     let mut forged = registry;
-    forged[1].0[0] ^= 1; // authentic parameter but a different root
+    forged[1].0[XMSS_PUBKEY_SIZE - 1] ^= 1; // authentic parameter but a different root
     assert!(Signer::load(&[key(7)], &config, &forged, &[]).is_err());
     let mut signer = Signer::load(&[key(7)], &config, &registry, &[]).unwrap();
     signature(&mut signer, request(pk, 1), FIRST);

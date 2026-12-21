@@ -37,8 +37,8 @@ impl Ranges {
             vrf_slots: String,
         }
         let params: Parameters = serde_json::from_slice(json).map_err(|e| e.to_string())?;
-        if params.leanvm != "0.24" {
-            return Err(format!("expected leanvm 0.24, found {}", params.leanvm));
+        if params.leanvm != "0.25" {
+            return Err(format!("expected leanvm 0.25, found {}", params.leanvm));
         }
         Ok(Self { leaves: interval(&params.xmss_leaves)?, slots: interval(&params.vrf_slots)? })
     }
@@ -253,7 +253,7 @@ mod tests {
             ("4294967295:4294967295", 28, 88),
         ] {
             let json =
-                format!(r#"{{"leanvm":"0.24","xmss_leaves":"{range}","vrf_slots":"{range}"}}"#);
+                format!(r#"{{"leanvm":"0.25","xmss_leaves":"{range}","vrf_slots":"{range}"}}"#);
             let parsed = Ranges::parse(json.as_bytes()).unwrap();
             assert_eq!((parsed.xmss_size(), parsed.vrf_size()), (xmss, vrf), "{range}");
         }
@@ -263,11 +263,11 @@ mod tests {
     fn rejects_other_releases_malformed_ranges_and_builder_metadata() {
         for json in [
             r#"{"xmss_leaves":"0:15","vrf_slots":"0:255"}"#,
-            r#"{"leanvm":"0.23","xmss_leaves":"0:15","vrf_slots":"0:255"}"#,
-            r#"{"leanvm":"0.24","xmss_leaves":"0:15"}"#,
-            r#"{"leanvm":"0.24","xmss_leaves":"16:15","vrf_slots":"0:255"}"#,
-            r#"{"leanvm":"0.24","xmss_leaves":"0:15","vrf_slots":"0:4294967296"}"#,
-            r#"{"leanvm":"0.24","xmss_leaves":"0","vrf_slots":"0:255"}"#,
+            r#"{"leanvm":"0.24","xmss_leaves":"0:15","vrf_slots":"0:255"}"#,
+            r#"{"leanvm":"0.25","xmss_leaves":"0:15"}"#,
+            r#"{"leanvm":"0.25","xmss_leaves":"16:15","vrf_slots":"0:255"}"#,
+            r#"{"leanvm":"0.25","xmss_leaves":"0:15","vrf_slots":"0:4294967296"}"#,
+            r#"{"leanvm":"0.25","xmss_leaves":"0","vrf_slots":"0:255"}"#,
         ] {
             assert!(Ranges::parse(json.as_bytes()).is_err(), "{json}");
         }
