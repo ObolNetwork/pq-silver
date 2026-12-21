@@ -1,4 +1,4 @@
-"""Run with the built consensus-specs pq-orbit (eda0e51e) Python environment."""
+"""Use the ten-list pq-orbit layout (eda0e51e) with Heze requests from 9954c20c."""
 
 from pathlib import Path
 from random import Random
@@ -51,7 +51,7 @@ def vectors():
         )
 
     yield mainnet.ExecutionRequests(
-        validator_pq_registrations=mainnet.ValidatorPQRegistrationRequests.decode_bytes(randbytes(2 * 148)),
+        validator_pq_registrations=mainnet.ValidatorPQRegistrationRequests.decode_bytes(randbytes(2 * 150)),
         builder_pq_registrations=mainnet.BuilderPQRegistrationRequests.decode_bytes(randbytes(2 * 108)),
     )
 
