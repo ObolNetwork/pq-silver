@@ -550,10 +550,7 @@ pub fn ef_tile(state: silver_beacon_state_data::BeaconState) -> BeaconStateTile 
         spec.gloas_fork_epoch = 0;
     }
     match state.finalized_fork() {
-        ForkName::Pq => {
-            spec.heze_fork_epoch = 0;
-            spec.pq_fork_epoch = 0;
-        }
+        ForkName::Pq => spec = pq_config(),
         ForkName::Heze => spec.heze_fork_epoch = 0,
         _ => {}
     }
