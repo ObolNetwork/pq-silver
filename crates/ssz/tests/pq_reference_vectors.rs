@@ -8,8 +8,8 @@ use silver_ssz::{
         ATTESTATION_PQ_FIXED, AttestationPqView, AttesterSlashingPqView, BeaconBlockBodyPqView,
         INDEXED_ATTESTATION_PQ_FIXED, IndexedAttestationPqView,
         MAX_ATTESTATION_SIGNATURES_PER_BLOCK, MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
-        PROPOSER_SLASHING_PQ_SIZE, ProposerSlashingPqView, SignedExecutionPayloadBidPqView,
-        XMSS_SIGNATURE_SIZE, bitvector_word, variable_list_items,
+        PROPOSER_SLASHING_PQ_SIZE, ProposerSlashingPqView, SetSweepThresholdRequestView,
+        SignedExecutionPayloadBidPqView, XMSS_SIGNATURE_SIZE, bitvector_word, variable_list_items,
     },
 };
 
@@ -56,6 +56,9 @@ fn signed_execution_payload_bid() {
 
 #[test]
 fn execution_requests() {
+    for (ssz, root) in vectors("SetSweepThresholdRequest") {
+        assert_eq!(SetSweepThresholdRequestView::hash_tree_root(&ssz), root);
+    }
     for (ssz, root) in vectors("ExecutionRequests") {
         assert!(ExecutionRequestsPqView::check_canonical(&ssz));
         assert_eq!(ExecutionRequestsPqView::check_counts(&ssz), Ok(()));

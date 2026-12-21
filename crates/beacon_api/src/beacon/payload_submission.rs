@@ -127,6 +127,9 @@ mod tests {
         requests["builder_pq_registrations"] = serde_json::json!([{
             "source_address": hex(7, 20), "builder_pubkey": hex(8, 48), "pq_data": hex(9, 40),
         }]);
+        requests["sweep_thresholds"] = serde_json::json!([{
+            "source_address": hex(11, 20), "validator_pubkey": hex(12, 40), "threshold": "42000000000",
+        }]);
         requests["voluntary_exits"] = serde_json::json!([{ "pubkey": hex(10, 40) }]);
         let bytes = crate::beacon::pq_json::envelope(signed.to_string().as_bytes(), false).unwrap();
         GossipTopic::ExecutionPayload.check_pq_signed_message(&bytes).unwrap();
@@ -138,6 +141,7 @@ mod tests {
         assert_eq!(sections[5][150..170], [4; 20]);
         assert_eq!(sections[6].len(), 108);
         assert_eq!(sections[9], [10; 40]);
+        assert_eq!(sections[10][60..], 42_000_000_000u64.to_le_bytes());
         assert_eq!(signed_json(&bytes), signed);
         for (field, old_width) in
             [("validator_pq_registrations", 72), ("builder_pq_registrations", 36)]

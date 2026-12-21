@@ -14,6 +14,7 @@ use crate::{
 
 pub const MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: usize = 64;
 pub const MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: usize = 4;
+pub const MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD: usize = 16;
 pub const MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: usize = 16;
 
 /// Fixed part of `{ message: <variable>, signature: XMSSSignature }`.
@@ -378,6 +379,24 @@ impl BuilderPreregistrationRequestView {
     #[inline]
     pub fn withdrawal_credentials(buf: &[u8; BUILDER_PREREGISTRATION_REQUEST_SIZE]) -> &[u8; 32] {
         fixed(buf, XMSS_PUBKEY_SIZE)
+    }
+}
+
+pub const SET_SWEEP_THRESHOLD_REQUEST_SIZE: usize = 20 + XMSS_PUBKEY_SIZE + 8;
+
+pub struct SetSweepThresholdRequestView;
+
+impl SetSweepThresholdRequestView {
+    pub fn source_address(buf: &[u8; SET_SWEEP_THRESHOLD_REQUEST_SIZE]) -> &[u8; 20] {
+        fixed(buf, 0)
+    }
+
+    pub fn validator_pubkey(buf: &[u8; SET_SWEEP_THRESHOLD_REQUEST_SIZE]) -> &XMSSPubkey {
+        fixed(buf, 20)
+    }
+
+    pub fn threshold(buf: &[u8; SET_SWEEP_THRESHOLD_REQUEST_SIZE]) -> u64 {
+        u64_le(buf, 20 + XMSS_PUBKEY_SIZE)
     }
 }
 

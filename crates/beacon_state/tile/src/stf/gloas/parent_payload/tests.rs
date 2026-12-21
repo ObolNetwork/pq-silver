@@ -9,7 +9,7 @@ use silver_ssz::{
     block_body::BeaconBlockBodyPq,
     ssz_view::{
         BUILDER_DEPOSIT_REQUEST_SIZE, BUILDER_EXIT_REQUEST_SIZE,
-        BUILDER_PQ_REGISTRATION_REQUEST_SIZE, BUILDER_PREREGISTRATION_REQUEST_SIZE,
+        SET_SWEEP_THRESHOLD_REQUEST_SIZE, BUILDER_PQ_REGISTRATION_REQUEST_SIZE, BUILDER_PREREGISTRATION_REQUEST_SIZE,
         CONSOLIDATION_REQUEST_SIZE, DEPOSIT_REQUEST_SIZE, VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
         VALIDATOR_PREREGISTRATION_REQUEST_SIZE, VOLUNTARY_EXIT_REQUEST_SIZE, VRF_PROOF_SIZE,
         WITHDRAWAL_REQUEST_SIZE, XMSS_SIGNATURE_SIZE,
@@ -72,17 +72,18 @@ fn process(
     process_parent_execution_payload(&mut fork.view, &epoch, &cfg, &body, PARENT_SLOT)
 }
 
-fn orbit_requests() -> [Vec<u8>; 10] {
-    let mut lists: [Vec<u8>; 10] = Default::default();
+fn orbit_requests() -> [Vec<u8>; 11] {
+    let mut lists: [Vec<u8>; 11] = Default::default();
     lists[7] = [&[7; 40][..], &[0x17; 32], &[0x27; 40]].concat();
     lists[8] = [&[8; 40][..], &[0x18; 32]].concat();
     lists[9] = vec![9; 40];
+    lists[10] = vec![10; SET_SWEEP_THRESHOLD_REQUEST_SIZE];
     lists
 }
 
-fn encode(lists: &[Vec<u8>; 10]) -> Vec<u8> {
+fn encode(lists: &[Vec<u8>; 11]) -> Vec<u8> {
     let mut bytes = Vec::new();
-    let mut offset = 40u32;
+    let mut offset = (4 * lists.len()) as u32;
     for list in lists {
         bytes.extend_from_slice(&offset.to_le_bytes());
         offset += list.len() as u32;
@@ -91,9 +92,9 @@ fn encode(lists: &[Vec<u8>; 10]) -> Vec<u8> {
     bytes
 }
 
-// Roots below come from the pq-orbit Python spec at eda0e51e.
+// Roots below come from the pq-orbit Python spec at 9954c20c.
 #[test]
-fn full_parent_commits_to_all_three_new_lists_before_applying_them() {
+fn full_parent_commits_to_all_four_new_lists_before_applying_them() {
     let mut state = state(0);
     let mut fork = state.fresh_fork_writer();
     let index = fork.view.append_xmss_validator(xmss_pubkey_padded(&[9; 40]), [0; 40], [0; 20], 0);
@@ -101,8 +102,8 @@ fn full_parent_commits_to_all_three_new_lists_before_applying_them() {
     fork.view.validators.set_effective_balance(index, 32_000_000_000);
     fork.view.balances.set(index, 32_000_000_000);
     let root =
-        B256::from_hex("2b720956f019253b8f5d0abd25c240a417e13b28ea0d5bde77c33d04f589206b").unwrap();
-    for i in 7..=9 {
+        B256::from_hex("9221a9c31677a0a39ed83843b15d28e28e6250fac384f6e4d64156ec332b7147").unwrap();
+    for i in 7..=10 {
         let mut lists = orbit_requests();
         lists[i][0] ^= 1;
         assert!(matches!(
@@ -135,12 +136,12 @@ fn full_parent_commits_to_all_three_new_lists_before_applying_them() {
 }
 
 #[test]
-fn empty_parent_ignores_the_commitment_but_requires_all_ten_lists_empty() {
+fn empty_parent_ignores_the_commitment_but_requires_all_eleven_lists_empty() {
     let mut state = state(0);
     let mut fork = state.fresh_fork_writer();
     let previous_hash = fork.view.slot.state().latest_block_hash;
     let empty_root =
-        B256::from_hex("3fa9e7e1275ca0c5f61961a6f401b17eacf60c163aa7d93d8a6833363124c390").unwrap();
+        B256::from_hex("e66a5f7f5fe3d39e728d6fa244beb45fada1f16d1c4704220067381c03e6af6b").unwrap();
     let sizes = [
         DEPOSIT_REQUEST_SIZE,
         WITHDRAWAL_REQUEST_SIZE,
@@ -152,9 +153,10 @@ fn empty_parent_ignores_the_commitment_but_requires_all_ten_lists_empty() {
         VALIDATOR_PREREGISTRATION_REQUEST_SIZE,
         BUILDER_PREREGISTRATION_REQUEST_SIZE,
         VOLUNTARY_EXIT_REQUEST_SIZE,
+        SET_SWEEP_THRESHOLD_REQUEST_SIZE,
     ];
     for (i, size) in sizes.into_iter().enumerate() {
-        let mut lists: [Vec<u8>; 10] = Default::default();
+        let mut lists: [Vec<u8>; 11] = Default::default();
         lists[i] = vec![i as u8; size];
         let requests = encode(&lists);
         let Err(E::RequestsRootMismatch { got, .. }) =
@@ -180,7 +182,7 @@ fn first_pq_block_checks_the_heze_root_and_forbids_each_new_list() {
     let mut fork = state.fresh_fork_writer();
     let root =
         B256::from_hex("dc01b7dffa768ba6b08521604da3526439914e91415d8198d4a5c6f5e917cdd3").unwrap();
-    let mut lists: [Vec<u8>; 10] = Default::default();
+    let mut lists: [Vec<u8>; 11] = Default::default();
     lists[1] = vec![1; WITHDRAWAL_REQUEST_SIZE];
     let requests = encode(&lists);
     let pq_root = RequestsLayout::Pq.hash_tree_root(&requests);
@@ -188,7 +190,7 @@ fn first_pq_block_checks_the_heze_root_and_forbids_each_new_list() {
         process(&mut fork, PARENT_HASH, pq_root, &requests),
         Err(E::RequestsRootMismatch { got, .. }) if got == root
     ));
-    for i in 7..=9 {
+    for i in 7..=10 {
         lists[i] = orbit_requests()[i].clone();
         assert!(matches!(
             process(&mut fork, PARENT_HASH, root, &encode(&lists)),

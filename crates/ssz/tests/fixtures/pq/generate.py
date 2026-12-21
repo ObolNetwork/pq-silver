@@ -1,4 +1,4 @@
-"""Use the ten-list pq-orbit layout (eda0e51e) with Heze requests from 9954c20c."""
+"""Run with the built consensus-specs pq-orbit (9954c20c) Python environment."""
 
 from pathlib import Path
 from random import Random
@@ -50,6 +50,9 @@ def vectors():
             attestations=p.Attestations(data=[vote]),
         )
 
+    sweep = mainnet.SetSweepThresholdRequest.decode_bytes(randbytes(68))
+    yield sweep
+    yield mainnet.ExecutionRequests(sweep_thresholds=mainnet.SweepThresholdRequests(data=[sweep]))
     yield mainnet.ExecutionRequests(
         validator_pq_registrations=mainnet.ValidatorPQRegistrationRequests.decode_bytes(randbytes(2 * 150)),
         builder_pq_registrations=mainnet.BuilderPQRegistrationRequests.decode_bytes(randbytes(2 * 108)),

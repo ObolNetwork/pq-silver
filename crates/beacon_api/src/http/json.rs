@@ -15,7 +15,7 @@ use silver_common::{
         AttestationPqView, AttestationView, AttesterSlashingPqView, BEACON_BLOCK_FIXED,
         BEACON_BLOCK_HEADER_SIZE, BYTES_PER_BLOB, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF,
         BeaconBlockBodyPqView, BeaconBlockHeaderView, BuilderDepositRequestView,
-        BuilderExitRequestView, BuilderPqRegistrationRequestView,
+        SetSweepThresholdRequestView, BuilderExitRequestView, BuilderPqRegistrationRequestView,
         BuilderPreregistrationRequestView, ConsolidationRequestView, DepositRequestView,
         EXECUTION_PAYLOAD_ENVELOPE_MIN, ExecutionPayloadBidView, ExecutionPayloadEnvelopeView,
         ExecutionPayloadView, IndexedAttestationPqView, IndexedAttestationView,
@@ -1032,6 +1032,7 @@ impl Json<'_> {
             validator_preregistrations,
             builder_preregistrations,
             voluntary_exits,
+            sweep_thresholds,
         ] = ExecutionRequestsPqView::sections(ssz);
         self.begin_object();
         self.key("deposits");
@@ -1122,6 +1123,16 @@ impl Json<'_> {
         self.key("voluntary_exits");
         self.objects(voluntary_exits, |json, request| {
             json.field_hex("pubkey", VoluntaryExitRequestView::pubkey(request));
+        });
+        self.key("sweep_thresholds");
+        self.objects(sweep_thresholds, |json, request| {
+            json.field_hex("source_address", SetSweepThresholdRequestView::source_address(request));
+            json.field_hex(
+                "validator_pubkey",
+                SetSweepThresholdRequestView::validator_pubkey(request),
+            );
+            json.key("threshold");
+            json.quoted_u64(SetSweepThresholdRequestView::threshold(request));
         });
         self.end_object();
     }

@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use flux_profiler::timed;
 
 use crate::{
-    merkle::{B256, FixedContainer, hash_fixed_bytes, merkleize},
+    merkle::{B256, FixedContainer, hash_fixed_bytes, merkleize, uint64_chunk},
     progressive::{
         ProgressiveContainer, active_fields, merkleize_progressive, mix_in_active_fields,
         packed_active_fields,
@@ -18,6 +18,7 @@ use crate::{
         ConsolidationRequestView, DepositRequestView, MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
         MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD, MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
         MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD, MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD,
+        SET_SWEEP_THRESHOLD_REQUEST_SIZE, SetSweepThresholdRequestView, MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,
         MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
         MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
         MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD,
@@ -27,9 +28,10 @@ use crate::{
     },
 };
 
-/// SSZ `ExecutionRequests()`: ten offsets, each to the end of the fixed part.
-pub const EMPTY_EXECUTION_REQUESTS_PQ: [u8; 40] = {
-    let mut ssz = [0; 40];
+/// SSZ `ExecutionRequests()`: eleven offsets, each to the end of the fixed
+/// part.
+pub const EMPTY_EXECUTION_REQUESTS_PQ: [u8; 44] = {
+    let mut ssz = [0; 44];
     let mut at = 0;
     while at < ssz.len() {
         ssz[at] = ssz.len() as u8;
@@ -44,12 +46,12 @@ pub static EMPTY_EXECUTION_REQUESTS_PQ_ROOT: LazyLock<B256> =
 pub struct ExecutionRequestsPqView;
 
 impl ProgressiveContainer for ExecutionRequestsPqView {
-    const ACTIVE_FIELDS: B256 = active_fields(10, &[]);
+    const ACTIVE_FIELDS: B256 = active_fields(11, &[]);
 }
 
 impl ExecutionRequestsPqView {
     /// Deposits are unbounded per consensus-specs #5436.
-    const LISTS: RequestLists<10> = RequestLists([
+    const LISTS: RequestLists<11> = RequestLists([
         RequestList::of::<DepositRequestView>("deposit", usize::MAX),
         RequestList::of::<WithdrawalRequestView>("withdrawal", MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD),
         RequestList::of::<ConsolidationRequestView>(
@@ -84,9 +86,13 @@ impl ExecutionRequestsPqView {
             "voluntary_exit",
             MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
         ),
+        RequestList::of::<SetSweepThresholdRequestView>(
+            "sweep_threshold",
+            SET_SWEEP_THRESHOLD_REQUEST_SIZE, SetSweepThresholdRequestView, MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,
+        ),
     ]);
 
-    pub fn sections(data: &[u8]) -> [&[u8]; 10] {
+    pub fn sections(data: &[u8]) -> [&[u8]; 11] {
         Self::LISTS.sections(data)
     }
 
@@ -133,6 +139,20 @@ impl FixedContainer for BuilderPreregistrationRequestView {
         merkleize(&[
             hash_fixed_bytes(Self::pubkey(request)),
             *Self::withdrawal_credentials(request),
+        ])
+    }
+}
+
+impl FixedContainer for SetSweepThresholdRequestView {
+    const SSZ_SIZE: usize = SET_SWEEP_THRESHOLD_REQUEST_SIZE;
+
+    #[timed]
+    fn hash_tree_root(bytes: &[u8]) -> B256 {
+        let request = bytes.try_into().unwrap();
+        merkleize(&[
+            hash_fixed_bytes(Self::source_address(request)),
+            hash_fixed_bytes(Self::validator_pubkey(request)),
+            uint64_chunk(Self::threshold(request)),
         ])
     }
 }

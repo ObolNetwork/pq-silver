@@ -348,6 +348,9 @@ fixed_list!(ValidatorPreregistrations {
 fixed_list!(BuilderPreregistrations {
     pubkey: Bytes<XMSS_PUBKEY_SIZE>, withdrawal_credentials: Bytes<32>,
 });
+fixed_list!(SweepThresholds {
+    source_address: Bytes<20>, validator_pubkey: Bytes<XMSS_PUBKEY_SIZE>, threshold: Number,
+});
 fixed_list!(VoluntaryExits { pubkey: Bytes<XMSS_PUBKEY_SIZE> });
 
 #[derive(Deserialize)]
@@ -363,6 +366,7 @@ struct ExecutionRequests {
     validator_preregistrations: ValidatorPreregistrations,
     builder_preregistrations: BuilderPreregistrations,
     voluntary_exits: VoluntaryExits,
+    sweep_thresholds: SweepThresholds,
 }
 
 impl ExecutionRequests {
@@ -378,6 +382,7 @@ impl ExecutionRequests {
             &self.validator_preregistrations.0,
             &self.builder_preregistrations.0,
             &self.voluntary_exits.0,
+            &self.sweep_thresholds.0,
         ];
         variable_list(&lists, |list, out| out.extend_from_slice(list))
     }

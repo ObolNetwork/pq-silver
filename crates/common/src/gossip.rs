@@ -694,18 +694,21 @@ mod tests {
     #[test]
     fn pq_payload_rejects_too_many_execution_requests() {
         use crate::{
-            ssz_view::{MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, VOLUNTARY_EXIT_REQUEST_SIZE},
+            ssz_view::{
+                MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD, SET_SWEEP_THRESHOLD_REQUEST_SIZE,
+            },
             test_util::empty_signed_envelope_pq,
         };
 
         let mut signed = empty_signed_envelope_pq(42, [0; 32]);
-        // Voluntary exits are the last list, so appending one whole request
+        // Sweep thresholds are the last list, so appending one whole request
         // keeps the SSZ canonical at both sides of the operation limit.
-        let exits = MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD * VOLUNTARY_EXIT_REQUEST_SIZE;
-        signed.resize(signed.len() + exits, 0);
+        let thresholds =
+            MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD * SET_SWEEP_THRESHOLD_REQUEST_SIZE;
+        signed.resize(signed.len() + thresholds, 0);
         let topic = GossipTopic::ExecutionPayload;
         assert!(topic.check_pq_signed_message(&signed).is_ok());
-        signed.extend([0; VOLUNTARY_EXIT_REQUEST_SIZE]);
+        signed.extend([0; SET_SWEEP_THRESHOLD_REQUEST_SIZE]);
         assert_eq!(
             topic.check_pq_signed_message(&signed),
             Err("PQ execution request count exceeds limit")
