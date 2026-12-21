@@ -1485,8 +1485,7 @@ impl BeaconStateTile {
             let mut exits =
                 self.payload_execution_requests.builder_exits(&bid.parent_block_root, layout);
             if exits.any(|request| {
-                view.validators.scheme().request_pubkey(BuilderExitRequestView::pubkey(request)) ==
-                    builder.pubkey &&
+                *BuilderExitRequestView::pubkey(request) == builder.pubkey &&
                     *BuilderExitRequestView::source_address(request) == builder.execution_address
             }) {
                 return Err(Feedback::Ignore);
