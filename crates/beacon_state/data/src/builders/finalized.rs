@@ -19,7 +19,7 @@ pub struct FinalizedBuilders {
     /// Its length is the builder count, so a racing reader's slice never
     /// covers slots its block has not filled.
     pub(super) builders: RetainedVec<Builder>,
-    scheme: KeyScheme,
+    pub(super) scheme: KeyScheme,
 }
 
 impl Default for FinalizedBuilders {

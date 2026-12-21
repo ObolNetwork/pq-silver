@@ -54,8 +54,8 @@ pub use state_read_view::StateReadView;
 pub use tree::*;
 pub use types::*;
 pub use validators::{
-    FinalizedValidators, ValSeed, ValidatorsDecodeError, ValidatorsGroup, ValidatorsId,
-    ValidatorsView, ValidatorsWriteView, validator_hash,
+    FinalizedValidators, IzarValidator, ValSeed, ValidatorsDecodeError, ValidatorsGroup,
+    ValidatorsId, ValidatorsView, ValidatorsWriteView, validator_hash,
 };
 pub use view::{
     BeaconStateOwner, BeaconStateReader, CheckpointChunk, CheckpointCursor, PinnedState,

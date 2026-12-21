@@ -429,7 +429,8 @@ impl BeaconState {
         // (records, record size, records per hashed leaf chunk)
         let (count, record, align) = match section {
             Section::Validators => {
-                (self.validators.finalized().validator_count(), VALIDATOR_SSZ, 1)
+                let validators = self.validators.finalized();
+                (validators.validator_count(), validators.ssz_record_size(), 1)
             }
             Section::Balances => (self.balances.finalized_len(), 8, 4),
             Section::PreviousParticipation => (self.previous_participation.finalized_len(), 1, 32),
@@ -680,7 +681,11 @@ impl BeaconState {
 
     #[cfg(test)]
     pub(crate) fn pubkeys_sidecar_len(&self) -> usize {
-        PUBKEYS_HEADER + self.validators.finalized().validator_count() * PUBKEY_SER
+        let validators = self.validators.finalized();
+        match validators.scheme() {
+            KeyScheme::Bls => PUBKEYS_HEADER + validators.validator_count() * PUBKEY_SER,
+            KeyScheme::Xmss => PUBKEYS_HEADER,
+        }
     }
 }
 
@@ -757,9 +762,9 @@ pub fn decode_checkpoint_pubkeys(bytes: &[u8]) -> Result<Vec<PublicKey>, Pubkeys
 #[cfg(test)]
 mod tests {
     use crate::{
-        BeaconState, EpochGroup, EpochStateFinalized, ForkName, PqRegistrationsGroup, SpecConfig,
-        ValSeed, decode_checkpoint_pubkeys,
-        encode::{PERSIST_CHUNK_BYTES, Section},
+        BeaconState, Builder, EpochGroup, EpochStateFinalized, ForkName, IzarValidator,
+        PqRegistrationsGroup, SpecConfig, ValSeed, decode_checkpoint_pubkeys,
+        encode::{PERSIST_CHUNK_BYTES, PUBKEYS_HEADER, Section},
     };
 
     /// `encode → decompose → encode` must be a byte-exact fixed point, and the
@@ -882,6 +887,33 @@ mod tests {
         let bs = state_at_fork(cfg.pq_fork_version, &cfg);
         assert_eq!(bs.finalized_fork(), ForkName::Pq);
         encode_round_trip(&bs, &cfg);
+    }
+
+    #[test]
+    fn upgraded_checkpoint_round_trips_without_bls_sidecar_keys() {
+        let cfg = SpecConfig::mainnet();
+        let mut state = state_at_fork(cfg.pq_fork_version, &cfg);
+        let mut fork = state.fresh_fork_writer();
+        fork.view.adopt_gloas();
+        fork.view.append_validator([1; 48], Default::default(), Default::default());
+        fork.view.builders.push(Builder::default());
+        fork.view.validators.upgrade_to_izar(
+            [IzarValidator {
+                pubkey: [2; 40],
+                vrf_root: [3; 40],
+                execution_address: [4; 20],
+                max_effective_balance: 99,
+            }]
+            .into_iter(),
+        );
+        fork.view.builders.upgrade_to_xmss([[5; 40]].into_iter());
+        let mut winner = fork.commit();
+        state.finalize(winner, [&mut winner]);
+        encode_round_trip(&state, &cfg);
+        let mut sidecar = Vec::new();
+        assert!(state.write_pubkeys_chunk(0, &mut sidecar).unwrap());
+        assert_eq!(sidecar.len(), PUBKEYS_HEADER);
+        assert_eq!(sidecar.len(), state.pubkeys_sidecar_len());
     }
 
     #[test]

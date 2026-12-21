@@ -2,8 +2,8 @@ use blst::min_pk::{PublicKey, SecretKey};
 use silver_ssz::ssz_view::{VRF_NODE_SIZE, XMSS_PUBKEY_SIZE};
 
 use super::{
-    FinalizedValidators, VALIDATOR_PQ_SSZ_SIZE, ValSeed, ValidatorsDecodeError, ValidatorsGroup,
-    ValidatorsWriteView, finalized::DECODE_CHUNK, validator_hash,
+    FinalizedValidators, IzarValidator, VALIDATOR_PQ_SSZ_SIZE, ValSeed, ValidatorsDecodeError,
+    ValidatorsGroup, ValidatorsWriteView, finalized::DECODE_CHUNK, validator_hash,
 };
 use crate::{
     B256, Withdrawals,
@@ -658,4 +658,106 @@ fn appended_xmss_validator_hashes_like_a_decoded_one() {
     );
     let mut fresh = decoded;
     assert_eq!(wv.hash_root(), fresh.roll_fresh().hash_root());
+}
+
+fn izar_record(i: u8) -> IzarValidator {
+    IzarValidator {
+        pubkey: [i; XMSS_PUBKEY_SIZE],
+        vrf_root: [i + 100; VRF_NODE_SIZE],
+        execution_address: [i; 20],
+        max_effective_balance: 123,
+    }
+}
+
+#[test]
+fn izar_replaces_only_the_upgraded_forks_identities() {
+    let mut group = ValidatorsGroup::new(
+        FinalizedValidators::with_validators(&[ValSeed { pubkey: pk(8), ..Default::default() }]),
+        HashFormat::Progressive,
+    );
+    let mut parent = group.roll_fresh();
+    parent.set_credentials(0, creds(7));
+    parent.append(pk(9), PublicKey::default(), creds(9));
+    let parent = parent.commit();
+    let sibling = group.roll_from(parent).commit();
+    let mut fork = group.roll_from(parent);
+    fork.set_effective_balance(0, 5);
+    fork.set_slashed(0, true);
+    fork.upgrade_to_izar([izar_record(1), izar_record(2)].into_iter());
+    fork.set_effective_balance(1, 5);
+    for i in 0..2 {
+        fork.set_activation_eligibility_epoch(i, 6);
+        fork.set_activation_epoch(i, 6);
+        fork.set_exit_epoch(i, 6);
+        fork.set_withdrawable_epoch(i, 6);
+    }
+    let upgraded = fork.commit();
+    let bls = group.view(sibling);
+    let izar = group.view(upgraded);
+    let key = xmss_pubkey_padded(&[1; XMSS_PUBKEY_SIZE]);
+    assert_eq!(bls.scheme(), KeyScheme::Bls);
+    assert_eq!(bls.find_by_pubkey(&pk(8)), Some(0));
+    assert_eq!(bls.find_by_pubkey(&key), None);
+    assert_eq!(izar.scheme(), KeyScheme::Xmss);
+    assert_eq!(izar.iter_max_effective_balances().collect::<Vec<_>>(), [123, 123]);
+    assert_eq!(izar.find_by_pubkey(&pk(8)), None);
+    assert_eq!(izar.find_by_pubkey(&pk(9)), None);
+    assert_eq!(izar.find_by_pubkey(&key), Some(0));
+    assert_eq!(izar.find_by_finalized_pubkey(&key), Some(0));
+    assert_eq!(izar.pubkey_decompressed(0), &PublicKey::default());
+    assert_eq!(izar.vrf_root(1), Some(&[102; VRF_NODE_SIZE]));
+    let ssz = [xmss_record(1, 5, 6), xmss_record(2, 5, 6)].concat();
+    let mut decoded = ValidatorsGroup::new(
+        FinalizedValidators::try_new_xmss(&ssz).unwrap(),
+        HashFormat::Progressive,
+    );
+    assert_eq!(group.hash_view(upgraded).hash_root(), decoded.roll_fresh().hash_root());
+
+    let mut child = group.roll_from(upgraded);
+    child.set_max_effective_balance(0, 999);
+    let appended = xmss_pubkey_padded(&[3; XMSS_PUBKEY_SIZE]);
+    child.append_xmss(appended, [103; VRF_NODE_SIZE], [0; 20], 101);
+    let child_root = child.hash_root();
+    let child = child.commit();
+    let live = group.finalize(parent, &[parent, upgraded, child]);
+    assert_eq!(group.finalized().scheme(), KeyScheme::Bls);
+    assert_eq!(group.view(live[1]).max_effective_balance(0), 123);
+    assert_eq!(group.view(live[2]).max_effective_balance(0), 999);
+    assert_eq!(group.view(live[2]).find_by_pubkey(&appended), Some(2));
+    let live = group.finalize(live[1], &live[1..]);
+    assert_eq!(group.finalized().scheme(), KeyScheme::Xmss);
+    assert_eq!(group.finalized().find_by_pubkey(&pk(8)), None);
+    assert_eq!(group.finalized().find_by_pubkey(&key), Some(0));
+    let mut encoded = Vec::new();
+    group.finalized().write_ssz_range(0, 2, &mut encoded).unwrap();
+    assert_eq!(encoded, ssz);
+    let child = group.view(live[1]);
+    assert_eq!(child.max_effective_balance(0), 999);
+    assert_eq!(child.execution_address(0), Some(&[1; 20]));
+    assert_eq!(child.execution_address(2), None);
+    assert_eq!(child.iter_max_effective_balances().collect::<Vec<_>>(), [999, 123, 101]);
+    assert_eq!(child.find_by_pubkey(&appended), Some(2));
+    assert_eq!(group.hash_view(live[1]).hash_root(), child_root);
+    let live = group.finalize(live[1], &live[1..]);
+    assert_eq!(group.view(live[0]).find_by_finalized_pubkey(&appended), Some(2));
+}
+
+#[test]
+fn izar_promotes_across_the_old_appended_tail_and_rebases_threshold_edits() {
+    let mut group = ValidatorsGroup::new(empty_validators(), HashFormat::Progressive);
+    let mut winner = group.roll_fresh();
+    winner.append(pk(8), PublicKey::default(), creds(8));
+    winner.upgrade_to_izar([izar_record(1)].into_iter());
+    winner.set_max_effective_balance(0, 555);
+    let key = xmss_pubkey_padded(&[2; XMSS_PUBKEY_SIZE]);
+    winner.append_xmss(key, [102; VRF_NODE_SIZE], [2; 20], 321);
+    let winner = winner.commit();
+    let mut child = group.roll_from(winner);
+    child.set_max_effective_balance(0, 123);
+    let child = child.commit();
+    let live = group.finalize(winner, &[winner, child]);
+    assert_eq!(group.view(live[0]).max_effective_balance(0), 555);
+    assert_eq!(group.view(live[1]).max_effective_balance(0), 123);
+    assert_eq!(group.view(live[1]).max_effective_balance(1), 321);
+    assert_eq!(group.finalized().find_by_pubkey(&key), Some(1));
 }
