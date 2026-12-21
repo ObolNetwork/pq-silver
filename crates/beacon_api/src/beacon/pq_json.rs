@@ -300,7 +300,7 @@ impl Number {
     }
 }
 
-// The ten request types and withdrawals have only fixed-size fields. Keep
+// The request types and withdrawals have only fixed-size fields. Keep
 // their field order in one place and write each decoded record immediately.
 macro_rules! fixed_list {
     ($name:ident { $($field:ident: $ty:ty),+ $(,)? }) => {

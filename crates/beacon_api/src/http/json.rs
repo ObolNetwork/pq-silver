@@ -1737,7 +1737,7 @@ mod tests {
         assert_eq!(payload["slot_number"], "9");
         assert_eq!(payload["base_fee_per_gas"], "0");
         assert_eq!(keys(payload).len(), 19);
-        assert_eq!(keys(&envelope["execution_requests"]).len(), 10);
+        assert_eq!(keys(&envelope["execution_requests"]).len(), 11);
         assert_eq!(envelope["beacon_block_root"], format!("0x{}", "03".repeat(32)));
         assert_eq!(data["kzg_proofs"].as_array().unwrap().len(), 128);
         assert_eq!(data["blobs"][0], format!("0x{}", "55".repeat(BYTES_PER_BLOB)));

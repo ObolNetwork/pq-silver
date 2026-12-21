@@ -81,7 +81,7 @@ fn orbit_requests() -> [Vec<u8>; 11] {
     lists
 }
 
-fn encode(lists: &[Vec<u8>; 11]) -> Vec<u8> {
+fn encode(lists: &[Vec<u8>]) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut offset = (4 * lists.len()) as u32;
     for list in lists {
@@ -200,4 +200,26 @@ fn first_pq_block_checks_the_heze_root_and_forbids_each_new_list() {
     }
     process(&mut fork, PARENT_HASH, root, &requests).unwrap();
     assert!(fork.view.slot.state().payload_available(PARENT_SLOT));
+}
+
+#[test]
+fn heze_registrations_are_carried_without_replaying_them_at_izar() {
+    let mut lists: [Vec<u8>; 11] = Default::default();
+    lists[5] = vec![5; ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE];
+    lists[6] = vec![6; ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE];
+    let pq = encode(&lists);
+    let heze = encode(&lists[..7]);
+    assert_eq!(&*RequestsLayout::Pq.to_layout(&heze), pq);
+    for fork_epoch in [0, 1] {
+        let mut state = state(fork_epoch);
+        let mut fork = state.fresh_fork_writer();
+        let root = if fork_epoch == 0 {
+            ExecutionRequestsPqView::hash_tree_root(&pq)
+        } else {
+            ExecutionRequestsPqView::compute_pre_fork_execution_requests_root(&pq)
+        };
+        process(&mut fork, PARENT_HASH, root, &pq).unwrap();
+        assert!(fork.view.pq_registrations.validators.reader().is_empty());
+        assert!(fork.view.pq_registrations.builders.reader().is_empty());
+    }
 }

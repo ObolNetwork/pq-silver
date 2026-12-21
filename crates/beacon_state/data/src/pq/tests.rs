@@ -15,17 +15,11 @@ fn node(hex: &str) -> VRFNode {
 }
 
 #[test]
-fn requests_name_xmss_keys_by_their_key_suffix() {
+fn only_xmss_registries_reject_legacy_request_keys() {
     let xmss = xmss_pubkey_padded(&[0x22; XMSS_PUBKEY_SIZE]);
     assert!(!KeyScheme::Xmss.is_legacy(&xmss));
     assert!(KeyScheme::Xmss.is_legacy(&legacy_key()));
     assert!(!KeyScheme::Bls.is_legacy(&legacy_key()), "a BLS registry has no legacy keys");
-
-    assert_eq!(
-        KeyScheme::Xmss.request_pubkey(&legacy_key()),
-        xmss_pubkey_padded(&[0x11; XMSS_PUBKEY_SIZE])
-    );
-    assert_eq!(KeyScheme::Bls.request_pubkey(&legacy_key()), legacy_key());
 }
 
 /// `keccak256(..) ‖ Bytes8()` from an independent Python Keccak.

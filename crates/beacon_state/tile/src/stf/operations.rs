@@ -261,7 +261,7 @@ fn process_withdrawal_request(
         return;
     }
 
-    let vi = match view.validators.find_by_pubkey(&scheme.request_pubkey(validator_pubkey)) {
+    let vi = match view.validators.find_by_pubkey(validator_pubkey) {
         Some(idx) => idx,
         None => return,
     };
@@ -344,14 +344,12 @@ fn process_consolidation_request(
     if scheme.is_legacy(source_pubkey) || scheme.is_legacy(target_pubkey) {
         return;
     }
-    let (source_key, target_key) =
-        (scheme.request_pubkey(source_pubkey), scheme.request_pubkey(target_pubkey));
 
     if source_pubkey == target_pubkey {
         if scheme == KeyScheme::Xmss {
             return;
         }
-        if let Some(src) = validators.find_by_pubkey(&source_key) {
+        if let Some(src) = validators.find_by_pubkey(source_pubkey) {
             let creds = *validators.credentials(src as usize);
             if creds.execution_address() == source_address &&
                 creds.has_eth1_credential() &&
@@ -374,11 +372,11 @@ fn process_consolidation_request(
         return;
     }
 
-    let source_idx = match validators.find_by_pubkey(&source_key) {
+    let source_idx = match validators.find_by_pubkey(source_pubkey) {
         Some(idx) => idx,
         None => return,
     };
-    let target_idx = match validators.find_by_pubkey(&target_key) {
+    let target_idx = match validators.find_by_pubkey(target_pubkey) {
         Some(idx) => idx,
         None => return,
     };

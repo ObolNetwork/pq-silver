@@ -206,8 +206,7 @@ pub fn process_builder_exit_request(
     if scheme.is_legacy(&pubkey) {
         return;
     }
-    let registry_pubkey = scheme.request_pubkey(&pubkey);
-    let Some(builder_index) = view.builders.reader().find_by_pubkey(&registry_pubkey) else {
+    let Some(builder_index) = view.builders.reader().find_by_pubkey(&pubkey) else {
         return;
     };
     let builder = *view.builders.reader().get(builder_index).unwrap();

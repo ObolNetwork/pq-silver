@@ -46,24 +46,21 @@ impl PayloadExecutionRequests {
 
 #[cfg(test)]
 mod tests {
-    use silver_common::ssz_view::VOLUNTARY_EXIT_REQUEST_SIZE;
+    use silver_common::ssz_view::SET_SWEEP_THRESHOLD_REQUEST_SIZE;
 
     use super::*;
 
-    /// One builder exit, then one voluntary exit where the layout has the list.
+    /// One builder exit, then one sweep threshold where the layout has the
+    /// list.
     fn one_builder_exit(layout: RequestsLayout, fill: u8) -> Vec<u8> {
-        let lists = match layout {
-            RequestsLayout::Gloas => 5,
-            RequestsLayout::Heze => 7,
-            RequestsLayout::Pq => 10,
-        };
-        let start = 4 * lists as u32;
-        let exits_end = start + BUILDER_EXIT_REQUEST_SIZE as u32;
-        let offsets = (0..lists).map(|list| if list <= 4 { start } else { exits_end });
-        let mut ssz: Vec<u8> = offsets.flat_map(u32::to_le_bytes).collect();
+        let mut ssz = layout.empty().to_vec();
+        let exits_end = (ssz.len() + BUILDER_EXIT_REQUEST_SIZE) as u32;
+        for offset in ssz[5 * 4..].as_chunks_mut::<4>().0 {
+            *offset = exits_end.to_le_bytes();
+        }
         ssz.extend_from_slice(&[fill; BUILDER_EXIT_REQUEST_SIZE]);
-        if lists == 10 {
-            ssz.extend_from_slice(&[!fill; VOLUNTARY_EXIT_REQUEST_SIZE]);
+        if layout == RequestsLayout::Pq {
+            ssz.extend_from_slice(&[!fill; SET_SWEEP_THRESHOLD_REQUEST_SIZE]);
         }
         ssz
     }

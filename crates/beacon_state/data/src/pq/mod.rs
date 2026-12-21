@@ -54,13 +54,6 @@ impl KeyScheme {
         }
     }
 
-    pub fn request_pubkey(self, pubkey: &BLSPubkey) -> BLSPubkey {
-        match self {
-            Self::Bls => *pubkey,
-            Self::Xmss => xmss_pubkey_padded(pubkey[XMSS_DEPOSIT_PREFIX_LEN..].try_into().unwrap()),
-        }
-    }
-
     #[inline]
     pub fn public_key(self, pubkey: &BLSPubkey) -> &[u8] {
         match self {
