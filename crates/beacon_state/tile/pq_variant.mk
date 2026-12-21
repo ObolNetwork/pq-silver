@@ -91,7 +91,7 @@ $(PQ_TESTS)/%/pq/.cases-$(PQ_COMMIT): $(PQ_READY) pq_variant.mk
 		$(PQ_SRC)/pq/fork_choice/test_payload_boost.py \
 		$(PQ_SRC)/phase0/fork_choice/test_ex_ante.py::test_ex_ante_vanilla \
 		$(PQ_FORK_CHOICE) $(PQ_BOOST_$*) \
-		$(PQ_SRC)/pq/sanity \
+		$(PQ_SRC)/pq/sanity $(PQ_SRC)/pq/fork $(PQ_SRC)/pq/transition \
 		$(PQ_SRC)/phase0/rewards $(PQ_SRC)/altair/rewards \
 		$(PQ_SRC)/phase0/sanity/test_slots.py::test_empty_epoch \
 		$(PQ_SRC)/phase0/sanity/test_blocks.py::test_attester_slashing \
@@ -114,8 +114,8 @@ pq-test: pq
 		if [ "$$preset" = minimal ]; then features=ef_tests,silver_preset/minimal; fi; \
 		cargo test --locked --features "$$features" --no-fail-fast \
 			--test ef_sanity_blocks --test ef_sanity_slots --test ef_epoch_processing \
-			--test ef_finality --test ef_operations --test ef_rewards --test ef_fork_choice \
-			--lib --test ef_gossip_validation --test ef_xmss -- --exact pq_xmss_verify \
+			--test ef_fork --test ef_transition --test ef_finality --test ef_operations --test ef_rewards --test ef_fork_choice \
+			--lib --test ef_gossip_validation --test ef_xmss -- --exact pq_xmss_verify izar_fork izar_transition \
 			pq_fork_choice_ex_ante pq_fork_choice_get_head pq_fork_choice_get_parent_payload_status \
 			pq_fork_choice_on_attestation pq_fork_choice_on_block pq_fork_choice_on_execution_payload_envelope \
 			pq_fork_choice_payload_boost pq_fork_choice_on_payload_attestation_message \

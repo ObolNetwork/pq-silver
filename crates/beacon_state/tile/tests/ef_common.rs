@@ -63,15 +63,15 @@ impl LoadedState {
     /// Roll a fork, apply a signed block (slot advance + STF), then commit
     /// the (possibly epoch/longtail-rolled) bundle and write it back so the
     /// next block / the post-state comparison sees it.
-    pub fn apply_block(&mut self, cfg: &SpecConfig, block_ssz: &[u8]) -> Result<(), String> {
+    pub fn apply_block(
+        &mut self,
+        cfg: &SpecConfig,
+        block_ssz: &[u8],
+    ) -> Result<(), silver_beacon_state::Error> {
         let mut fork = self.bs.fork_writer(self.state_id);
-        match stf::apply_signed_block_debug(cfg, &mut fork, block_ssz) {
-            Ok(()) => {
-                self.state_id = fork.commit();
-                Ok(())
-            }
-            Err(e) => Err(e.to_string()),
-        }
+        stf::apply_signed_block_debug(cfg, &mut fork, block_ssz)?;
+        self.state_id = fork.commit();
+        Ok(())
     }
 }
 
@@ -403,6 +403,9 @@ pub fn iter_test_cases(handler_path: &Path) -> Vec<(String, PathBuf)> {
     if let Ok(handler) = handler_path.strip_prefix(preset_tests_dir().join("pq")) {
         let minimal = silver_preset::PRESET_BASE == "minimal";
         let minimum = match handler.to_str().unwrap() {
+            "fork/fork" if minimal => 37,
+            "fork/fork" => 34,
+            "transition/core" => 8,
             "networking/gossip_beacon_attestation" => 5,
             "epoch_processing/attesting_set_update" => {
                 if minimal {
@@ -555,4 +558,48 @@ pub fn ef_tile(state: silver_beacon_state_data::BeaconState) -> BeaconStateTile 
         _ => {}
     }
     ef_tile_with_spec(state, spec)
+}
+
+/// Replay blocks with placeholder signatures from a `bls_setting: 2` case.
+/// The normal import path still checks RANDAO and the block's state root.
+pub fn apply_preverified_block(
+    cfg: &SpecConfig,
+    pre: &mut LoadedState,
+    layout: silver_common::SignedBlockLayout,
+    block: &[u8],
+    body: silver_beacon_state_data::BodyOffsets<'_>,
+) -> Result<(), silver_beacon_state::Error> {
+    use silver_beacon_state_data::{
+        BeaconBlockHeader, SLOTS_PER_EPOCH, hash_tree_root_block_header,
+    };
+    use silver_common::ssz_hash::HashedBody;
+    use stf::{BlockInput, BlockVotes, ShufflingRef, StfScratch};
+    let HashedBody { root: body_root, fork } = HashedBody::of(&body);
+    let header = BeaconBlockHeader {
+        slot: layout.slot(block),
+        proposer_index: layout.proposer_index(block),
+        parent_root: layout.parent_root(block),
+        state_root: layout.state_root(block),
+        body_root,
+    };
+    let mut writer = pre.bs.fork_writer(pre.state_id);
+    let mut scratch = StfScratch::new(0);
+    stf::process_slots(cfg, &mut writer, header.slot, &mut scratch);
+    let (mut current, mut previous) = (Vec::new(), Vec::new());
+    let shuffling = ShufflingRef::build(
+        &writer.read(),
+        header.slot / SLOTS_PER_EPOCH,
+        &mut current,
+        &mut previous,
+    );
+    let input = BlockInput {
+        header: &header,
+        block_root: hash_tree_root_block_header(&header),
+        body,
+        fork,
+        shuffling: &shuffling,
+    };
+    stf::apply_block(cfg, &mut writer, &input, &mut scratch, None, &mut BlockVotes::default())?;
+    pre.state_id = writer.commit();
+    Ok(())
 }

@@ -252,34 +252,8 @@ fn apply_unsigned_pq_fixture(
         ) => return Err(error.to_string()),
         Err(error) => panic!("unexpected failure in unsigned PQ fixture: {error}"),
     };
-    let HashedBody { root: body_root, fork } = HashedBody::of(&body);
-    let header = BeaconBlockHeader {
-        slot: layout.slot(block),
-        proposer_index: layout.proposer_index(block),
-        parent_root: layout.parent_root(block),
-        state_root: layout.state_root(block),
-        body_root,
-    };
-    let mut writer = pre.bs.fork_writer(pre.state_id);
-    let mut scratch = StfScratch::new(0);
-    stf::process_slots(cfg, &mut writer, header.slot, &mut scratch);
-    let (mut current, mut previous) = (Vec::new(), Vec::new());
-    let shuffling = ShufflingRef::build(
-        &writer.read(),
-        header.slot / SLOTS_PER_EPOCH,
-        &mut current,
-        &mut previous,
-    );
-    let input = BlockInput {
-        header: &header,
-        block_root: hash_tree_root_block_header(&header),
-        body,
-        fork,
-        shuffling: &shuffling,
-    };
-    stf::apply_block(cfg, &mut writer, &input, &mut scratch, None, &mut BlockVotes::default())
+    ef_common::apply_preverified_block(cfg, pre, layout, block, body)
         .expect("an unsigned PQ fixture within the stateless budgets must transition");
-    pre.state_id = writer.commit();
     Ok(())
 }
 
@@ -333,7 +307,7 @@ fn sanity_blocks_fork(fork: &str, cfg: SpecConfig) {
             let result = if unsigned {
                 apply_unsigned_pq_fixture(&cfg, &mut pre, &block_ssz)
             } else {
-                pre.apply_block(&cfg, &block_ssz)
+                pre.apply_block(&cfg, &block_ssz).map_err(|e| e.to_string())
             };
             if let Err(reason) = result {
                 if !expect_failure {

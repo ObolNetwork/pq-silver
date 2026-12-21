@@ -1,6 +1,8 @@
 #![cfg(feature = "ef_tests")]
 
 mod ef_common;
+#[path = "support/izar.rs"]
+mod izar;
 
 use ef_common::{compare_states, iter_test_cases, loader_for, preset_tests_dir};
 use silver_beacon_state::stf;
@@ -67,48 +69,28 @@ fn heze_fork() {
     fork_upgrade("gloas", "heze", stf::upgrade_to_heze);
 }
 
-/// The pyspec emits Heze -> Izar -> PQ as one vector. Orb activates the
-/// combined layout under Izar, so only the two version bytestrings differ.
 #[test]
 fn izar_fork() {
-    use silver_beacon_state_data::SpecConfig;
-
     let base = preset_tests_dir().join("pq/fork/fork");
-    if !base.exists() {
-        eprintln!("no Heze-to-PQ vectors at {}", base.display());
-        return;
-    }
+    let cases = iter_test_cases(&base);
     let mut failures = Vec::new();
-    for (name, dir) in iter_test_cases(&base) {
-        let mut cfg = SpecConfig::reference();
-        cfg.pq.core_size = ef_common::config_u64(&dir, "CORE_SIZE").unwrap_or(cfg.pq.core_size);
-        cfg.pq.orbit_size = ef_common::config_u64(&dir, "ORBIT_SIZE").unwrap_or(cfg.pq.orbit_size);
-        let mut pre = loader_for("heze")(&dir.join("pre.ssz_snappy"));
-        let bytes = ef_common::snappy_decode(&dir.join("post.ssz_snappy"));
-        let mut bs =
-            Box::new(silver_beacon_state_data::BeaconState::decompose_pq(&bytes, &cfg).unwrap());
-        bs.immutable.pq_fork_version = cfg.pq_fork_version;
-        let mut post = ef_common::LoadedState { state_id: bs.roll_fresh(), bs };
+    for (name, dir) in &cases {
+        let (cfg, mut pre) = izar::heze_pre(dir, 0);
         let mut fork = pre.bs.fork_writer(pre.state_id);
         let mut epoch = fork.epoch.roll_fresh();
         stf::upgrade_to_izar(&cfg, &mut fork.view, &mut epoch);
+        izar::composed_fork(&cfg, &mut epoch);
         fork.epoch_idx = Some(epoch.commit());
         pre.state_id = fork.commit();
 
-        let mut expected = post.bs.fork_writer(post.state_id);
-        let mut epoch = expected.epoch.roll_fresh();
-        let versions = &mut epoch.state_mut().fork;
-        assert_eq!(versions.previous_version, cfg.pq_fork_version);
-        versions.current_version = versions.previous_version;
-        versions.previous_version = cfg.heze_fork_version;
-        expected.epoch_idx = Some(epoch.commit());
-        post.state_id = expected.commit();
-        let diffs = compare_states(&name, &mut pre, &mut post);
+        let mut post = loader_for("pq")(&dir.join("post.ssz_snappy"));
+        let diffs = compare_states(name, &mut pre, &mut post);
         if !diffs.is_empty() {
             eprintln!("{name}: {}", diffs.join("\n"));
             failures.push(name);
         }
     }
+    eprintln!("Izar fork: {} cases, {} failed", cases.len(), failures.len());
     assert!(failures.is_empty(), "failed Izar upgrades: {failures:?}");
 }
 
