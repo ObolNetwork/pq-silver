@@ -445,8 +445,10 @@ pub(crate) mod tests {
         let seeds: Vec<_> =
             (0..PQ_ACTIVE).map(|_| ValSeed { activation_epoch: 0, ..ValSeed::default() }).collect();
         let mut state = BeaconState::for_test(epoch, &seeds, SLOT);
-        let mut record = XMSS_KEY.public_key().to_vec();
-        record.extend_from_slice(&[0; VRF_NODE_SIZE + 32]);
+        let mut record = vec![0];
+        record.extend_from_slice(&XMSS_KEY.public_key());
+        record.extend_from_slice(&[0; VRF_NODE_SIZE + 20]);
+        record.extend_from_slice(&32_000_000_000u64.to_le_bytes());
         record.extend_from_slice(&32_000_000_000u64.to_le_bytes());
         record.push(0);
         for epoch in [0, 0, u64::MAX, u64::MAX] {
