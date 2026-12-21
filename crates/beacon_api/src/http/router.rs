@@ -14,7 +14,7 @@ use crate::{
     submission::Submission,
     validator::{
         aggregate_attestation::AggregateRequest, execution_payload_envelope::EnvelopeRequest,
-        produce_block::ProduceBlockRequest,
+        produce_block::ProduceBlockRequest, sync_contribution::SyncCommitteeContributionRequest,
     },
 };
 
@@ -49,6 +49,7 @@ pub(crate) enum Outcome {
     Download(DownloadBody),
     AwaitingBlock(BlockRequest),
     AwaitingValidatorPqRegistrations(TCacheRead),
+    AwaitingContribution(SyncCommitteeContributionRequest),
     AwaitingAggregate(AggregateRequest),
     AwaitingProducedBlock(ProduceBlockRequest),
     AwaitingEnvelope(EnvelopeRequest),

@@ -21,12 +21,12 @@ use silver_common::{
         ExecutionPayloadView, IndexedAttestationPqView, IndexedAttestationView,
         PAYLOAD_ATTESTATION_DATA_SIZE, PROPOSER_SLASHING_PQ_SIZE, PayloadAttestationDataView,
         ProposerPreferencesView, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE,
-        SetSweepThresholdRequestView, SignedBeaconBlockPqView, SignedExecutionPayloadBidPqView,
-        SignedExecutionPayloadEnvelopePqView, SignedProposerPreferencesPqView,
-        SingleAttestationPqView, VRF_NODE_SIZE, ValidatorPqRegistrationRequestView,
-        ValidatorPreregistrationRequestView, VoluntaryExitRequestView, WITHDRAWAL_SIZE,
-        WithdrawalRequestView, WithdrawalView, XMSS_SIGNATURE_SIZE, XMSSSignature,
-        variable_list_items,
+        SYNC_COMMITTEE_CONTRIBUTION_SIZE, SetSweepThresholdRequestView, SignedBeaconBlockPqView,
+        SignedExecutionPayloadBidPqView, SignedExecutionPayloadEnvelopePqView,
+        SignedProposerPreferencesPqView, SingleAttestationPqView, SyncCommitteeContributionView,
+        VRF_NODE_SIZE, ValidatorPqRegistrationRequestView, ValidatorPreregistrationRequestView,
+        VoluntaryExitRequestView, WITHDRAWAL_SIZE, WithdrawalRequestView, WithdrawalView,
+        XMSS_SIGNATURE_SIZE, XMSSSignature, variable_list_items,
     },
 };
 
@@ -37,6 +37,7 @@ use crate::{
     validator::{
         attestation_data::AttestationData, attester_duties::AttesterDuty,
         produce_block::ProducedBlockMetadata, proposer_duties::ProposerDuties, ptc_duties::PtcDuty,
+        sync_duties::SyncDuty,
     },
 };
 
@@ -532,6 +533,24 @@ impl Json<'_> {
         self.hex(IndexedAttestationView::signature(ssz));
         self.end_object();
     }
+    pub(crate) fn sync_committee_contribution(
+        &mut self,
+        ssz: &[u8; SYNC_COMMITTEE_CONTRIBUTION_SIZE],
+    ) {
+        self.begin_object();
+        self.key("slot");
+        self.quoted_u64(SyncCommitteeContributionView::slot(ssz));
+        self.key("beacon_block_root");
+        self.hex(SyncCommitteeContributionView::beacon_block_root(ssz));
+        self.key("subcommittee_index");
+        self.quoted_u64(SyncCommitteeContributionView::subcommittee_index(ssz));
+        self.key("aggregation_bits");
+        self.hex(SyncCommitteeContributionView::aggregation_bits(ssz));
+        self.key("signature");
+        self.hex(SyncCommitteeContributionView::signature(ssz));
+        self.end_object();
+    }
+
     pub(crate) fn syncing(&mut self, syncing: &SyncingData) {
         self.begin_object();
         self.key("head_slot");
@@ -1266,6 +1285,25 @@ impl Json<'_> {
         self.key("blob_data_available");
         self.bool(PayloadAttestationDataView::blob_data_available(ssz));
         self.end_object();
+    }
+
+    pub(crate) fn sync_duties<'a>(
+        &mut self,
+        execution_optimistic: bool,
+        duties: impl Iterator<Item = SyncDuty<'a>>,
+    ) {
+        self.duties_envelope(None, execution_optimistic, |json| {
+            for duty in duties {
+                json.duty(&duty.pubkey, duty.validator_index, |json| {
+                    json.key("validator_sync_committee_indices");
+                    json.begin_array();
+                    for position in duty.positions() {
+                        json.quoted_u64(position);
+                    }
+                    json.end_array();
+                });
+            }
+        });
     }
 
     pub(crate) fn liveness(&mut self, entries: impl Iterator<Item = (u64, bool)>) {
