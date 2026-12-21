@@ -30,7 +30,7 @@ use silver_common::{
         PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_PREFERENCES_SIZE, PROPOSER_SLASHING_PQ_SIZE,
         PROPOSER_SLASHING_SIZE, PayloadAttestationDataView, PayloadAttestationMessageView,
         ProposerPreferencesView as Prefs, ProposerSlashingPqView, ProposerSlashingView,
-        SIGNED_BLS_CHANGE_SIZE, SIGNED_CONTRIBUTION_AND_PROOF_SIZE,
+        SIGNED_BLS_CHANGE_SIZE, SIGNED_CONTRIBUTION_AND_PROOF_SIZE, SIGNED_PQ_FIXED,
         SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SIGNED_PROPOSER_PREFERENCES_SIZE,
         SIGNED_VOLUNTARY_EXIT_SIZE, SINGLE_ATT_SIZE, SYNC_COMMITTEE_MSG_SIZE,
         SignedBlsToExecutionChangeView, SignedProposerPreferencesPqView,
@@ -919,7 +919,9 @@ impl BeaconStateTile {
         {
             return Feedback::AlreadySeen;
         }
-        let head = self.state.read_view(self.canonical_state_id());
+        let state = self
+            .signing_state(self.canonical_state_id(), SingleAttestationPqView::data(single).slot());
+        let head = self.state.read_view(state);
         if vi < head.validators.count() as u64 &&
             let Some(key) = head.validator_xmss_pubkey(vi as usize)
         {
@@ -1657,6 +1659,9 @@ impl BeaconStateTile {
         if self.spec.is_pq_at_slot(proposal_slot) != matches!(signed, SignedPreferences::Xmss(_)) {
             return Feedback::reject("preferences signature scheme does not match the slot's fork");
         }
+        if format == ForkName::Pq && !self.state.read_view(self.canonical_state_id()).is_pq() {
+            return Feedback::Ignore;
+        }
         let dependent_root = *Prefs::dependent_root(prefs);
 
         let seen = self.seen_proposer_preferences.contains(proposal_slot, &dependent_root);
@@ -1690,10 +1695,10 @@ impl BeaconStateTile {
 
         let at_lookahead =
             self.epoch_start_state(self.fork_choice.node(idx).state_id, lookahead_start);
+        let at_lookahead = self.signing_state(at_lookahead, proposal_slot);
         let view = self.state.read_view(at_lookahead);
         let validator_index = Prefs::validator_index(prefs);
-        let lookahead_idx = (proposal_slot - lookahead_start) as usize;
-        if view.epoch.proposer_at(lookahead_idx) != Some(validator_index) {
+        if lookahead_proposer(&view, proposal_slot) != Some(validator_index) {
             return Feedback::reject("proposer preferences wrong proposer");
         }
 
@@ -2496,7 +2501,8 @@ impl BeaconStateTile {
         else {
             return Feedback::Ignore;
         };
-        let rv = self.state.read_view(self.fork_choice.node(parent_idx).state_id);
+        let parent = self.signing_state(self.fork_choice.node(parent_idx).state_id, slot);
+        let rv = self.state.read_view(parent);
         let fork_version = self.spec.fork_version_at(slot / SLOTS_PER_EPOCH);
         let proposer = lookahead_proposer(&rv, slot);
         match stf::verify_envelope_signature(&rv, layout, ssz, fork_version, proposer) {
@@ -2901,7 +2907,7 @@ impl BeaconStateTile {
         ) {
             return Feedback::reject("attester slashing data does not conflict");
         }
-        let canon_id = self.canonical_state_id();
+        let canon_id = self.signing_state(self.canonical_state_id(), self.ticker.current_slot());
         let view = self.state.read_view(canon_id);
         if !view.is_pq() {
             return Feedback::Ignore;
@@ -3116,7 +3122,8 @@ impl BeaconStateTile {
         if self.seen_proposer_slashings.contains(proposer_index) {
             return Feedback::AlreadySeen;
         }
-        let view = self.state.read_view(self.canonical_state_id());
+        let state = self.signing_state(self.canonical_state_id(), self.ticker.current_slot());
+        let view = self.state.read_view(state);
         if proposer_index >= view.validators.count() {
             return Feedback::reject("proposer slashing index out of range");
         }
@@ -3199,6 +3206,12 @@ impl BeaconStateTile {
             BlockSource::Gossip
         };
         let feedback = match m.topic {
+            GossipTopic::BeaconBlock | GossipTopic::ExecutionPayload
+                if data.starts_with(&(SIGNED_PQ_FIXED as u32).to_le_bytes()) !=
+                    (m.domain.format() == ForkName::Pq) =>
+            {
+                Feedback::reject("signature scheme does not match the gossip digest")
+            }
             _ if m.domain.format() == ForkName::Pq && m.topic != GossipTopic::BeaconBlock => {
                 self.handle_pq_gossip(&m, &acquired, data, producers)
             }

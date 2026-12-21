@@ -529,8 +529,9 @@ impl BeaconStateTile {
         Some(block)
     }
 
-    pub(super) fn proposer_on_head(&self, slot: Slot) -> Option<u64> {
-        let head = self.state.read_view(self.last_applied);
+    pub(super) fn proposer_on_head(&mut self, slot: Slot) -> Option<u64> {
+        let state = self.signing_state(self.last_applied, slot);
+        let head = self.state.read_view(state);
         let head_epoch_start = head.slot.state().slot / SLOTS_PER_EPOCH * SLOTS_PER_EPOCH;
         let proposer = head.epoch.proposer_at(slot.checked_sub(head_epoch_start)? as usize);
         if proposer.is_none() {

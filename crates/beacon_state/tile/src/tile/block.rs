@@ -1069,6 +1069,8 @@ impl BeaconStateTile {
             return Err(PrecheckError::PastSlot { block_slot, parent_slot });
         }
 
+        let parent_state_id = self.signing_state(parent_state_id, block_slot);
+        let rv = self.state.read_view(parent_state_id);
         if let Some(expected) = lookahead_proposer(&rv, block_slot) &&
             proposer_index != expected
         {
@@ -1175,7 +1177,7 @@ impl BeaconStateTile {
     /// the registry, which is the same up to recent deposits. Its lookahead is
     /// not: a block on another branch has the seed of that branch, so a
     /// mismatch there would drop the very block that leads to the other head.
-    fn check_parking_proposer(&self, data: &[u8], mut err: PrecheckError) -> PrecheckError {
+    fn check_parking_proposer(&mut self, data: &[u8], mut err: PrecheckError) -> PrecheckError {
         let (PrecheckError::ParentMissing { block_root, ref mut scheduled, .. } |
         PrecheckError::UnverifiedParentPayload { block_root, ref mut scheduled, .. }) = err
         else {
@@ -1187,7 +1189,8 @@ impl BeaconStateTile {
             .fork_choice
             .find_node_idx(&parent_root)
             .map(|idx| self.fork_choice.node(idx).state_id);
-        let state_id = parent_state_id.unwrap_or(self.last_applied);
+        let state_id =
+            self.signing_state(parent_state_id.unwrap_or(self.last_applied), layout.slot(data));
         let rv = self.state.read_view(state_id);
 
         let block_slot = layout.slot(data);

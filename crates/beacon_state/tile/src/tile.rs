@@ -27,7 +27,8 @@ use silver_common::{
     ssz_view::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, MAX_ATTESTING_INDICES, SIGNED_PQ_FIXED,
         STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE, SignedBeaconBlockPqView,
-        SignedExecutionPayloadEnvelopePqView,
+        SignedBeaconBlockView, SignedExecutionPayloadEnvelopePqView,
+        SignedExecutionPayloadEnvelopeView,
     },
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
     typed,
@@ -312,7 +313,6 @@ pub struct BeaconStateTile {
 
     initial_status_emitted: bool,
     cached_fork_digest: Option<(Epoch, [u8; 4])>,
-    pq_rpc_digests: Vec<[u8; 4]>,
 
     stf_scratch: stf::StfScratch,
     /// Every BLS verification the tile runs, for blocks and for gossip alike.
@@ -384,14 +384,6 @@ impl BeaconStateTile {
             );
         }
         let (anchor, anchor_header) = Self::roll_anchor(&mut owner, expected_root);
-        let pq_rpc_digests = spec
-            .digest_transition_epochs()
-            .into_iter()
-            .filter(|epoch| spec.fork_at(*epoch) == silver_common::ForkName::Pq)
-            .map(|epoch| {
-                spec.fork_digest_at(epoch, &owner.state().immutable.genesis_validators_root)
-            })
-            .collect();
         let mut tile = Self {
             sync_target: SyncUpdate::default(),
             ticker,
@@ -440,7 +432,6 @@ impl BeaconStateTile {
             sent_fcu: None,
             initial_status_emitted: false,
             cached_fork_digest: None,
-            pq_rpc_digests,
             stf_scratch: stf::StfScratch::new(val_cap),
             sig_batch: bls::SigBatch::new(),
             pending_blocks: PendingBlocks::new(&syncing.pending),
@@ -924,6 +915,16 @@ impl BeaconStateTile {
         Self::process_slots_advance(&mut self.state, &self.spec, &mut self.stf_scratch, from, slot)
     }
 
+    // The upgrade replaces signing keys and redraws the proposer lookahead.
+    fn signing_state(&mut self, from: StateId, slot: Slot) -> StateId {
+        if self.spec.is_pq_at_slot(slot) && !self.spec.is_pq_at_slot(self.slot_state_at(from).slot)
+        {
+            self.epoch_start_state(from, self.spec.pq_fork_epoch * SLOTS_PER_EPOCH)
+        } else {
+            from
+        }
+    }
+
     /// `from` advanced to the first slot of `slot`'s epoch when `slot` is in a
     /// later one, else `from`.
     #[timed]
@@ -1105,7 +1106,7 @@ impl BeaconStateTile {
             if m.topic == GossipTopic::BeaconBlock &&
                 m.domain.format() == silver_common::ForkName::Pq
             {
-                self.handle_gossip(m.ssz, m, true, producers);
+                self.handle_gossip(m.ssz, m, false, producers);
                 return;
             }
             silver_log::trace!(
@@ -1246,6 +1247,14 @@ impl BeaconStateTile {
     /// restored here. Sync contributions pass pending aggregates: they share
     /// no state.
     fn on_gossip(&mut self, m: NewGossipMsg, producers: &mut Producers) {
+        if m.domain.format() != silver_common::ForkName::Pq &&
+            self.spec.is_pq_at_slot(self.ticker.current_slot()) &&
+            !matches!(m.topic, GossipTopic::BeaconBlock | GossipTopic::ExecutionPayload) &&
+            self.state.read_view(self.canonical_state_id()).is_pq()
+        {
+            Self::local_verdict(&m, Feedback::Ignore, producers);
+            return;
+        }
         match m.topic {
             GossipTopic::BeaconAttestation(_) |
             GossipTopic::SyncCommittee(_) |
@@ -1336,10 +1345,9 @@ impl BeaconStateTile {
         };
         // The context bytes are supplied by the peer. A different digest must
         // never steer a PQ block or envelope around its structural checks.
-        if (self.spec.pq_fork_epoch == 0 ||
-            self.pq_rpc_digests.contains(&digest) ||
+        if (self.spec.pq_fork_epoch != u64::MAX ||
             data.starts_with(&(SIGNED_PQ_FIXED as u32).to_le_bytes())) &&
-            !self.valid_pq_response(topic, digest, data)
+            !self.valid_rpc_response(topic, digest, data)
         {
             producers.produce(silver_common::PeerEvent::RpcMisbehaviour {
                 p2p_peer: stream_id.peer(),
@@ -1366,19 +1374,35 @@ impl BeaconStateTile {
         }
     }
 
-    fn valid_pq_response(&self, topic: GossipTopic, digest: [u8; 4], data: &[u8]) -> bool {
-        if topic.check_pq_signed_message(data).is_err() {
+    fn valid_rpc_response(&self, topic: GossipTopic, digest: [u8; 4], data: &[u8]) -> bool {
+        let pq = data.starts_with(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
+        if pq && topic.check_pq_signed_message(data).is_err() {
             return false;
         }
         let slot = match topic {
-            GossipTopic::BeaconBlock => SignedBeaconBlockPqView::slot(data),
+            GossipTopic::BeaconBlock if pq => SignedBeaconBlockPqView::slot(data),
+            GossipTopic::BeaconBlock if SignedBeaconBlockView::check_size(data) => {
+                SignedBeaconBlockView::slot(data)
+            }
             GossipTopic::ExecutionPayload => {
-                let message = SignedExecutionPayloadEnvelopePqView::message(data);
-                ExecutionPayloadView::slot_number(ExecutionPayloadEnvelopeView::payload(message))
+                let message = if pq {
+                    SignedExecutionPayloadEnvelopePqView::message(data)
+                } else if SignedExecutionPayloadEnvelopeView::check_canonical(data) {
+                    SignedExecutionPayloadEnvelopeView::message(data)
+                } else {
+                    return false;
+                };
+                let slot = ExecutionPayloadView::slot_number(
+                    ExecutionPayloadEnvelopeView::payload(message),
+                );
+                if !self.spec.fork_at_slot(slot).since_gloas() {
+                    return false;
+                }
+                slot
             }
             _ => return false,
         };
-        self.spec.is_pq_at_slot(slot) &&
+        pq == self.spec.is_pq_at_slot(slot) &&
             digest ==
                 self.spec.fork_digest_at(
                     slot / SLOTS_PER_EPOCH,
