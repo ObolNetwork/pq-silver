@@ -5,10 +5,10 @@ pub(crate) use silver_beacon_state_data::EFFECTIVE_BALANCE_INCREMENT;
 use silver_beacon_state_data::{
     self as common, BLSPubkey, Checkpoint, EPOCHS_PER_SLASHINGS_VECTOR, Epoch, EpochBalances,
     EpochView, EpochWriteView, Eth1WriteView, HistoricalSummary, LongtailWriteView,
-    MIN_SEED_LOOKAHEAD, PARTICIPATION_FLAGS, PARTICIPATION_WEIGHTS, PARTICIPATION_WEIGHTS_PQ,
-    PROPOSER_LOOKAHEAD_SIZE, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE,
-    SlotStateWriteView, SpecConfig, StateWriterView, SyncCommittees, TIMELY_TARGET_FLAG,
-    ValidatorsView, bls,
+    MAX_EFFECTIVE_BALANCE_IZAR, MIN_SEED_LOOKAHEAD, PARTICIPATION_FLAGS, PARTICIPATION_WEIGHTS,
+    PARTICIPATION_WEIGHTS_PQ, PROPOSER_LOOKAHEAD_SIZE, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT,
+    SYNC_COMMITTEE_SIZE, SlotStateWriteView, SpecConfig, StateWriterView, SyncCommittees,
+    TIMELY_TARGET_FLAG, ValidatorsView, bls,
     pq::{KeyScheme, deposit_vrf_root},
 };
 use silver_preset::EPOCHS_PER_ETH1_VOTING_PERIOD;
@@ -742,11 +742,13 @@ pub fn process_effective_balance_updates(
         let n = validators.count();
         let mut eff = validators.iter_effective_balances();
         let mut bal = view.balances.iter();
+        let mut limits = validators.iter_max_effective_balances();
         for i in 0..n {
+            let max_balance = limits.next().unwrap();
             let effective_balance = eff.next().unwrap();
             let b = bal.next().unwrap();
             let new = if b + hys_down < effective_balance || effective_balance + hys_up < b {
-                (b - b % EFFECTIVE_BALANCE_INCREMENT).min(validators.max_effective_balance(i))
+                (b - b % EFFECTIVE_BALANCE_INCREMENT).min(max_balance)
             } else {
                 effective_balance
             };
@@ -916,17 +918,27 @@ fn apply_pending_deposit(
                 blst::min_pk::PublicKey::from_bytes(&deposit.pubkey).unwrap_or_default();
             view.append_validator(deposit.pubkey, pk_decompressed, deposit.withdrawal_credentials)
         }
-        // A PQ deposit carries no signature to verify.
-        KeyScheme::Xmss => view.append_xmss_validator(
-            *registry_pubkey,
-            deposit_vrf_root(&deposit.pubkey, &deposit.signature),
-            *deposit.withdrawal_credentials.execution_address(),
-            deposit.withdrawal_credentials.max_effective_balance(),
-        ),
+        KeyScheme::Xmss => {
+            let credentials = deposit.withdrawal_credentials;
+            let increments = u16::from_le_bytes([credentials.0[1], credentials.0[2]]);
+            let threshold = u64::from(increments) * EFFECTIVE_BALANCE_INCREMENT;
+            let limit =
+                if (MIN_ACTIVATION_BALANCE..=MAX_EFFECTIVE_BALANCE_IZAR).contains(&threshold) {
+                    threshold
+                } else {
+                    MAX_EFFECTIVE_BALANCE_IZAR
+                };
+            view.append_xmss_validator(
+                *registry_pubkey,
+                deposit_vrf_root(&deposit.pubkey, &deposit.signature),
+                *credentials.execution_address(),
+                limit,
+            )
+        }
     };
     let initial_eff = min(
         deposit.amount - deposit.amount % EFFECTIVE_BALANCE_INCREMENT,
-        deposit.withdrawal_credentials.max_effective_balance(),
+        view.validators.reader().max_effective_balance(idx as usize),
     );
     view.validators.set_effective_balance(idx, initial_eff);
     view.balances.set(idx, deposit.amount);
@@ -1410,6 +1422,47 @@ mod tests {
         let sk = SecretKey::from_bytes(&sk_bytes).unwrap();
         let pk = sk.sk_to_pk().to_bytes();
         (sk, pk)
+    }
+
+    #[test]
+    fn izar_deposits_match_the_pyspec_registry() {
+        use silver_beacon_state_data::{BeaconState, pq::xmss_pubkey_padded};
+
+        let mut state = BeaconState::empty_pq_test(0);
+        let mut fork = state.fresh_fork_writer();
+        let view = &mut fork.view;
+        let cfg = SpecConfig::reference();
+        let increment = EFFECTIVE_BALANCE_INCREMENT;
+        let min = (MIN_ACTIVATION_BALANCE / increment) as u16;
+        let max = (MAX_EFFECTIVE_BALANCE_IZAR / increment) as u16;
+        for (i, requested) in [0, min - 1, min, 513, max, max + 1].into_iter().enumerate() {
+            let tag = i as u8 + 1;
+            let pubkey = xmss_pubkey_padded(&[tag; 40]);
+            let mut credentials = Withdrawals::eth1(&[tag; 20]);
+            credentials.0[1..3].copy_from_slice(&requested.to_le_bytes());
+            let deposit = PendingDeposit {
+                pubkey,
+                withdrawal_credentials: credentials,
+                amount: 600 * increment + 123,
+                signature: [9; 96],
+                slot: 0,
+            };
+            apply_pending_deposit(&cfg, view, &deposit, &pubkey, None, true);
+            let validators = view.validators.reader();
+            assert_eq!(validators.execution_address(i), Some(&[tag; 20]));
+            let limit = match requested {
+                n if n < min || n > max => MAX_EFFECTIVE_BALANCE_IZAR,
+                n => u64::from(n) * increment,
+            };
+            assert_eq!(validators.max_effective_balance(i), limit);
+            assert_eq!(validators.effective_balance(i), limit.min(600 * increment));
+            assert_eq!(view.balances.get(i), deposit.amount);
+        }
+        // Both Izar and PQ at 9954c20c produce this Validators root.
+        assert_eq!(
+            hex::encode(view.validators.hash_root()),
+            "54b0b7ebe59dc8a7cd0fd189468389ed66b11a6ed29b89fc7c210c67b3096188"
+        );
     }
 
     #[test]
