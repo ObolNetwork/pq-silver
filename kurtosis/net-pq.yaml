@@ -1,12 +1,81 @@
-# orb-devnet-0 network overlay for a compatible ethereum-package.
-# Merge into the organizer's participant and genesis inputs. See README.md.
-# An empty participant list prevents accidental use of default client images.
-participants: []
+# prepare.sh supplies a fresh test mnemonic and writes the runnable args file.
+participants:
+  - el_type: geth
+    el_image: geth:orb-devnet-1
+    cl_type: prysm
+    cl_image: ethpandaops/prysm-beacon-chain:orb-devnet-1
+    vc_type: prysm
+    vc_image: ethpandaops/prysm-validator:orb-devnet-1
+    use_separate_vc: true
+    supernode: true
+    validator_count: 75
+    vc_extra_mounts:
+      /orb: mnemonic
+    vc_extra_params:
+      - --enable-beacon-rest-api
+      - --pq-mnemonic-file=/orb/mnemonic
+      - --pq-accounts=0:74
+      - --xmss-leaves=0:1023
+      - --vrf-slots=0:1023
+  - el_type: geth
+    el_image: geth:orb-devnet-1
+    cl_type: silver
+    cl_image: silver:orb-devnet-1
+    vc_type: prysm
+    vc_image: ethpandaops/prysm-validator:orb-devnet-1
+    use_separate_vc: true
+    supernode: true
+    validator_count: 75
+    vc_extra_mounts:
+      /orb: mnemonic
+    vc_extra_params:
+      - --enable-beacon-rest-api
+      - --pq-mnemonic-file=/orb/mnemonic
+      - --pq-accounts=75:149
+      - --xmss-leaves=0:1023
+      - --vrf-slots=0:1023
+  - el_type: geth
+    el_image: geth:orb-devnet-1
+    cl_type: silver
+    cl_image: silver:orb-devnet-1
+    vc_type: prysm
+    vc_image: ethpandaops/prysm-validator:orb-devnet-1
+    use_separate_vc: true
+    supernode: true
+    validator_count: 75
+    vc_extra_mounts:
+      /orb: mnemonic
+    vc_extra_params:
+      - --enable-beacon-rest-api
+      - --pq-mnemonic-file=/orb/mnemonic
+      - --pq-accounts=150:224
+      - --xmss-leaves=0:1023
+      - --vrf-slots=0:1023
+
+extra_files:
+  mnemonic: "ORB_MNEMONIC"
+
 network_params:
   preset: mainnet
+  network_id: "3151908"
+  preregistered_validator_keys_mnemonic: "ORB_MNEMONIC"
   fulu_fork_epoch: 0
   gloas_fork_epoch: 0
-  heze_fork_epoch: 0
-  pq_fork_epoch: 0
-  attestation_subnet_count_pq: 1
+  heze_fork_epoch: 1
+  genesis_delay: 240
+  genesis_gaslimit: 200000000
+  shuffle_genesis_validators: false
   withdrawal_type: "0x02"
+  withdrawal_address: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+  prefunded_accounts: '{"0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266": {"balance": "10000ETH"}}'
+  validator_balance_tiers: "1000-2000:1,32-100:2"
+  validator_balance_tier_chunk: 25
+  attestation_subnet_count_pq: 1
+
+ethereum_genesis_generator_params:
+  image: ethereum-genesis-generator:orb-devnet-1
+  extra_env:
+    IZAR_FORK_VERSION: "0x09000000"
+    IZAR_FORK_EPOCH: "5"
+
+additional_services: []

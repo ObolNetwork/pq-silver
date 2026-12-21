@@ -27,7 +27,7 @@ Linux only. The host process joins the enclave over the Docker bridge.
 | `run-reth.sh` | Runs silver's own reth from the files in `el/`. |
 | `net-vc.yaml` | Fulu, two silver nodes, with a Lighthouse VC and a Prysm VC. |
 | `net-vc-gloas.yaml` | Silver with a Lighthouse VC, crossing Fulu to Gloas at epoch 4. |
-| `net-pq.yaml` | Network parameters for an organizer-supplied orb-devnet-0 package. |
+| `net-pq.yaml` | Template for the orb-devnet-1 transition. |
 | `check-orbit.py` | Verify the supplied Orbit genesis and compare beacon REST endpoints. |
 | `gloas-proposals.yaml` | Assertoor test for `net-vc-gloas.yaml`. |
 | `prepare-package.sh` | Downloads the pinned ethereum-package and adds the Assertoor test. Prints its path. |
@@ -37,7 +37,9 @@ Linux only. The host process joins the enclave over the Docker bridge.
 `prepare-package.sh` and `build-image.sh` write to `.cache/`.
 All of these are gitignored.
 
-## Orbit at genesis
+## Orbit
+
+### PQ genesis replay
 
 Generate the pinned PQ fixtures and replay them in Silver from the repository root.
 This uses Git, Python 3 with venv support, and uv 0.13.4 or newer. If uv is
@@ -80,65 +82,88 @@ To use a local genesis instead, set `SILVER_PQ_METADATA` to a directory with
 `config.yaml` and `genesis.ssz` for the selected preset. The replay uses
 synthetic keys in a temporary copy and sends no messages to the network.
 
-### Check a shared network
+### orb-devnet-1
 
-Merge the `network_params` in `net-pq.yaml` into a compatible ethereum-package
-configuration. Keep the organizer's three participants, CL/VC and EL images,
-network identifiers and genesis inputs. The overlay ships with no participants
-because those images are still undecided. The historical `net-pq-prysm.yaml`
-uses an incompatible protocol.
+This local smoke test starts 225 BLS validators on Gloas. Heze starts at epoch 1 and Izar activates Orbit at epoch 5.
+Each participant owns 75 accounts. One chunk of 25 gets 1,000–2,000 ETH each. Two chunks get 32–100 ETH each.
+This small network exercises the transition. It cannot fill the 7,168-validator core or test a full orbit.
 
-The network needs leanVM 0.24 keys and VRF roots registered at genesis.
-The devnet-0 EIP-8483 contracts at `ethereum/sys-asm@fa4dbd67` still expect
-the older key format. Do not submit new registrations after genesis.
-Supply 24,000 compounding validators in groups of 75. Each group contains
-one chunk of 25 at 1,000–2,000 ETH and two chunks of 25 at 32–100 ETH.
-The mainnet preset retains
-the 2,048 ETH cap and uses a 7,168-validator core and a 1,024-validator orbit.
-The organizer's genesis generator must encode this distribution and the
-initial duties in `genesis.ssz`.
+Use Kurtosis CLI and engine 1.22.2, Docker, Git, Go 1.26 with cgo, GNU sed and uv.
+Build Silver after the fork streams merge. Supply these local images before launching.
 
-Use one signing owner and a durable `--data-dir` for each validator key.
-On first boot, `silver-vc` can load a generator's `--xmss-cache-url` and its
-sibling files or generate pruned trees from `--key-ranges`. It verifies the
-XMSS and VRF caches against genesis before accepting signing requests.
-If a local validator's XMSS key also appears in the genesis builder registry,
-the affected signer refuses to start before it creates any leaf records.
-Allow time and memory for both caches at startup.
+- `geth:orb-devnet-1` must support Bogota and dequeue EIP-8483 requests at the addresses in the pinned generator.
+  The EL branch is undecided. Check the validator contract at `0x8874C93c00294137fc7f76089058d1cdf40A8483`
+  and the builder contract at `0xB02e5E352e1aBbD14eBB6968110CAc90270b8483`.
+- `ethpandaops/prysm-beacon-chain:orb-devnet-1` and `ethpandaops/prysm-validator:orb-devnet-1` should match Prysm `073dc4b`.
+  All three VCs use Prysm until Silver supports both signing schemes.
+  Keep the package's BLS wallets and give each VC the same account range for XMSS.
+  Prysm reserves leaf zero for registration.
 
-Use `--init-leaf-records` once for new keys. If any registration proofs were
-signed, also supply `--pq-registrations` with the complete JSON lines from
-`eth2-val-tools pq-registration`, including unsubmitted proofs. This file must
-cover every key in the signing process. Run unused keys separately if needed.
-On restart, reuse the same data directory and omit `--init-leaf-records`.
-Never recreate a lost counter or share keys with a builder.
-
-To measure signing on the host, point `TMPDIR` at a directory on the signer
-data volume and run the following command from the repository root.
-It signs three batches of 86 synthetic votes on four threads and includes
-the time to sync each leaf reservation. Key generation, signature verification
-and network delivery are outside the timed interval.
+From the repository root, prepare a new directory for every chain.
+The pinned generator includes the balance tiers, registration contracts and leanXMSS verifier from `ethereum/lean-xmss@627950c`.
+The package generates BLS wallets because its PQ mode requires PQ at genesis.
+The generator writes the Izar keys directly into the CL config.
 
 ```bash
-cargo test --locked -p silver_vc orbit_slot_signing_time -- --ignored --nocapture
+kurtosis/build-image.sh silver:orb-devnet-1
+work=$(kurtosis/orb-devnet-1/prepare.sh)
+enclave=orb-devnet-1
+kurtosis run --enclave "$enclave" "$work/ethereum-package" --args-file "$work/net.yaml" --image-download missing
 ```
 
-After `make pq`, point `NETWORK_DIR` at the actual `config.yaml` and
-`genesis.ssz` directory. The first command below checks the files offline.
-The second also checks that running nodes agree on the genesis block,
-head and finalized checkpoint. Use beacon REST base URLs without the
-`/eth/v1` path.
+Use only isolated test networks. The args file contains a fresh mnemonic and the withdrawal account is public.
+Never reuse the directory for another genesis. Preserve signing records on restart.
+Keep `registrations.jsonl` even for proofs that were never submitted. Silver needs it with `--pq-registrations` when initializing leaf records.
+Regenerate the 0.25 keys and metadata for a new network. Never delete leaf records to migrate a signer.
+
+Start registration as soon as the first Prysm and Geth APIs are ready.
+Use a second terminal if the package is still starting. Set `work` and `enclave` there too.
 
 ```bash
-spec=crates/beacon_state/tile/target/consensus-specs-eda0e51e7ff0411b57e2947a285225c4f5ad059a
-"$spec/.venv/bin/python" kurtosis/check-orbit.py "$NETWORK_DIR"
-"$spec/.venv/bin/python" kurtosis/check-orbit.py "$NETWORK_DIR" \
-  "$SILVER_URL" "$PEER1_URL" "$PEER2_URL" --minimum-epoch 2
+endpoint() {
+  local url
+  url=$(kurtosis port print "$enclave" "$1" "$2") || return
+  [[ "$url" == http* ]] || url="http://$url"
+  printf '%s\n' "$url"
+}
+prysm=$(endpoint cl-1-prysm-geth http)
+el=$(endpoint el-1-geth-prysm rpc)
+uv run --no-project --with eth-account==0.13.7 python kurtosis/orb-devnet-1/register.py \
+  "$work/registrations.jsonl" "$el" "$prysm"
 ```
 
-Run the comparison again with a later minimum epoch to check progress,
-including after a node catches up. The check takes a snapshot. If a block
-arrives between queries, repeat it once all nodes have processed that block.
+The script checks the chain, deployed code and BLS keys before sending.
+It waits for genesis, then submits 224 registrations with a 4,096 ETH sweep threshold and consolidates account 224 into account 0.
+Heze dequeues requests from epoch 1. The script checks receipts and the self-registrations before slot 96.
+The API excludes consolidations, so check the full Heze state too.
+The upgrade drops records newer than the finalized checkpoint. Inclusion before epoch 3 leaves time for finalization by epoch 5.
+
+After slot 96 and before epoch 5, capture the Heze state. Use the spec environment built by `make pq`.
+The downloaded directory must contain `config.yaml` and `genesis.ssz`.
+
+```bash
+kurtosis files download "$enclave" el_cl_genesis_data "$work/genesis"
+network=$(dirname "$(find "$work/genesis" -name genesis.ssz -print -quit)")
+curl -fsS -H 'Accept: application/octet-stream' "$prysm/eth/v2/debug/beacon/states/head" -o "$work/heze.ssz"
+spec=crates/beacon_state/tile/target/consensus-specs-9954c20cef5b2e7978788f819f6b6e1db1d53a33
+"$spec/.venv/bin/python" kurtosis/check-orbit.py "$network" --heze-state "$work/heze.ssz"
+```
+
+To check the deployed bytecode offline, run one registration and one consolidation against the EL genesis in Py-EVM.
+Both calls must emit the expected Heze record.
+
+```bash
+uv run --no-project --with eth-tester==0.14.0b1 --with py-evm==0.12.1b1 \
+  python kurtosis/orb-devnet-1/check-contracts.py "$network/genesis.json" "$work/registrations.jsonl"
+```
+
+Once epoch 7 finalizes, compare genesis, head, finalized checkpoint and state roots at epochs 3, 5 and 6.
+Repeat if a new head arrived during the snapshot. Check that telemetry changes from `cl-attestation` to `orbit` at epoch 5.
+
+```bash
+"$spec/.venv/bin/python" kurtosis/check-orbit.py "$network" "$prysm" \
+  "$(endpoint cl-2-silver-geth http)" "$(endpoint cl-3-silver-geth http)" --minimum-epoch 7
+```
 
 ## Host process
 
