@@ -399,3 +399,181 @@ fn partial_consolidation_does_not_increase_the_sources_effective_balance() {
     assert_eq!(upgrade.validators[1].balance, 48 * ETH);
     assert_eq!(upgrade.validators[1].effective_balance, MIN_ACTIVATION_BALANCE);
 }
+
+#[test]
+fn izar_survives_finalization_and_checkpoint_reload() {
+    use crate::ssz_hash::hash_tree_root_state;
+    let mut cfg = SpecConfig::reference();
+    cfg.gloas_fork_epoch = 0;
+    cfg.heze_fork_epoch = 1;
+    cfg.pq_fork_epoch = CURRENT;
+    let mut state = heze(SLOTS_PER_EPOCH as usize + 1);
+    state.immutable.pq_fork_epoch = CURRENT;
+    let mut fork = state.fresh_fork_writer();
+    // The synthetic base leaves the historical summaries root uninitialized.
+    let mut longtail = fork.longtail.roll_fresh();
+    longtail.push_historical_summary(Default::default());
+    fork.longtail_idx = Some(longtail.commit());
+    fork.view.adopt_gloas();
+    for i in 1..=SLOTS_PER_EPOCH {
+        register(&mut fork.view, i, 64);
+    }
+    fork.view
+        .pending
+        .consolidations
+        .push(PendingConsolidation { source_index: 0, target_index: 1 });
+    fork.view.pending.deposits.push(deposit([2; 48]));
+    let mut epoch = fork.epoch.roll_fresh();
+    upgrade_to_izar(&cfg, &mut fork.view, &mut epoch);
+    fork.epoch_idx = Some(epoch.commit());
+    assert_eq!(fork.epoch_view().ptc_window().committee_size(), PTC_SIZE_PQ);
+    assert_eq!(fork.view.validators.exit_epoch(0), CURRENT);
+    assert_eq!(fork.view.validators.effective_balance(1), 64 * ETH);
+    assert_eq!(fork.view.balances.get(0), 0);
+    assert_eq!(fork.view.pending.consolidations.reader().len(), 0);
+    assert_eq!(fork.view.pending.deposits.reader().get(0).pubkey, xmss_pubkey_padded(&[11; 40]));
+    let root = hash_tree_root_state(&fork.read());
+    let mut sid = fork.commit();
+    state.finalize(sid, [&mut sid]);
+    assert_eq!(hash_tree_root_state(&state.fresh_fork_writer().read()), root);
+    let mut bytes = Vec::new();
+    state.encode_ssz(&mut bytes).unwrap();
+    let mut decoded = BeaconState::decompose(&bytes, &cfg, None).unwrap();
+    assert_eq!(hash_tree_root_state(&decoded.fresh_fork_writer().read()), root);
+}
+
+#[test]
+fn simultaneous_activations_apply_heze_before_izar() {
+    let mut cfg = SpecConfig::reference();
+    cfg.gloas_fork_epoch = 0;
+    cfg.heze_fork_epoch = CURRENT;
+    cfg.pq_fork_epoch = CURRENT;
+    let mut state = heze(1);
+    state.immutable.pq_fork_epoch = CURRENT;
+    let mut fork = state.fresh_fork_writer();
+    fork.view.adopt_gloas();
+    fork.view.slot.state_mut().eth1_deposit_index = 123;
+    let mut epoch = fork.epoch.roll_fresh();
+    epoch.state_mut().fork.current_version = cfg.gloas_fork_version;
+    crate::stf::block::maybe_upgrade_fork(
+        &cfg,
+        &mut fork.view,
+        &mut epoch,
+        &mut Default::default(),
+    );
+    assert_eq!(fork.view.slot.state().eth1_deposit_index, 0);
+    assert_eq!(epoch.reader().fork().previous_version, cfg.heze_fork_version);
+    assert_eq!(epoch.reader().fork().current_version, cfg.pq_fork_version);
+}
+
+#[cfg(feature = "ef_tests")]
+#[test]
+fn first_signed_izar_block_on_a_heze_parent() {
+    use silver_beacon_state_data::{
+        BUILDER_INDEX_SELF_BUILD, BeaconBlockHeader, BodyFork, BodyOffsets, ExecutionPayloadBid,
+        bls, hash_tree_root_block_header, pq_variant::test_signing::SecretKey,
+    };
+    use silver_common::ssz_hash::HashedBody;
+    use silver_ssz::{
+        block_body::BeaconBlockBodyPq,
+        ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ,
+        ssz_view::{BEACON_BLOCK_FIXED, SIGNED_PQ_FIXED, VRF_PROOF_SIZE, XMSS_SIGNATURE_SIZE},
+    };
+
+    use crate::stf;
+
+    let cfg = SpecConfig {
+        gloas_fork_epoch: 0,
+        heze_fork_epoch: 1,
+        pq_fork_epoch: CURRENT,
+        ..SpecConfig::reference()
+    };
+    let slot = CURRENT * SLOTS_PER_EPOCH;
+    // SHAKE256-40 root of the all-zero proof for the first slot of epoch five.
+    let vrf = hex::decode(match slot {
+        160 => "34b5e4b40025f6debf698d2e91e5535b17a3af8c7dcdca3e43f742a491b613d825e7cf2ca231b364",
+        40 => "72f2e49823f0d6440d7ef90923e13fdc81ae0352175e7925b2e65dcc6bc6c18dc49da1bce90d7cc1",
+        _ => unreachable!(),
+    })
+    .unwrap();
+    let mut state = heze(SLOTS_PER_EPOCH as usize + 1);
+    state.immutable.pq_fork_epoch = CURRENT;
+    let mut parent = state.fresh_fork_writer();
+    parent.view.adopt_gloas();
+    let head = parent.view.slot.state_mut();
+    head.slot = slot - 1;
+    head.latest_block_header.slot = slot - 1;
+    head.latest_block_header.state_root = [1; 32];
+    head.latest_execution_payload_bid.slot = slot - 1;
+    head.latest_execution_payload_bid.block_hash = [1; 32];
+    let parent_root = hash_tree_root_block_header(&head.latest_block_header);
+    let keys: Vec<_> = (1..=SLOTS_PER_EPOCH).map(|i| SecretKey::new(&[i as u8; 32])).collect();
+    for (i, key) in keys.iter().enumerate() {
+        let mut data = [0; 80];
+        data[..40].copy_from_slice(&key.public_key());
+        data[40..].copy_from_slice(&vrf);
+        parent.view.pq_registrations.validators.register(ValidatorPqRegistration::own(
+            i as u64 + 1,
+            data,
+            64,
+            FINALIZED,
+        ));
+    }
+    let parent_id = parent.commit();
+    let mut next = state.fork_writer(parent_id);
+    let mut scratch = stf::StfScratch::new(0);
+    stf::process_slots(&cfg, &mut next, slot, &mut scratch);
+    let proposer_index = next.epoch_view().proposer_at(0).unwrap();
+    assert_ne!(proposer_index, 0, "the Heze lookahead must be replaced");
+    let mut bid = Vec::new();
+    ExecutionPayloadBid {
+        slot,
+        parent_block_root: parent_root,
+        block_hash: [2; 32],
+        prev_randao: next.view.randao_mixes.at_epoch(CURRENT),
+        builder_index: BUILDER_INDEX_SELF_BUILD,
+        ..Default::default()
+    }
+    .write_signed_ssz(&[0; XMSS_SIGNATURE_SIZE], &mut bid);
+    let body = BeaconBlockBodyPq {
+        randao_reveal: &[0; VRF_PROOF_SIZE],
+        graffiti: &[0; 32],
+        proposer_slashings: &[],
+        attester_slashings: &[],
+        attestations: &[],
+        signed_execution_payload_bid: &bid,
+        parent_execution_requests: &EMPTY_EXECUTION_REQUESTS_PQ,
+        tail: &[],
+    };
+    let mut bytes = vec![0; body.ssz_len()];
+    body.encode(&mut bytes);
+    let body = BodyOffsets::new(&bytes, BodyFork::Pq).unwrap();
+    let HashedBody { root: body_root, fork } = HashedBody::of(&body);
+    let mut header =
+        BeaconBlockHeader { slot, proposer_index, parent_root, body_root, ..Default::default() };
+    let (mut curr, mut prev) = (Vec::new(), Vec::new());
+    let shuffling = stf::ShufflingRef::build(&next.read(), CURRENT, &mut curr, &mut prev);
+    let input =
+        stf::BlockInput { header: &header, block_root: [0; 32], body, fork, shuffling: &shuffling };
+    header.state_root = stf::post_state_root_unchecked(
+        &cfg,
+        &mut next,
+        &input,
+        &mut scratch,
+        &mut Default::default(),
+    )
+    .unwrap();
+    let domain = bls::compute_domain(bls::DOMAIN_BEACON_PROPOSER, cfg.pq_fork_version, &[0; 32]);
+    let signing_root = bls::compute_signing_root(&hash_tree_root_block_header(&header), &domain);
+    let mut signed = (SIGNED_PQ_FIXED as u32).to_le_bytes().to_vec();
+    signed.extend_from_slice(&keys[proposer_index as usize - 1].sign(&signing_root, 1));
+    signed.extend_from_slice(&slot.to_le_bytes());
+    signed.extend_from_slice(&proposer_index.to_le_bytes());
+    signed.extend_from_slice(&parent_root);
+    signed.extend_from_slice(&header.state_root);
+    signed.extend_from_slice(&(BEACON_BLOCK_FIXED as u32).to_le_bytes());
+    signed.extend_from_slice(&bytes);
+    let mut imported = state.fork_writer(parent_id);
+    stf::apply_signed_block_debug(&cfg, &mut imported, &signed).unwrap();
+    assert_eq!(imported.epoch_view().fork().current_version, cfg.pq_fork_version);
+}

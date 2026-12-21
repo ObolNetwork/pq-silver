@@ -538,6 +538,14 @@ mod tests {
         spec.pq.core_size = 2;
         spec.pq.orbit_size = 1;
         seed_tile(&mut tile, 4, SLOTS_PER_EPOCH - 1);
+        let mut fork = tile.state.apply_block_view(tile.last_applied);
+        for i in 0..4 {
+            fork.view.pq_registrations.validators.register(
+                silver_beacon_state_data::ValidatorPqRegistration::own(i, [i as u8 + 1; 80], 32, 0),
+            );
+        }
+        tile.last_applied = fork.commit();
+        tile.fork_choice.nodes[0].state_id = tile.last_applied;
         let cp = tile.fork_choice.justified_checkpoint;
         let anchor = tile.fork_choice.node(0).state_id;
         tile.refresh_justified_balances();

@@ -38,14 +38,14 @@ mod tests {
         std::fs::write(&genesis, [1; 40]).unwrap();
         std::fs::write(
             dir.path().join("config.yaml"),
-            format!("PRESET_BASE: {PRESET_BASE}\nGENESIS_FORK_VERSION: 0x00000000\nIZAR_FORK_EPOCH: 0\nCORE_SIZE: 256\nORBIT_SIZE: 32\n"),
+            format!("PRESET_BASE: {PRESET_BASE}\nGENESIS_FORK_VERSION: 0x10000038\nIZAR_FORK_EPOCH: 5\nCORE_SIZE: 256\nORBIT_SIZE: 32\n"),
         )
         .unwrap();
         let mut chain = ChainConfig::new(&network, &ChainOverrides::default(), None).unwrap();
         assert_eq!(chain.boot, BootSource::Genesis(genesis));
         assert_eq!(chain.genesis_validators_root, [1; 32]);
         assert_eq!((chain.spec.pq.core_size, chain.spec.pq.orbit_size), (256, 32));
-        assert!(chain.require_pq_from_genesis().is_ok());
+        assert_eq!(chain.spec.pq_fork_epoch, 5);
         assert!(chain.require_orbit_config().is_ok());
         for (core, orbit, valid) in
             [(0, 1, false), (16384, 0, true), (16384, 1, false), (1, u64::MAX, false)]
