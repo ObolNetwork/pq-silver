@@ -5,7 +5,7 @@ use silver_common::Error;
 use silver_config::{BootSource, Network};
 
 use crate::{
-    config::{Config, DutyTelemetry, ProposalConfig, SignerConfig},
+    config::{Config, DutyTelemetry, Identity, ProposalConfig, SignerConfig},
     keys::HARDENED_OFFSET,
 };
 
@@ -50,6 +50,13 @@ pub struct Args {
     /// The mnemonic's accounts to sign for, `START..END`, END excluded.
     #[arg(long, requires = "mnemonic_file", value_parser = parse_accounts)]
     accounts: Option<Range<u32>>,
+    /// Trusted JSON array of validator_index, bls_pubkey, xmss_pubkey, vrf_root
+    /// and keystore path.
+    #[arg(long, requires = "bls_secrets_dir")]
+    validator_map: Option<PathBuf>,
+    /// EIP-2335 passwords named by BLS public key.
+    #[arg(long, requires = "validator_map")]
+    bls_secrets_dir: Option<PathBuf>,
     /// Holds each key's leaf record and expanded-key cache.
     #[arg(long)]
     data_dir: PathBuf,
@@ -63,12 +70,12 @@ pub struct Args {
     /// the highest leaf_index for each xmss_pubkey.
     #[arg(long)]
     pq_registrations: Option<PathBuf>,
-    /// Build missing pruned keys locally from this eth2-val-tools 0.24
+    /// Build missing pruned keys locally from this eth2-val-tools 0.25
     /// parameters .json file. Full trees require precomputed caches.
     #[arg(long, conflicts_with_all = ["xmss_cache_url", "vrf_state_url"])]
     key_ranges: Option<PathBuf>,
-    /// eth2-val-tools 0.24 .xmss file (URL or path). The matching .json,
-    /// .bin and .vrf files share its stem. The network's genesis.ssz
+    /// eth2-val-tools 0.25 .xmss file (URL or path). The matching .json,
+    /// .bin and .vrf files share its stem. The validator map or PQ genesis.ssz
     /// authenticates both keys. Omit for a restart from local caches.
     #[arg(long)]
     xmss_cache_url: Option<String>,
@@ -104,6 +111,18 @@ impl Args {
             gas_limit: self.gas_limit,
         });
         let spec = self.network.spec()?;
+        let identities = match (&self.validator_map, spec.pq_fork_epoch) {
+            (None, 0) => Default::default(),
+            (Some(_), 0) => {
+                return Err(Error::ConfigError("PQ genesis uses the genesis registry".into()))
+            }
+            (Some(path), _) => Identity::read(path)?,
+            _ => {
+                return Err(Error::ConfigError(
+                    "a live fork needs --validator-map and --bls-secrets-dir".into(),
+                ))
+            }
+        };
         let telemetry = if self.telemetry_events.is_some() {
             let genesis = self.network.devnet_genesis()?.ok_or_else(|| {
                 Error::ConfigError("Orbit duties require a PQ devnet genesis".into())
@@ -122,6 +141,9 @@ impl Args {
             genesis_validators_root: self.network.genesis_validators_root()?,
             beacon_node: self.beacon_node,
             signer: SignerConfig {
+                identities,
+                bls_secrets_dir: self.bls_secrets_dir,
+                pq_fork_epoch: spec.pq_fork_epoch,
                 keys_dir: self.keys_dir,
                 keystores_dir: self.keystores_dir,
                 secrets_dir: self.secrets_dir,
@@ -187,14 +209,10 @@ mod tests {
         ["silver-vc", "--beacon-node=http://bn:5052", "--keys-dir=/keys", "--data-dir=/data"];
 
     fn configured(mut args: Args) -> Config {
-        if PRESET_BASE == "mainnet" {
-            return args.config().unwrap();
-        }
-        // Public networks require the mainnet preset.
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("config.yaml"),
-            "CONFIG_NAME: minimal\nPRESET_BASE: minimal\nIZAR_FORK_EPOCH: 0\nDEPOSIT_CHAIN_ID: 1\n",
+            format!("CONFIG_NAME: {PRESET_BASE}\nPRESET_BASE: {PRESET_BASE}\nIZAR_FORK_EPOCH: 0\nDEPOSIT_CHAIN_ID: 1\n"),
         )
         .unwrap();
         fs::write(dir.path().join("genesis.ssz"), [0u8; 40]).unwrap();

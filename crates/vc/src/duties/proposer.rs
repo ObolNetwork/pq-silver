@@ -3,12 +3,14 @@ use silver_beacon_state_data::{
     bls::{DOMAIN_BEACON_PROPOSER, DOMAIN_PROPOSER_PREFERENCES},
 };
 use silver_common::{
-    ssz_hash::hash_beacon_block_header_bytes,
+    ForkName,
+    body_offsets::BodyFork,
+    ssz_hash::{hash_beacon_block_header_bytes, hash_tree_root_body},
+    ssz_hash_gloas::{ExecutionRequestsView, RequestsLayout},
     ssz_hash_pq::ExecutionRequestsPqView,
     ssz_view::{
-        BEACON_BLOCK_HEADER_SIZE, BeaconBlockBodyPqView, BeaconBlockHeaderView,
-        ExecutionPayloadEnvelopeView, ExecutionPayloadView, PROPOSER_PREFERENCES_SIZE,
-        ProposerPreferencesView, XMSSSignature,
+        BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView, ExecutionPayloadEnvelopeView,
+        ExecutionPayloadView, PROPOSER_PREFERENCES_SIZE, ProposerPreferencesView,
     },
     vc_spine::{ProposalOutcome, ProposalStage, SignPurpose},
 };
@@ -53,18 +55,26 @@ impl Produced {
     }
 
     /// The block's header, once the block and any envelope are well-formed.
-    fn header(&self) -> Result<[u8; BEACON_BLOCK_HEADER_SIZE], &'static str> {
+    fn header(&self, fork: BodyFork) -> Result<[u8; BEACON_BLOCK_HEADER_SIZE], &'static str> {
         if let Some(contents) = self.contents() {
             let envelope = contents?.envelope;
-            let envelope_ok = ExecutionPayloadEnvelopeView::check_size(envelope) &&
-                ExecutionPayloadView::check_canonical_gloas(
+            if !ExecutionPayloadEnvelopeView::check_size(envelope) ||
+                !ExecutionPayloadView::check_canonical_gloas(
                     ExecutionPayloadEnvelopeView::payload(envelope),
-                ) &&
-                ExecutionRequestsPqView::check_canonical(
-                    ExecutionPayloadEnvelopeView::execution_requests(envelope),
-                );
-            if !envelope_ok {
+                )
+            {
                 return Err("envelope malformed");
+            }
+            let requests = ExecutionPayloadEnvelopeView::execution_requests(envelope);
+            let valid = if fork == BodyFork::Pq {
+                ExecutionRequestsPqView::check_canonical(requests)
+            } else {
+                RequestsLayout::of(requests) ==
+                    Some(RequestsLayout::for_fork(fork == BodyFork::Heze)) &&
+                    ExecutionRequestsView::check_canonical(requests)
+            };
+            if !valid {
+                return Err("execution requests do not match the proposal fork");
             }
         }
         let block = self.block();
@@ -74,13 +84,12 @@ impl Produced {
             return Err("block body offset is not canonical");
         }
         let body = &block[BEACON_BLOCK_FIXED..];
-        if !BeaconBlockBodyPqView::check_canonical(body) {
+        if !fork.check_canonical(body) {
             return Err("block body malformed");
         }
         let mut header = [0; BEACON_BLOCK_HEADER_SIZE];
         header[..HEADER_BEFORE_BODY_ROOT].copy_from_slice(&fixed[..HEADER_BEFORE_BODY_ROOT]);
-        header[HEADER_BEFORE_BODY_ROOT..]
-            .copy_from_slice(&BeaconBlockBodyPqView::hash_tree_root(body));
+        header[HEADER_BEFORE_BODY_ROOT..].copy_from_slice(&hash_tree_root_body(body, fork));
         Ok(header)
     }
 }
@@ -245,7 +254,7 @@ impl Proposer {
         slot: u64,
         validator_index: u64,
         dependent_root: &[u8; 32],
-        signature: &XMSSSignature,
+        signature: &[u8],
         requests: &mut BeaconRequests,
     ) {
         let message = self.preferences(slot, validator_index, dependent_root);
@@ -275,7 +284,12 @@ impl Proposer {
         self.validator_index = duty.validator_index;
         self.proposal = Proposal::Due;
         match &duty.randao {
-            Reveal::Proved(randao) => {
+            Reveal::Proved(_) | Reveal::Bls(_) => {
+                let randao: &[u8] = match &duty.randao {
+                    Reveal::Proved(proof) => proof,
+                    Reveal::Bls(sig) => sig,
+                    _ => unreachable!(),
+                };
                 if let Some(obs) = &mut self.observations {
                     obs.attempted(slot);
                 }
@@ -318,7 +332,13 @@ impl Proposer {
     ) -> Result<BlockSigning, &'static str> {
         let slot = self.slot;
         let duty = schedule.proposer_at(slot).ok_or("duty gone before signing")?;
-        let header = self.produced.header()?;
+        let fork = match domains.spec.fork_at_slot(slot) {
+            ForkName::Pq => BodyFork::Pq,
+            ForkName::Heze => BodyFork::Heze,
+            ForkName::Gloas => BodyFork::Gloas,
+            _ => return Err("unsupported proposal fork"),
+        };
+        let header = self.produced.header(fork)?;
         if BeaconBlockHeaderView::slot(&header) != slot ||
             BeaconBlockHeaderView::proposer_index(&header) != duty.validator_index
         {
@@ -327,7 +347,9 @@ impl Proposer {
         let block_root = hash_beacon_block_header_bytes(&header);
         if let Some(contents) = self.produced.contents() {
             let envelope = contents?.envelope;
-            if ExecutionPayloadEnvelopeView::beacon_block_root(envelope) != &block_root ||
+            if ExecutionPayloadView::slot_number(ExecutionPayloadEnvelopeView::payload(envelope)) !=
+                slot ||
+                ExecutionPayloadEnvelopeView::beacon_block_root(envelope) != &block_root ||
                 ExecutionPayloadEnvelopeView::builder_index(envelope) != BUILDER_INDEX_SELF_BUILD
             {
                 return Err("envelope for another block");
@@ -347,7 +369,7 @@ impl Proposer {
     pub fn on_block_signed(
         &mut self,
         slot: u64,
-        signature: Option<&XMSSSignature>,
+        signature: Option<&[u8]>,
         requests: &mut BeaconRequests,
     ) {
         let Proposal::SigningBlock { key } = self.proposal else { return };
@@ -359,7 +381,7 @@ impl Proposer {
                 if let Some(obs) = &mut self.observations {
                     obs.signed(slot, self.block_root);
                 }
-                let id = requests.publish_block(self.produced.block(), signature);
+                let id = requests.publish_block(slot, self.produced.block(), signature);
                 self.proposal = Proposal::PublishingBlock { id, key };
             }
             None => self.missed("block not signed"),
@@ -396,7 +418,11 @@ impl Proposer {
     ) -> bool {
         let Some(contents) = self.produced.contents() else { return false };
         let envelope = contents.expect("checked when produced").envelope;
-        let root = ExecutionPayloadEnvelopeView::hash_tree_root_pq(envelope);
+        let root = if domains.spec.is_pq_at_slot(self.slot) {
+            ExecutionPayloadEnvelopeView::hash_tree_root_pq(envelope)
+        } else {
+            ExecutionPayloadEnvelopeView::hash_tree_root(envelope)
+        };
         let signing_root = domains.signing_root(DOMAIN_BEACON_BUILDER, self.slot, &root);
         signs.sign(self.slot, SignPurpose::Envelope, validators.pubkey(key), signing_root);
         true
@@ -405,7 +431,7 @@ impl Proposer {
     pub fn on_envelope_signed(
         &mut self,
         slot: u64,
-        signature: Option<&XMSSSignature>,
+        signature: Option<&[u8]>,
         requests: &mut BeaconRequests,
     ) {
         if self.slot != slot || self.proposal != Proposal::SigningEnvelope {
@@ -416,7 +442,8 @@ impl Proposer {
             return self.envelope_missed();
         };
         let contents = self.produced.contents().expect("signed with its envelope");
-        let id = requests.publish_envelope(&contents.expect("checked when produced"), signature);
+        let id =
+            requests.publish_envelope(slot, &contents.expect("checked when produced"), signature);
         self.proposal = Proposal::PublishingEnvelope(id);
     }
 
@@ -456,5 +483,65 @@ impl Proposer {
         }
         silver_log::warn!(slot = self.slot, reason, "proposal missed");
         self.proposal = Proposal::Missed { at: self.proposal.stage() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use silver_chain_spec::SpecConfig;
+    use silver_common::{
+        SLOTS_PER_EPOCH, block_root,
+        ssz_hash_gloas::{EMPTY_EXECUTION_REQUESTS, EMPTY_EXECUTION_REQUESTS_HEZE},
+        ssz_view::SIGNED_BLS_FIXED,
+        test_util::{SynthBid, SynthBlock, empty_signed_envelope},
+    };
+
+    use super::*;
+
+    #[test]
+    fn bls_block_and_envelope_use_the_duty_fork_and_short_signature_offset() {
+        let spec = SpecConfig {
+            gloas_fork_epoch: 0,
+            heze_fork_epoch: 1,
+            pq_fork_epoch: 2,
+            ..SpecConfig::mainnet()
+        };
+        let mut requests = BeaconRequests::new(&spec);
+        for (slot, fork, block) in [
+            (1, BodyFork::Gloas, SynthBlock::gloas(1, SynthBid::new(&[]))),
+            (
+                SLOTS_PER_EPOCH,
+                BodyFork::Heze,
+                SynthBlock::heze(SLOTS_PER_EPOCH, SynthBid::new(&[])),
+            ),
+        ] {
+            let root = block_root(block.bytes(), fork);
+            let block = &block.bytes()[SIGNED_BLS_FIXED..];
+            let mut envelope = empty_signed_envelope(slot, root);
+            if fork == BodyFork::Heze {
+                envelope.truncate(envelope.len() - EMPTY_EXECUTION_REQUESTS.len());
+                envelope.extend(EMPTY_EXECUTION_REQUESTS_HEZE);
+            }
+            let envelope = &envelope[SIGNED_BLS_FIXED..];
+            let end = 16 + block.len() + envelope.len();
+            let mut ssz = Vec::new();
+            for offset in [16, 16 + block.len(), end, end] {
+                ssz.extend((offset as u32).to_le_bytes());
+            }
+            ssz.extend(block);
+            ssz.extend(envelope);
+            let produced = Produced { ssz, payload_included: true };
+            assert_eq!(hash_beacon_block_header_bytes(&produced.header(fork).unwrap()), root);
+            requests.publish_block(slot, block, &[4; 96]);
+            requests.publish_envelope(slot, &produced.contents().unwrap().unwrap(), &[5; 96]);
+            let mut sent = 0;
+            requests.drain(|_, request, _, bytes| {
+                assert_eq!(request.consensus_version(), Some(spec.fork_at_slot(slot).name()));
+                assert_eq!(bytes[..4], (SIGNED_BLS_FIXED as u32).to_le_bytes());
+                assert_eq!(&bytes[SIGNED_BLS_FIXED..], if sent == 0 { block } else { envelope });
+                sent += 1;
+            });
+            assert_eq!(sent, 2);
+        }
     }
 }

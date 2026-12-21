@@ -57,7 +57,11 @@ pub struct SignRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
 #[repr(C, u8)]
 pub enum SignPurpose {
+    SyncMessage { validator_index: u64, block_root: [u8; 32] },
+    SyncSelection { validator_index: u64, subcommittee: u64 },
+    Contribution { served: ServedAggregate },
     Attestation { validator_index: u64, committee_index: u64, source_epoch: u64 },
+    Selection { validator_index: u64 },
     Aggregate { validator_index: u64, served: ServedAggregate },
     PayloadAttestation { validator_index: u64 },
     ProposerPreferences { validator_index: u64, dependent_root: [u8; 32] },
@@ -69,8 +73,11 @@ pub enum SignPurpose {
 impl SignPurpose {
     pub fn kind(&self) -> SignKind {
         match self {
+            Self::SyncMessage { .. } | Self::SyncSelection { .. } | Self::Contribution { .. } => {
+                SignKind::Sync
+            }
             Self::Attestation { .. } => SignKind::Attestation,
-            Self::Aggregate { .. } => SignKind::Aggregate,
+            Self::Selection { .. } | Self::Aggregate { .. } => SignKind::Aggregate,
             Self::PayloadAttestation { .. } => SignKind::PayloadAttestation,
             Self::ProposerPreferences { .. } => SignKind::ProposerPreferences,
             Self::Randao { .. } => SignKind::Randao,
@@ -91,10 +98,11 @@ pub enum SignKind {
     Randao,
     Block,
     Envelope,
+    Sync,
 }
 
 impl SignKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Attestation,
         Self::Aggregate,
         Self::PayloadAttestation,
@@ -102,6 +110,7 @@ impl SignKind {
         Self::Randao,
         Self::Block,
         Self::Envelope,
+        Self::Sync,
     ];
     pub const COUNT: usize = Self::ALL.len();
 
@@ -114,6 +123,7 @@ impl SignKind {
             Self::Randao => "RANDAO reveal",
             Self::Block => "block",
             Self::Envelope => "envelope",
+            Self::Sync => "sync committee",
         }
     }
 }
@@ -151,6 +161,7 @@ pub enum KeyWork {
 #[repr(C, u8)]
 pub enum SignAnswer {
     Signature(XMSSSignature),
+    Bls([u8; 96]),
     VrfProof(VRFProof),
     Refused,
 }
@@ -221,7 +232,9 @@ impl SignCount {
     pub fn record(&mut self, answer: &SignAnswer) {
         match answer {
             SignAnswer::Refused => self.refused += 1,
-            SignAnswer::Signature(_) | SignAnswer::VrfProof(_) => self.signed += 1,
+            SignAnswer::Bls(_) | SignAnswer::Signature(_) | SignAnswer::VrfProof(_) => {
+                self.signed += 1
+            }
         }
     }
 }
@@ -296,6 +309,8 @@ impl NextProposals {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
 #[repr(u8)]
 pub enum BeaconCall {
+    Sync,
+    Registrations,
     ValidatorIndices,
     AttesterDuties,
     ProposerDuties,
@@ -315,7 +330,9 @@ pub enum BeaconCall {
 }
 
 impl BeaconCall {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
+        Self::Sync,
+        Self::Registrations,
         Self::ValidatorIndices,
         Self::AttesterDuties,
         Self::ProposerDuties,
@@ -337,6 +354,8 @@ impl BeaconCall {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Sync => "sync committee",
+            Self::Registrations => "PQ registrations",
             Self::ValidatorIndices => "validator indices",
             Self::AttesterDuties => "attester duties",
             Self::ProposerDuties => "proposer duties",

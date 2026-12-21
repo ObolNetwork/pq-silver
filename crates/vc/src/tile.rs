@@ -59,7 +59,7 @@ impl ValidatorTile {
         Ok(Self {
             beacon_link: BeaconLink::new(config)?,
             duties,
-            requests: BeaconRequests::default(),
+            requests: BeaconRequests::new(&config.spec),
             signs: SignRequests::default(),
             prepared_slot: None,
             head_slot: 0,

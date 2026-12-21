@@ -1,6 +1,55 @@
-use std::{net::SocketAddr, ops::Range, path::PathBuf};
+use std::{
+    collections::HashSet,
+    fs,
+    net::SocketAddr,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
+use serde::Deserialize;
 use silver_chain_spec::SpecConfig;
+use silver_common::{
+    Error,
+    json_fields::{bytes, uint64},
+    ssz_view::{VRFNode, XMSSPubkey},
+};
+
+#[derive(Debug, Deserialize)]
+pub struct Identity {
+    #[serde(deserialize_with = "uint64")]
+    pub validator_index: u64,
+    #[serde(deserialize_with = "bytes")]
+    pub bls_pubkey: [u8; 48],
+    #[serde(deserialize_with = "bytes")]
+    pub xmss_pubkey: XMSSPubkey,
+    #[serde(deserialize_with = "bytes")]
+    pub vrf_root: VRFNode,
+    pub keystore: PathBuf,
+}
+
+impl Identity {
+    pub fn read(path: &Path) -> Result<Arc<[Self]>, Error> {
+        let mut keys: Vec<Self> = serde_json::from_slice(&fs::read(path)?)?;
+        let mut indices = HashSet::new();
+        let mut bls = HashSet::new();
+        let mut xmss = HashSet::new();
+        if keys.is_empty() {
+            return Err(Error::ConfigError("empty validator map".into()));
+        }
+        for key in &mut keys {
+            if !indices.insert(key.validator_index) ||
+                !bls.insert(key.bls_pubkey) ||
+                !xmss.insert(key.xmss_pubkey)
+            {
+                return Err(Error::ConfigError("duplicate index or key in validator map".into()));
+            }
+            key.keystore = path.parent().unwrap_or(Path::new(".")).join(&key.keystore);
+        }
+        keys.sort_unstable_by_key(|key| key.xmss_pubkey);
+        Ok(keys.into())
+    }
+}
 
 #[derive(Debug)]
 pub struct DutyTelemetry {
@@ -24,6 +73,9 @@ pub struct Config {
 /// Where the signer tile reads its keys and keeps their records.
 #[derive(Clone, Debug, Default)]
 pub struct SignerConfig {
+    pub identities: Arc<[Identity]>,
+    pub bls_secrets_dir: Option<PathBuf>,
+    pub pq_fork_epoch: u64,
     pub keys_dir: Option<PathBuf>,
     pub keystores_dir: Option<PathBuf>,
     pub secrets_dir: Option<PathBuf>,

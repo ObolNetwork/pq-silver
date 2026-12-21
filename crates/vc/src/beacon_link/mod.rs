@@ -26,9 +26,9 @@ pub use self::{
     event_stream::Head,
     events::{
         AttestationData, AttesterDuties, BeaconEvent, PayloadAttestationData, ProducedBlock,
-        SlotDuties, ValidatorIndices,
+        SlotDuties, ValidatorIndices, aggregate,
     },
-    requests::{BeaconRequest, BeaconRequests, CommitteeSubscription, RequestId},
+    requests::{BeaconRequest, BeaconRequests, CommitteeSubscription, Published, RequestId},
 };
 use crate::config::Config;
 
@@ -139,6 +139,10 @@ mod tests {
                 ("/eth/v1/beacon/genesis", chain::GENESIS.into()),
                 (SYNCING_PATH, syncing_json(false, false)),
                 (EVENTS_ROUTE, head_event(65, 0xab) + &payload_available_event(65)),
+                (
+                    "/eth/v1/beacon/states/head/validator_pq_registrations",
+                    r#"{"execution_optimistic":false,"finalized":false,"data":[]}"#.into(),
+                ),
                 (DATA_PATH, r#"{"data":{}}"#.into()),
             ],
             idle,
@@ -153,6 +157,28 @@ mod tests {
             proposals: None,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn fetches_registrations_from_the_head() {
+        let mut link = beacon_link();
+        let mut requests = BeaconRequests::default();
+        healthy(&mut link, &mut requests);
+        requests.registrations([7, 9].into_iter());
+        let mut received = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !received {
+            assert!(Instant::now() < deadline);
+            link.spin(&mut requests, |event| {
+                if let BeaconEvent::Registrations { body } = event {
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(body).unwrap()["data"],
+                        serde_json::json!([])
+                    );
+                    received = true;
+                }
+            });
+        }
     }
 
     #[test]

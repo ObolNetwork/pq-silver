@@ -6,14 +6,17 @@ use silver_common::ticker::{ATTESTATION_DUE_BPS_GLOAS, BASIS_POINTS, PAYLOAD_ATT
 pub enum DutyPhase {
     SlotStart,
     AttestationDue,
+    AggregateDue,
     PayloadAttestationDue,
 }
 
 impl DutyPhase {
-    const ORDER: [Self; 3] = [Self::SlotStart, Self::AttestationDue, Self::PayloadAttestationDue];
+    const ORDER: [Self; 4] =
+        [Self::SlotStart, Self::AttestationDue, Self::AggregateDue, Self::PayloadAttestationDue];
 
     fn offset_bps(self) -> u64 {
         match self {
+            Self::AggregateDue => silver_common::ticker::AGGREGATE_DUE_BPS_GLOAS,
             Self::SlotStart => 0,
             Self::AttestationDue => ATTESTATION_DUE_BPS_GLOAS,
             Self::PayloadAttestationDue => PAYLOAD_ATTESTATION_DUE_BPS,

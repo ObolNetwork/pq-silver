@@ -1,16 +1,30 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 use serde_json::value::RawValue;
 use silver_common::{
     json_fields::{bytes, each_array_entry, uint64},
     ssz_view::{ATTESTATION_DATA_SIZE, PAYLOAD_ATTESTATION_DATA_SIZE, XMSSPubkey},
 };
 
-use crate::beacon_link::{
-    event_stream::Head,
-    requests::{BeaconRequest, RequestId},
+use crate::{
+    beacon_link::{
+        event_stream::Head,
+        requests::{BeaconRequest, RequestId},
+    },
+    pq_variant::DutyKey,
 };
 
 pub enum BeaconEvent<'a> {
+    Sync {
+        id: RequestId,
+        body: &'a [u8],
+    },
+    Registrations {
+        body: &'a [u8],
+    },
+    Aggregate {
+        id: RequestId,
+        body: &'a [u8],
+    },
     ValidatorIndices {
         id: RequestId,
         validators: ValidatorIndices<'a>,
@@ -92,8 +106,15 @@ struct ValidatorEntry {
 
 #[derive(Deserialize)]
 struct Validator {
-    #[serde(deserialize_with = "bytes")]
+    #[serde(deserialize_with = "validator_xmss_key")]
     pubkey: XMSSPubkey,
+}
+
+fn validator_xmss_key<'de, D: Deserializer<'de>>(deserializer: D) -> Result<XMSSPubkey, D::Error> {
+    match DutyKey::deserialize(deserializer)? {
+        DutyKey::Xmss(key) => Ok(key),
+        DutyKey::Bls(_) => Err(de::Error::custom("expected an XMSS validator public key")),
+    }
 }
 
 impl ValidatorIndices<'_> {
@@ -137,8 +158,7 @@ impl AttesterDuties<'_> {
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 pub struct SlotDuty {
-    #[serde(deserialize_with = "bytes")]
-    pub pubkey: XMSSPubkey,
+    pub pubkey: DutyKey,
     #[serde(deserialize_with = "uint64")]
     pub validator_index: u64,
     #[serde(deserialize_with = "uint64")]
@@ -297,6 +317,31 @@ pub mod tests {
     }
 
     #[test]
+    fn padded_validator_keys_match_lookups_and_all_duty_shapes() {
+        let short = hex::encode(PUBKEY_A);
+        let padded = format!("0000000000000000{short}");
+        let json = validators_json(&[(PUBKEY_A, 7)]).replace(&short, &padded);
+        let mut seen = Vec::new();
+        ValidatorIndices(json.as_bytes())
+            .for_each(1, |key, index| seen.push((*key, index)))
+            .unwrap();
+        assert_eq!(seen, [(PUBKEY_A, 7)]);
+
+        let invalid = json.replace(&padded, &format!("0100000000000000{short}"));
+        assert!(
+            ValidatorIndices(invalid.as_bytes())
+                .for_each(1, |_, _| panic!("accepted a BLS key as XMSS"))
+                .is_err()
+        );
+
+        let duties = duties_json(1, &[(PUBKEY_A, 7, 3, 65)]).replace(&short, &padded);
+        let mut keys = Vec::new();
+        AttesterDuties(duties.as_bytes()).for_each(1, |duty| keys.push(duty.pubkey)).unwrap();
+        SlotDuties(duties.as_bytes()).for_each(1, |duty| keys.push(duty.pubkey)).unwrap();
+        assert_eq!(keys, [DutyKey::Xmss(PUBKEY_A), DutyKey::Xmss(PUBKEY_A)]);
+    }
+
+    #[test]
     fn malformed_or_surplus_validator_answers_are_errors() {
         let two = validators_json(&[(PUBKEY_A, 7), (PUBKEY_B, 9)]);
         assert!(ValidatorIndices(two.as_bytes()).for_each(1, |_, _| {}).is_err());
@@ -312,7 +357,8 @@ pub mod tests {
         let root = AttesterDuties(json.as_bytes()).for_each(2, |duty| seen.push(duty)).unwrap();
         assert_eq!(root, [0xd1; 32]);
         let duty = |pubkey, validator_index, committee_index, slot| AttesterDuty {
-            pubkey,
+            pubkey: DutyKey::Xmss(pubkey),
+            committee_length: 128,
             validator_index,
             committee_index,
             committees_at_slot: 64,
@@ -335,4 +381,31 @@ pub mod tests {
         );
         assert!(AttestationData(br#"{"data":{"slot":"1"}}"#).parse().is_err());
     }
+}
+
+pub fn aggregate(body: &[u8]) -> Option<(&str, Vec<u8>)> {
+    use silver_common::{
+        json_fields::BoundedHex,
+        ssz_view::{
+            ATTESTATION_FIXED, AttestationView, COMMITTEE_BITS_SIZE, MAX_VALIDATORS_PER_COMMITTEE,
+        },
+    };
+    #[derive(Deserialize)]
+    struct Aggregate {
+        aggregation_bits: BoundedHex<{ MAX_VALIDATORS_PER_COMMITTEE / 8 + 1 }>,
+        data: AttestationDataJson,
+        #[serde(deserialize_with = "bytes")]
+        signature: [u8; 96],
+        #[serde(deserialize_with = "bytes")]
+        committee_bits: [u8; COMMITTEE_BITS_SIZE],
+    }
+    let DataBody { data } = serde_json::from_slice(body).ok()?;
+    let aggregate: Aggregate = serde_json::from_str(data.get()).ok()?;
+    let mut ssz = vec![0; ATTESTATION_FIXED];
+    ssz[..4].copy_from_slice(&(ATTESTATION_FIXED as u32).to_le_bytes());
+    aggregate.data.write_ssz((&mut ssz[4..132]).try_into().unwrap());
+    ssz[132..228].copy_from_slice(&aggregate.signature);
+    ssz[228..].copy_from_slice(&aggregate.committee_bits);
+    ssz.extend_from_slice(aggregate.aggregation_bits.as_bytes());
+    AttestationView::check_canonical(&ssz).then_some((data.get(), ssz))
 }

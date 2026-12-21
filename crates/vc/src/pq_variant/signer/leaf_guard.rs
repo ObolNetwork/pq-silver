@@ -43,7 +43,9 @@ pub fn spent_leaves(path: Option<&Path>) -> Result<HashMap<XMSSPubkey, Vec<u32>>
 }
 
 const ENTRY_LEN: usize = 8 + 8 + 32;
-const HEADER_LEN: usize = 16 + SignKind::COUNT * ENTRY_LEN;
+// Sync duties have no XMSS record. Keep the existing on-disk layout.
+const RECORDED_KINDS: usize = SignKind::Envelope as usize + 1;
+const HEADER_LEN: usize = 16 + RECORDED_KINDS * ENTRY_LEN;
 const RECORD_LEN: usize = HEADER_LEN + 32;
 const PREFERENCE_LEN: usize = ENTRY_LEN + 32;
 const LOOKAHEAD: u64 = 2 * SLOTS_PER_EPOCH;
@@ -101,7 +103,7 @@ pub struct LeafGuard {
     leaves: RangeInclusive<u32>,
     next: u64,
     attestation_source: u64,
-    last: [Signed; SignKind::COUNT],
+    last: [Signed; RECORDED_KINDS],
     /// All proposals for this and the following epoch may be retried
     /// together on startup. Keep one record per slot modulo the lookahead,
     /// allocating only those positions in which this key has proposed.
@@ -129,7 +131,7 @@ impl LeafGuard {
             leaves,
             next: first,
             attestation_source: 0,
-            last: [Signed::default(); SignKind::COUNT],
+            last: [Signed::default(); RECORDED_KINDS],
             preferences: Vec::new(),
             failed: false,
         };
