@@ -343,12 +343,6 @@ impl SignedProposerPreferencesPqView {
     }
 }
 
-// Orbit still commits to requests 0x05 and 0x06. Their pq_data uses the
-// Orbit key widths even though the transition ignores these registrations.
-pub const ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE: usize =
-    20 + 48 + XMSS_PUBKEY_SIZE + VRF_NODE_SIZE;
-pub const ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE: usize = 20 + 48 + XMSS_PUBKEY_SIZE;
-
 pub const VALIDATOR_PREREGISTRATION_REQUEST_SIZE: usize = XMSS_PUBKEY_SIZE + 32 + VRF_NODE_SIZE;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]

@@ -762,8 +762,9 @@ pub fn decode_checkpoint_pubkeys(bytes: &[u8]) -> Result<Vec<PublicKey>, Pubkeys
 #[cfg(test)]
 mod tests {
     use crate::{
-        BeaconState, Builder, EpochGroup, EpochStateFinalized, ForkName, IzarValidator,
-        PqRegistrationsGroup, SpecConfig, ValSeed, decode_checkpoint_pubkeys,
+        BeaconState, Builder, BuilderPqRegistration, EpochGroup, EpochStateFinalized, ForkName,
+        IzarValidator, PqRegistration, PqRegistrationsGroup, SpecConfig, ValSeed,
+        ValidatorPqRegistration, decode_checkpoint_pubkeys,
         encode::{PERSIST_CHUNK_BYTES, PUBKEYS_HEADER, Section},
     };
 
@@ -928,8 +929,10 @@ mod tests {
     fn encode_decompose_heze_pq_registrations() {
         let cfg = SpecConfig::mainnet();
         let mut bs = state_at_fork(cfg.heze_fork_version, &cfg);
-        let validator_registrations: Vec<u8> = (0..5 * 80u32).map(|i| i as u8).collect();
-        let builder_registrations: Vec<u8> = (0..3 * 84u32).map(|i| !(i as u8)).collect();
+        let validator_registrations: Vec<u8> =
+            (0..5 * ValidatorPqRegistration::SSZ_SIZE).map(|i| i as u8).collect();
+        let builder_registrations: Vec<u8> =
+            (0..3 * BuilderPqRegistration::SSZ_SIZE).map(|i| !(i as u8)).collect();
         bs.pq_registrations =
             PqRegistrationsGroup::from_ssz(&validator_registrations, &builder_registrations)
                 .expect("whole records");

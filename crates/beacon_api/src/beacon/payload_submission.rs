@@ -120,9 +120,9 @@ mod tests {
         let requests = &mut signed["message"]["execution_requests"];
         let hex = |byte: u8, len| format!("0x{}", hex::encode(vec![byte; len]));
         requests["validator_pq_registrations"] = serde_json::json!([{
-            "source_address": hex(1, 20), "validator_pubkey": hex(2, 48), "pq_data": hex(3, 80),
+            "source_address": hex(1, 20), "validator_pubkey": hex(2, 48), "pq_data": hex(3, 80), "sweep_threshold": "258",
         }, {
-            "source_address": hex(4, 20), "validator_pubkey": hex(5, 48), "pq_data": hex(6, 80),
+            "source_address": hex(4, 20), "validator_pubkey": hex(5, 48), "pq_data": hex(6, 80), "sweep_threshold": "0",
         }]);
         requests["builder_pq_registrations"] = serde_json::json!([{
             "source_address": hex(7, 20), "builder_pubkey": hex(8, 48), "pq_data": hex(9, 40),
@@ -134,8 +134,8 @@ mod tests {
         let sections = ExecutionRequestsPqView::sections(
             ExecutionPayloadEnvelopeView::execution_requests(message),
         );
-        assert_eq!(sections[5].len(), 2 * 148);
-        assert_eq!(sections[5][148..168], [4; 20]);
+        assert_eq!(sections[5].len(), 2 * 150);
+        assert_eq!(sections[5][150..170], [4; 20]);
         assert_eq!(sections[6].len(), 108);
         assert_eq!(sections[9], [10; 40]);
         assert_eq!(signed_json(&bytes), signed);

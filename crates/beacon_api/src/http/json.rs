@@ -15,15 +15,15 @@ use silver_common::{
         AttestationPqView, AttestationView, AttesterSlashingPqView, BEACON_BLOCK_FIXED,
         BEACON_BLOCK_HEADER_SIZE, BYTES_PER_BLOB, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF,
         BeaconBlockBodyPqView, BeaconBlockHeaderView, BuilderDepositRequestView,
-        BuilderExitRequestView, BuilderPreregistrationRequestView, ConsolidationRequestView,
-        DepositRequestView, EXECUTION_PAYLOAD_ENVELOPE_MIN, ExecutionPayloadBidView,
-        ExecutionPayloadEnvelopeView, ExecutionPayloadView, IndexedAttestationPqView,
-        IndexedAttestationView, ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE,
-        ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, PAYLOAD_ATTESTATION_DATA_SIZE,
-        PROPOSER_SLASHING_PQ_SIZE, PayloadAttestationDataView, ProposerPreferencesView,
-        SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE, SignedBeaconBlockPqView,
-        SignedExecutionPayloadBidPqView, SignedExecutionPayloadEnvelopePqView,
-        SignedProposerPreferencesPqView, SingleAttestationPqView, VRF_NODE_SIZE,
+        BuilderExitRequestView, BuilderPqRegistrationRequestView,
+        BuilderPreregistrationRequestView, ConsolidationRequestView, DepositRequestView,
+        EXECUTION_PAYLOAD_ENVELOPE_MIN, ExecutionPayloadBidView, ExecutionPayloadEnvelopeView,
+        ExecutionPayloadView, IndexedAttestationPqView, IndexedAttestationView,
+        PAYLOAD_ATTESTATION_DATA_SIZE, PROPOSER_SLASHING_PQ_SIZE, PayloadAttestationDataView,
+        ProposerPreferencesView, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE,
+        SignedBeaconBlockPqView, SignedExecutionPayloadBidPqView,
+        SignedExecutionPayloadEnvelopePqView, SignedProposerPreferencesPqView,
+        SingleAttestationPqView, VRF_NODE_SIZE, ValidatorPqRegistrationRequestView,
         ValidatorPreregistrationRequestView, VoluntaryExitRequestView, WITHDRAWAL_SIZE,
         WithdrawalRequestView, WithdrawalView, XMSS_SIGNATURE_SIZE, XMSSSignature,
         variable_list_items,
@@ -1077,15 +1077,31 @@ impl Json<'_> {
             json.field_hex("pubkey", BuilderExitRequestView::pubkey(request));
         });
         self.key("validator_pq_registrations");
-        self.orbit_registrations::<ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE>(
-            validator_registrations,
-            "validator_pubkey",
-        );
+        self.objects(validator_registrations, |json, request| {
+            json.field_hex(
+                "source_address",
+                ValidatorPqRegistrationRequestView::source_address(request),
+            );
+            json.field_hex(
+                "validator_pubkey",
+                ValidatorPqRegistrationRequestView::validator_pubkey(request),
+            );
+            json.field_hex("pq_data", ValidatorPqRegistrationRequestView::pq_data(request));
+            json.key("sweep_threshold");
+            json.quoted_u64(ValidatorPqRegistrationRequestView::sweep_threshold(request).into());
+        });
         self.key("builder_pq_registrations");
-        self.orbit_registrations::<ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE>(
-            builder_registrations,
-            "builder_pubkey",
-        );
+        self.objects(builder_registrations, |json, request| {
+            json.field_hex(
+                "source_address",
+                BuilderPqRegistrationRequestView::source_address(request),
+            );
+            json.field_hex(
+                "builder_pubkey",
+                BuilderPqRegistrationRequestView::builder_pubkey(request),
+            );
+            json.field_hex("pq_data", BuilderPqRegistrationRequestView::pq_data(request));
+        });
         self.key("validator_preregistrations");
         self.objects(validator_preregistrations, |json, request| {
             json.field_hex("pubkey", ValidatorPreregistrationRequestView::pubkey(request));
@@ -1108,18 +1124,6 @@ impl Json<'_> {
             json.field_hex("pubkey", VoluntaryExitRequestView::pubkey(request));
         });
         self.end_object();
-    }
-
-    /// Requests 0x05 and 0x06 keep their BLS key, followed by Orbit-width PQ
-    /// data.
-    fn orbit_registrations<const N: usize>(&mut self, ssz: &[u8], key: &str) {
-        self.objects::<N>(ssz, |json, request| {
-            let (address, rest) = request.split_at(20);
-            let (pubkey, pq_data) = rest.split_at(48);
-            json.field_hex("source_address", address);
-            json.field_hex(key, pubkey);
-            json.field_hex("pq_data", pq_data);
-        });
     }
 
     /// An array of one object per `N`-byte element of `ssz`.

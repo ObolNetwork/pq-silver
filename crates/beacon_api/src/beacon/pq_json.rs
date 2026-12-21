@@ -280,6 +280,20 @@ impl<const N: usize> Bytes<N> {
     }
 }
 
+struct SweepThreshold(u16);
+
+impl<'de> Deserialize<'de> for SweepThreshold {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        u16::try_from(uint64(de)?).map(Self).map_err(D::Error::custom)
+    }
+}
+
+impl SweepThreshold {
+    fn append(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0.to_le_bytes());
+    }
+}
+
 impl Number {
     fn append(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.0.to_le_bytes());
@@ -323,7 +337,7 @@ fixed_list!(BuilderDeposits {
 });
 fixed_list!(BuilderExits { source_address: Bytes<20>, pubkey: Bytes<48> });
 fixed_list!(ValidatorRegistrations {
-    source_address: Bytes<20>, validator_pubkey: Bytes<48>, pq_data: Bytes<{ XMSS_PUBKEY_SIZE + VRF_NODE_SIZE }>,
+    source_address: Bytes<20>, validator_pubkey: Bytes<48>, pq_data: Bytes<{ XMSS_PUBKEY_SIZE + VRF_NODE_SIZE }>, sweep_threshold: SweepThreshold,
 });
 fixed_list!(BuilderRegistrations {
     source_address: Bytes<20>, builder_pubkey: Bytes<48>, pq_data: Bytes<XMSS_PUBKEY_SIZE>,

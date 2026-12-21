@@ -307,6 +307,7 @@ impl FixedContainer for ValidatorPqRegistrationRequestView {
             addr,
             hash_fixed_bytes(Self::validator_pubkey(d)),
             hash_fixed_bytes(Self::pq_data(d)),
+            uint64_chunk(Self::sweep_threshold(d).into()),
         ])
     }
 }
@@ -330,6 +331,7 @@ impl FixedContainer for BuilderPqRegistrationRequestView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssz_view::XMSS_PUBKEY_SIZE;
 
     fn hex_b32(hex: &str) -> B256 {
         std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
@@ -353,21 +355,25 @@ mod tests {
     fn validator_pq_registrations() -> Vec<u8> {
         (0..3u8)
             .flat_map(|i| {
-                [[0x30 + i; 20].as_slice(), &[0x40 + i; 48], &[0x50 + i; 36], &[0x60 + i; 36]]
-                    .concat()
+                [
+                    [0x30 + i; 20].as_slice(),
+                    &[0x40 + i; 48],
+                    &[0x50 + i; XMSS_PUBKEY_SIZE],
+                    &[0x60 + i; XMSS_PUBKEY_SIZE],
+                    &(0x0102 * u16::from(i + 1)).to_le_bytes(),
+                ]
+                .concat()
             })
             .collect()
     }
 
     fn builder_pq_registration() -> Vec<u8> {
-        [[0x70; 20].as_slice(), &[0x71; 48], &[0x72; 36]].concat()
+        [[0x70; 20].as_slice(), &[0x71; 48], &[0x72; XMSS_PUBKEY_SIZE]].concat()
     }
 
-    /// Roots pinned from the consensus-specs reference implementation
-    /// (eth-remerkleable 0.1.31), with the Heze containers transcribed from
-    /// `specs/heze/beacon-chain.md`.
+    /// consensus-specs Heze at `9954c20c`.
     #[test]
-    fn remerkleable_pins() {
+    fn heze_reference_roots() {
         assert_eq!(
             RequestsLayout::Gloas.empty_root(),
             hex_b32("87b69a306c8e430d0857f7c4ac5e27cecffa1108d43c2e5df7388056fea7a423"),
@@ -380,11 +386,11 @@ mod tests {
             ValidatorPqRegistrationRequestView::hash_tree_root(
                 &validator_pq_registrations()[..VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE]
             ),
-            hex_b32("dc9d8f8332dc816168794c78e5816b0eae433960ff891d34bb9d2996f2bb044b"),
+            hex_b32("32b206dd08288f701d65f7447bf2d2e62791f9f8ef3aab929e8001b894dae63b"),
         );
         assert_eq!(
             BuilderPqRegistrationRequestView::hash_tree_root(&builder_pq_registration()),
-            hex_b32("4ba87cdbf9a37fa361af50653068aafd4a11ad3ac756a6bfd1023b18987a2d92"),
+            hex_b32("a697836756a4ef677e8c09477b61f1edfa9f48de0e0a8d6de3a07d0acdc10a28"),
         );
 
         let requests = serialize(&[
@@ -399,7 +405,7 @@ mod tests {
         assert!(ExecutionRequestsView::check_canonical(&requests));
         assert_eq!(
             ExecutionRequestsView::hash_tree_root(&requests),
-            hex_b32("0cd9fb92904b56dfcd09f4c68102428e24b4a328a3ec862397d2693c440d81a1"),
+            hex_b32("51cfe2c2c28e4d1704712c7e8fd7a164ac60ecf1ba0a167c8fbb0c616b14c2f5"),
         );
     }
 
@@ -435,6 +441,49 @@ mod tests {
             gloas_root
         );
         assert_eq!(*ExecutionRequestsView::to_layout(&heze, RequestsLayout::Gloas), *gloas);
+    }
+
+    #[test]
+    fn full_payload_of_validator_registrations() {
+        let request = |i: usize| {
+            let mut request = [0; VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE];
+            request[20..68].fill(i as u8);
+            request[VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE - 2..]
+                .copy_from_slice(&(i as u16).to_le_bytes());
+            request
+        };
+        let at_limit: Vec<u8> =
+            (0..MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD).flat_map(request).collect();
+        let requests = serialize(&[&[], &[], &[], &[], &[], &at_limit, &[]]);
+        assert!(ExecutionRequestsView::check_canonical(&requests));
+        assert_eq!(ExecutionRequestsView::check_counts(&requests), Ok(()));
+
+        let section = ExecutionRequestsView::sections(&requests)[5];
+        let (decoded, rest) = section.as_chunks::<VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE>();
+        assert!(rest.is_empty());
+        assert_eq!(decoded.len(), MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD);
+        for (i, decoded) in decoded.iter().enumerate() {
+            assert_eq!(*decoded, request(i));
+            assert_eq!(ValidatorPqRegistrationRequestView::sweep_threshold(decoded), i as u16);
+        }
+
+        let over = [at_limit.as_slice(), &request(0)].concat();
+        let requests = serialize(&[&[], &[], &[], &[], &[], &over, &[]]);
+        assert_eq!(
+            ExecutionRequestsView::check_counts(&requests),
+            Err(RequestCountOutOfBounds {
+                kind: "validator_pq_registration",
+                count: MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD + 1,
+                max: MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
+            })
+        );
+    }
+
+    #[test]
+    fn pre_eip_8483_registration_is_not_canonical() {
+        let old_request = [1; VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE - 2];
+        let requests = serialize(&[&[], &[], &[], &[], &[], &old_request, &[]]);
+        assert!(!ExecutionRequestsView::check_canonical(&requests));
     }
 
     #[test]
