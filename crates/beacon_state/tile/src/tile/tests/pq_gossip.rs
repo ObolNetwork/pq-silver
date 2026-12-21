@@ -30,9 +30,10 @@ fn pq_spec() -> SpecConfig {
 }
 
 fn xmss_validator(pubkey: &XMSSPubkey) -> Vec<u8> {
-    let mut record = Vec::new();
+    let mut record = vec![0];
     record.extend_from_slice(pubkey);
-    record.extend_from_slice(&[0; VRF_NODE_SIZE + 32]);
+    record.extend_from_slice(&[0; VRF_NODE_SIZE + 20]);
+    record.extend_from_slice(&MAX_EFFECTIVE_BALANCE.to_le_bytes());
     record.extend_from_slice(&MAX_EFFECTIVE_BALANCE.to_le_bytes());
     record.push(0);
     for epoch in [0, 0, u64::MAX, u64::MAX] {

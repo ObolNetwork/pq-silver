@@ -167,9 +167,11 @@ fn pq_signed_block_after_skipped_slot() {
         } else {
             [i as u8; XMSS_PUBKEY_SIZE]
         };
+        records.push(0);
         records.extend_from_slice(&key);
         records.extend_from_slice(&vrf_root);
-        records.extend_from_slice(&[0; 32]);
+        records.extend_from_slice(&[0; 20]);
+        records.extend_from_slice(&BALANCE.to_le_bytes());
         records.extend_from_slice(&BALANCE.to_le_bytes());
         records.push(u8::from(i == 1)); // already slashed
         for epoch in [0, 0, u64::MAX, u64::MAX] {

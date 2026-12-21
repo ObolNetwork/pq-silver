@@ -198,9 +198,11 @@ mod tests {
         let mut state = BeaconState::for_test(epoch, &seeds, 0);
         let mut records = Vec::new();
         for index in 0..4 {
+            records.push(0);
             records.extend_from_slice(&[index + 1; XMSS_PUBKEY_SIZE]);
             records.extend_from_slice(&[index + 5; VRF_NODE_SIZE]);
-            records.extend_from_slice(&[0; 32]);
+            records.extend_from_slice(&[0; 20]);
+            records.extend_from_slice(&32_000_000_000u64.to_le_bytes());
             records.extend_from_slice(&32_000_000_000u64.to_le_bytes());
             records.push(0);
             for epoch in [0, 0, u64::MAX, u64::MAX] {
@@ -280,8 +282,13 @@ mod tests {
         let path = format!("/eth/v1/beacon/states/head/validators/{key}");
         let response = json(&answer(&ctx, &request("GET", &path)));
         assert_eq!(response["data"]["index"], "1");
-        assert_eq!(response["data"]["validator"]["pubkey"], key);
-        assert_eq!(response["data"]["validator"]["vrf_root"], format!("0x{}", "06".repeat(40)));
+        let validator = &response["data"]["validator"];
+        assert_eq!(validator["pubkey"], format!("0x{}{}", "00".repeat(8), "02".repeat(40)));
+        assert_eq!(validator["vrf_root"], format!("0x{}", "06".repeat(40)));
+        assert_eq!(validator["version"], "0");
+        assert_eq!(validator["execution_address"], format!("0x{}", "00".repeat(20)));
+        assert_eq!(validator["max_effective_balance"], "32000000000");
+        assert!(validator.get("withdrawal_credentials").is_none());
         let identity = json(&answer(&ctx, &request("GET", "/eth/v1/node/identity")));
         let metadata = &identity["data"]["metadata"];
         assert_eq!(metadata["attnets"], "0x0000000000000000");
