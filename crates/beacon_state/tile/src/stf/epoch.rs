@@ -9,7 +9,7 @@ use silver_beacon_state_data::{
     PROPOSER_LOOKAHEAD_SIZE, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE,
     SlotStateWriteView, SpecConfig, StateWriterView, SyncCommittees, TIMELY_TARGET_FLAG,
     ValidatorsView, bls,
-    pq::{KeyScheme, deposit_vrf_root, xmss_pubkey},
+    pq::{KeyScheme, deposit_vrf_root},
 };
 use silver_preset::EPOCHS_PER_ETH1_VOTING_PERIOD;
 
@@ -920,9 +920,10 @@ fn apply_pending_deposit(
         }
         // A PQ deposit carries no signature to verify.
         KeyScheme::Xmss => view.append_xmss_validator(
-            xmss_pubkey(registry_pubkey),
+            *registry_pubkey,
             deposit_vrf_root(&deposit.pubkey, &deposit.signature),
-            deposit.withdrawal_credentials,
+            *deposit.withdrawal_credentials.execution_address(),
+            deposit.withdrawal_credentials.max_effective_balance(),
         ),
     };
     let initial_eff = min(

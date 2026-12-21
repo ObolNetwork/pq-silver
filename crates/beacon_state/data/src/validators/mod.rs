@@ -10,7 +10,10 @@ pub use delta::{ValidatorsView, ValidatorsWriteView};
 pub(crate) use finalized::VALIDATOR_PQ_SSZ_SIZE;
 pub use finalized::{FinalizedValidators, ValSeed, ValidatorsDecodeError};
 use flux_profiler::timed;
-use silver_ssz::ssz_view::{VRFNode, XMSSPubkey};
+use silver_ssz::{
+    progressive::{merkleize_progressive, mix_in_active_fields, packed_active_fields},
+    ssz_view::{VRFNode, XMSSPubkey},
+};
 
 use crate::{
     Withdrawals,
@@ -162,13 +165,12 @@ pub fn validator_hash(
     merkleize(&chunks)
 }
 
-/// The PQ `Validator`: an XMSS key and its `vrf_root` take the BLS key's place.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn validator_hash_xmss(
     pubkey: &XMSSPubkey,
     vrf_root: &VRFNode,
-    credentials: &Withdrawals,
+    withdrawals: &Withdrawals,
     effective_balance: u64,
     slashed: bool,
     activation_eligibility_epoch: Epoch,
@@ -180,9 +182,11 @@ pub fn validator_hash_xmss(
     slashed_chunk[0] = u8::from(slashed);
 
     let chunks = [
+        uint64_chunk(u64::from(withdrawals.izar_version())),
         hash_fixed_bytes(pubkey),
         hash_fixed_bytes(vrf_root),
-        credentials.0,
+        hash_fixed_bytes(withdrawals.execution_address()),
+        uint64_chunk(withdrawals.izar_max_effective_balance()),
         uint64_chunk(effective_balance),
         slashed_chunk,
         uint64_chunk(activation_eligibility_epoch),
@@ -190,5 +194,5 @@ pub fn validator_hash_xmss(
         uint64_chunk(exit_epoch),
         uint64_chunk(withdrawable_epoch),
     ];
-    merkleize(&chunks)
+    mix_in_active_fields(&merkleize_progressive(&chunks), &packed_active_fields(11))
 }

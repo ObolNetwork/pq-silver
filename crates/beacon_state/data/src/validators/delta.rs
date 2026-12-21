@@ -1,6 +1,6 @@
 use blst::min_pk::PublicKey;
 use flux_profiler::timed;
-use silver_ssz::ssz_view::{VRFNode, XMSSPubkey};
+use silver_ssz::ssz_view::VRFNode;
 use silver_state_memory::RetainedVec;
 
 use super::{
@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     B256, Withdrawals,
-    pq::{KeyScheme, xmss_pubkey, xmss_pubkey_padded},
+    pq::{KeyScheme, xmss_pubkey},
     ring::{Reset, Slot as RingSlot},
     sparse::Edits,
     tree::{TreeView, TreeWriteView, ValidatorsHash},
@@ -271,6 +271,11 @@ impl<'a> ValidatorsView<'a> {
 
     #[inline]
     pub fn credentials(&self, ix: usize) -> &'a Withdrawals {
+        assert_eq!(self.scheme(), KeyScheme::Bls);
+        self.withdrawals(ix)
+    }
+
+    pub fn withdrawals(&self, ix: usize) -> &'a Withdrawals {
         if let Some(v) = self.delta.credentials_edits.get(ix) {
             return v;
         }
@@ -285,15 +290,23 @@ impl<'a> ValidatorsView<'a> {
     /// type decides it.
     #[inline]
     pub fn max_effective_balance(&self, ix: usize) -> u64 {
-        self.credentials(ix).max_effective_balance()
+        match self.scheme() {
+            KeyScheme::Bls => self.credentials(ix).max_effective_balance(),
+            KeyScheme::Xmss => self.withdrawals(ix).izar_max_effective_balance(),
+        }
     }
 
     /// Where the validator's withdrawals go. `None` locks the balance: BLS
     /// credentials before Izar, a zero `execution_address` from Izar on.
     #[inline]
     pub fn execution_address(&self, ix: usize) -> Option<&'a ExecutionAddress> {
-        let credentials = self.credentials(ix);
-        credentials.has_execution_credential().then(|| credentials.execution_address())
+        let record = self.withdrawals(ix);
+        let address = record.execution_address();
+        match self.scheme() {
+            KeyScheme::Bls => record.has_execution_credential(),
+            KeyScheme::Xmss => *address != [0; 20],
+        }
+        .then_some(address)
     }
 
     /// Effective value of a `Copy` field at `ix` with no edit: the base column
@@ -408,7 +421,7 @@ impl<'a> ValidatorsView<'a> {
             Some(vrf_root) => validator_hash_xmss(
                 xmss_pubkey(self.pubkey(ix)),
                 vrf_root,
-                self.credentials(ix),
+                self.withdrawals(ix),
                 self.effective_balance(ix),
                 self.is_slashed(ix),
                 self.activation_eligibility_epoch(ix),
@@ -616,6 +629,7 @@ impl<'a> ValidatorsView<'a> {
     }
 
     pub fn iter_credentials(self) -> impl Iterator<Item = Withdrawals> + 'a {
+        assert_eq!(self.scheme(), KeyScheme::Bls);
         let (appended, base_count) = (self.appended(), self.base_count());
         let base = &self.base.val_withdrawal_credentials[..base_count];
         self.delta.credentials_edits.sweep(
@@ -781,8 +795,18 @@ impl<'a> ValidatorsWriteView<'a> {
 
     /// [`Self::append`] for a PQ registry.
     #[inline]
-    pub fn append_xmss(&mut self, pk: &XMSSPubkey, vrf_root: VRFNode, creds: Withdrawals) -> u32 {
-        self.append_scheme(xmss_pubkey_padded(pk), SchemeKey::Xmss { vrf_root }, creds)
+    pub fn append_xmss(
+        &mut self,
+        pk: BLSPubkey,
+        vrf_root: VRFNode,
+        address: ExecutionAddress,
+        max_effective_balance: u64,
+    ) -> u32 {
+        self.append_scheme(
+            pk,
+            SchemeKey::Xmss { vrf_root },
+            Withdrawals::izar(0, &address, max_effective_balance),
+        )
     }
 
     fn append_scheme(
@@ -806,7 +830,16 @@ impl<'a> ValidatorsWriteView<'a> {
 
     #[inline]
     pub fn set_credentials(&mut self, ix: u32, v: Withdrawals) {
+        assert_eq!(self.reader().scheme(), KeyScheme::Bls);
         self.fork.credentials_edits.merge_in_place(&[(ix, v)]);
+        self.refresh_leaf(ix);
+    }
+
+    pub fn set_max_effective_balance(&mut self, ix: u32, gwei: u64) {
+        assert_eq!(self.reader().scheme(), KeyScheme::Xmss);
+        let old = *self.reader().withdrawals(ix as usize);
+        let record = Withdrawals::izar(old.izar_version(), old.execution_address(), gwei);
+        self.fork.credentials_edits.merge_in_place(&[(ix, record)]);
         self.refresh_leaf(ix);
     }
 

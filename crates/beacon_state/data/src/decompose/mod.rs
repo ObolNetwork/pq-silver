@@ -106,7 +106,7 @@ pub fn pq_validator_keys(
     let records = pq_records(ssz, PQ_VALIDATORS, PQ_BALANCES)?;
     let records = pq_validator_records(records)?;
     Ok(records.iter().map(|record| {
-        let (pubkey, rest) = record.split_first_chunk().expect("a record starts with its pubkey");
+        let (pubkey, rest) = record[1..].split_first_chunk().unwrap();
         (pubkey, rest.first_chunk().expect("then its VRF root"))
     }))
 }
@@ -173,9 +173,9 @@ mod tests {
         ssz[PQ_VALIDATORS..PQ_VALIDATORS + 4].copy_from_slice(&(start as u32).to_le_bytes());
         let end = ssz.len() as u32;
         ssz[PQ_BALANCES..PQ_BALANCES + 4].copy_from_slice(&end.to_le_bytes());
-        ssz[start..start + KEY].fill(0xaa);
-        ssz[start + KEY..][..ROOT].fill(0xa1);
-        ssz[start + VALIDATOR_PQ_SSZ_SIZE..][..KEY].fill(0xbb);
+        ssz[start + 1..][..KEY].fill(0xaa);
+        ssz[start + 1 + KEY..][..ROOT].fill(0xa1);
+        ssz[start + VALIDATOR_PQ_SSZ_SIZE + 1..][..KEY].fill(0xbb);
         let keys = pq_validator_keys(&ssz).unwrap().map(|(k, r)| (*k, *r)).collect::<Vec<_>>();
         assert_eq!(keys, [([0xaa; KEY], [0xa1; ROOT]), ([0xbb; KEY], [0; ROOT])]);
 

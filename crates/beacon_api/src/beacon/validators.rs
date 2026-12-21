@@ -1,12 +1,8 @@
 use serde::Deserialize;
 use silver_beacon_state_data::{
     BLSPubkey, Epoch, FAR_FUTURE_EPOCH, PinnedState, StateReadView, ValidatorsView, Withdrawals,
-    pq::KeyScheme,
 };
-use silver_common::{
-    json_fields::parse_uint64,
-    ssz_view::{VRFNode, XMSSPubkey},
-};
+use silver_common::{json_fields::parse_uint64, ssz_view::VRFNode};
 use silver_httpcore::{ChunkedResponse, Query, REQUEST_HEAD_MAX};
 
 use crate::{
@@ -30,7 +26,7 @@ const VALIDATORS_PER_BATCH: usize = 512;
 
 /// The longest record [`Json::validator`] writes, with its separator: every
 /// number at 20 digits, the longest status, and an XMSS key with its VRF root.
-const MAX_VALIDATOR_JSON: usize = 470 + 2 * (size_of::<XMSSPubkey>() + size_of::<VRFNode>());
+const MAX_VALIDATOR_JSON: usize = 504 + 2 * (size_of::<BLSPubkey>() + size_of::<VRFNode>());
 
 /// A batch's chunk framing, and the envelope that opens the first batch and
 /// closes the last.
@@ -342,9 +338,8 @@ pub(crate) struct ValidatorRecord {
     pub(crate) balance: u64,
     pub(crate) status: ValidatorStatus,
     pub(crate) pubkey: BLSPubkey,
-    pub(crate) scheme: KeyScheme,
     pub(crate) vrf_root: Option<VRFNode>,
-    pub(crate) withdrawal_credentials: Withdrawals,
+    pub(crate) withdrawals: Withdrawals,
     pub(crate) effective_balance: u64,
     pub(crate) lifecycle: Lifecycle,
 }
@@ -359,9 +354,8 @@ impl ValidatorRecord {
             balance,
             status: lifecycle.status(current_epoch, balance),
             pubkey: *validators.pubkey(ix),
-            scheme: validators.scheme(),
             vrf_root: validators.vrf_root(ix).copied(),
-            withdrawal_credentials: *validators.credentials(ix),
+            withdrawals: *validators.withdrawals(ix),
             effective_balance: validators.effective_balance(ix),
             lifecycle,
         }
@@ -744,9 +738,8 @@ mod tests {
             balance: u64::MAX,
             status: ValidatorStatus::WithdrawalPossible,
             pubkey: [0xff; 48],
-            scheme: KeyScheme::Xmss,
             vrf_root: Some([0xff; size_of::<VRFNode>()]),
-            withdrawal_credentials: Withdrawals([0xff; 32]),
+            withdrawals: Withdrawals::izar(u8::MAX, &[0xff; 20], u64::MAX),
             effective_balance: u64::MAX,
             lifecycle,
         };

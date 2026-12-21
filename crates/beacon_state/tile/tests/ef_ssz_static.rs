@@ -7,7 +7,8 @@ mod ef_common;
 use ef_common::{preset_tests_dir, snappy_decode};
 use silver_beacon_state::ssz_hash;
 use silver_beacon_state_data::{
-    BuilderPqRegistration, PqRegistration, ValidatorPqRegistration, hash_tree_root_block_header,
+    BeaconState, BuilderPqRegistration, FinalizedValidators, HashFormat, PqRegistration,
+    SpecConfig, ValidatorPqRegistration, ValidatorsGroup, hash_tree_root_block_header,
 };
 use silver_common::{
     merkle::FixedContainer,
@@ -482,5 +483,27 @@ fn heze_validator_pq_registration() {
 fn heze_builder_pq_registration() {
     run_ssz_static("heze", "BuilderPQRegistration", |ssz| {
         BuilderPqRegistration::read_ssz(ssz).leaf()
+    });
+}
+
+#[test]
+fn pq_validator() {
+    run_ssz_static("pq", "Validator", |ssz| {
+        let validators = FinalizedValidators::try_new_xmss(ssz).unwrap();
+        assert_eq!(validators.validator_count(), 1);
+        let mut group = ValidatorsGroup::new(validators, HashFormat::Progressive);
+        group.roll_fresh().hashed_readers().1.get(0)
+    });
+}
+
+#[test]
+fn pq_beacon_state() {
+    run_ssz_static("pq", "BeaconState", |ssz| {
+        let mut state = BeaconState::decompose_pq(ssz, &SpecConfig::reference()).unwrap();
+        let mut encoded = Vec::new();
+        state.encode_ssz(&mut encoded).unwrap();
+        assert!(encoded == ssz);
+        let id = state.roll_fresh();
+        ssz_hash::hash_tree_root_state(&state.read_view(id))
     });
 }

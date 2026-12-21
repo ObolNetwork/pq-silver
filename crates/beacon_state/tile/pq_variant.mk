@@ -1,6 +1,6 @@
 # No upstream PQ artifact for this commit. Build its executable spec locally
 # and generate just the vectors consumed by the focused Orbit tests.
-PQ_COMMIT := eda0e51e7ff0411b57e2947a285225c4f5ad059a
+PQ_COMMIT := 9954c20cef5b2e7978788f819f6b6e1db1d53a33
 PQ_SPEC_REPO ?= https://github.com/ethereum/consensus-specs.git
 PQ_SPEC := $(CURDIR)/target/consensus-specs-$(PQ_COMMIT)
 PQ_TESTS := $(abspath $(OUTPUT_DIR))/tests

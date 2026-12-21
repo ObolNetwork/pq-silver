@@ -23,9 +23,12 @@ def seed(index):
 
 def validator(spec, index, balance):
     credentials = spec.COMPOUNDING_WITHDRAWAL_PREFIX + bytes(11) + seed(index)[12:]
-    return spec.get_validator_from_deposit(
+    record = spec.get_validator_from_deposit(
         xmss.SkToPk(seed(index)), keys.get_vrf_root(index), credentials, balance
     )
+    assert record.execution_address == seed(index)[12:]
+    assert record.max_effective_balance == spec.MAX_EFFECTIVE_BALANCE_IZAR
+    return record
 
 
 def balance(index):
@@ -94,6 +97,10 @@ def generate(preset, output):
     signed, post = mixed_block(spec, state)
     out = output / preset / "pq" / "sanity" / "blocks" / "orb_devnet_0" / "late_mixed_vote"
     dumper = Dumper()
+    for obj in (state.validators[0], state):
+        case = output / preset / "pq" / "ssz_static" / type(obj).__name__ / "orbit" / "case_0"
+        dumper.dump_ssz(case, "serialized", obj.encode_bytes())
+        dumper.dump_data(case, "roots", {"root": "0x" + obj.hash_tree_root().hex()})
     for name, obj in (("pre", state), ("blocks_0", signed), ("post", post)):
         dumper.dump_ssz(out, name, obj.encode_bytes())
     dumper.dump_cfg(out, "config", config)

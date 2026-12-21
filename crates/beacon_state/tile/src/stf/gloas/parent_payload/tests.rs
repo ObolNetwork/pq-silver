@@ -2,8 +2,8 @@ use hex::FromHex;
 use silver_beacon_state_data::{
     BeaconState, BodyFork, BuilderPreregistration, EpochState, EpochStateFinalized,
     ExecutionPayloadBid, FinalizedValidators, Fork, ForkWriter, HashFormat,
-    PREREGISTRATION_EXPIRY_EPOCHS, ValidatorPreregistration, ValidatorsGroup, Withdrawals,
-    pq::PQ_FORK_VERSION,
+    PREREGISTRATION_EXPIRY_EPOCHS, ValidatorPreregistration, ValidatorsGroup,
+    pq::{PQ_FORK_VERSION, xmss_pubkey_padded},
 };
 use silver_ssz::{
     block_body::BeaconBlockBodyPq,
@@ -96,7 +96,7 @@ fn encode(lists: &[Vec<u8>; 10]) -> Vec<u8> {
 fn full_parent_commits_to_all_three_new_lists_before_applying_them() {
     let mut state = state(0);
     let mut fork = state.fresh_fork_writer();
-    let index = fork.view.append_xmss_validator(&[9; 40], [0; 40], Withdrawals::default());
+    let index = fork.view.append_xmss_validator(xmss_pubkey_padded(&[9; 40]), [0; 40], [0; 20], 0);
     fork.view.validators.set_activation_epoch(index, 0);
     fork.view.validators.set_effective_balance(index, 32_000_000_000);
     fork.view.balances.set(index, 32_000_000_000);

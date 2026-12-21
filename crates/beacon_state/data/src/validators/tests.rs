@@ -581,12 +581,13 @@ fn leaf_hashes_match_validator_hash() {
     }
 }
 
-/// PQ `Validator` records: pubkey, vrf_root, then the shared fields.
 fn xmss_record(i: u8, effective_balance: u64, epoch: u64) -> Vec<u8> {
     let mut record = Vec::with_capacity(VALIDATOR_PQ_SSZ_SIZE);
+    record.push(0);
     record.extend_from_slice(&[i; XMSS_PUBKEY_SIZE]);
     record.extend_from_slice(&[i.wrapping_add(100); VRF_NODE_SIZE]);
-    record.extend_from_slice(&creds(i).0);
+    record.extend_from_slice(&[i; 20]);
+    record.extend_from_slice(&123u64.to_le_bytes());
     record.extend_from_slice(&effective_balance.to_le_bytes());
     record.push(i % 2);
     for _ in 0..4 {
@@ -614,25 +615,12 @@ fn xmss_registry_round_trips_its_ssz() {
 }
 
 #[test]
-fn xmss_leaf_hashes_match_validator_hash() {
-    let ssz: Vec<u8> = (1..=9).flat_map(|i| xmss_record(i, u64::from(i), 4)).collect();
-    let f = FinalizedValidators::try_new_xmss(&ssz).unwrap();
-    for (i, root) in f.leaf_hashes(0..9).into_iter().enumerate() {
-        let mut slashed = [0u8; 32];
-        slashed[0] = (i as u8 + 1) % 2;
-        let fields = [
-            hash_fixed_bytes(&[i as u8 + 1; XMSS_PUBKEY_SIZE]),
-            hash_fixed_bytes(&[i as u8 + 101; VRF_NODE_SIZE]),
-            creds(i as u8 + 1).0,
-            uint64_chunk(i as u64 + 1),
-            slashed,
-            uint64_chunk(4),
-            uint64_chunk(4),
-            uint64_chunk(4),
-            uint64_chunk(4),
-        ];
-        assert_eq!(root, merkleize(&fields), "validator {i}");
-    }
+fn izar_leaf_matches_pyspec_9954c20c() {
+    let f = FinalizedValidators::try_new_xmss(&xmss_record(1, 1, 4)).unwrap();
+    assert_eq!(f.leaf_hashes(0..1)[0], [
+        28, 236, 148, 84, 40, 171, 3, 234, 132, 14, 16, 129, 245, 27, 177, 21, 10, 249, 255, 107,
+        111, 228, 22, 200, 91, 127, 254, 142, 205, 39, 117, 57
+    ]);
 }
 
 #[test]
@@ -643,7 +631,13 @@ fn appended_xmss_validator_hashes_like_a_decoded_one() {
         HashFormat::Progressive,
     );
     let mut wv = g.roll_fresh();
-    let idx = wv.append_xmss(&[3; XMSS_PUBKEY_SIZE], [103; VRF_NODE_SIZE], creds(3));
+    let idx = wv.append_xmss(
+        xmss_pubkey_padded(&[3; XMSS_PUBKEY_SIZE]),
+        [103; VRF_NODE_SIZE],
+        [3; 20],
+        99,
+    );
+    wv.set_max_effective_balance(idx, 123);
     wv.set_effective_balance(idx, 5);
     wv.set_slashed(idx, true);
     for set in [

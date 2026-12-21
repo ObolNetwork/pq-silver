@@ -529,6 +529,22 @@ impl Default for SyncCommittee {
 pub struct Withdrawals(pub B256);
 
 impl Withdrawals {
+    pub fn izar(version: u8, address: &ExecutionAddress, max_effective_balance: u64) -> Self {
+        let mut bytes = [0; 32];
+        bytes[0] = version;
+        bytes[1..9].copy_from_slice(&max_effective_balance.to_le_bytes());
+        bytes[12..].copy_from_slice(address);
+        Self(bytes)
+    }
+
+    pub fn izar_version(&self) -> u8 {
+        self.0[0]
+    }
+
+    pub fn izar_max_effective_balance(&self) -> u64 {
+        u64::from_le_bytes(self.0[1..9].try_into().unwrap())
+    }
+
     pub const ZERO: Self = Self([0u8; 32]);
     pub const BLS_PREFIX: u8 = 0x00;
     pub const ETH1_ADDRESS_PREFIX: u8 = 0x01;

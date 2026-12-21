@@ -1,7 +1,7 @@
 use std::ops::Deref;
 
 use blst::min_pk::PublicKey;
-use silver_ssz::ssz_view::{VRFNode, XMSSPubkey};
+use silver_ssz::ssz_view::VRFNode;
 
 use crate::{
     BalancesWriteView, BlockRoots, BuildersWriteView, Current, EpochId, EpochView, Eth1View,
@@ -10,7 +10,7 @@ use crate::{
     PreregistrationsView, PreregistrationsWriteView, Previous, RandaoMixesWriteView,
     RootsWriteView, SlashingsWriteView, SlotStateWriteView, StateReadView, StateRoots,
     ValidatorsWriteView, Withdrawals,
-    types::{BLSPubkey, Immutable, StateId},
+    types::{BLSPubkey, ExecutionAddress, Immutable, StateId},
 };
 
 /// Owner-side reads exclude concurrent writes through the owner's borrow.
@@ -77,11 +77,13 @@ impl<'a> StateWriterView<'a> {
     /// [`Self::append_validator`] for a PQ registry.
     pub fn append_xmss_validator(
         &mut self,
-        pubkey: &XMSSPubkey,
+        pubkey: BLSPubkey,
         vrf_root: VRFNode,
-        credentials: Withdrawals,
+        execution_address: ExecutionAddress,
+        max_effective_balance: u64,
     ) -> u32 {
-        let idx = self.validators.append_xmss(pubkey, vrf_root, credentials);
+        let idx =
+            self.validators.append_xmss(pubkey, vrf_root, execution_address, max_effective_balance);
         self.append_validator_columns(idx);
         idx
     }
