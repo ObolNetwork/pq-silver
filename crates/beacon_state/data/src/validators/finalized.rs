@@ -12,10 +12,13 @@ use silver_crypto_simd::bls::{G1Point, uncompress_in_g1};
 use silver_ssz::ssz_view::{VRF_NODE_SIZE, XMSS_PUBKEY_SIZE};
 use silver_state_memory::RetainedVec;
 
-use super::scheme::{SchemeColumn, SchemeKey};
+use super::{
+    scheme::{SchemeColumn, SchemeKey},
+    validator_hash_xmss,
+};
 use crate::{
     Withdrawals,
-    merkle::{hash_fixed_bytes, merkleize_each, uint64_chunk},
+    merkle::{merkleize_each, uint64_chunk},
     pq::{KeyScheme, xmss_pubkey, xmss_pubkey_padded},
     slot_state::{EpochBalances, EpochBalancesRow},
     types::{B256, BLSPubkey, Epoch, FAR_FUTURE_EPOCH, validator_capacity},
@@ -64,23 +67,19 @@ pub(super) struct ValidatorInit {
     pub withdrawable_epoch: Epoch,
 }
 
-/// Byte offset of each SSZ `Validator` field after the key fields, packed
-/// contiguously: `withdrawal_credentials[32] | effective_balance:u64 |
-/// slashed:bool | 4 × epoch:u64`. The key fields are `pubkey[48]` before
-/// PQ, and `pubkey | vrf_root` in PQ.
 mod offset {
-    pub const CREDENTIALS: usize = 0;
-    pub const EFFECTIVE_BALANCE: usize = 32;
-    pub const SLASHED: usize = 40;
-    pub const ACTIVATION_ELIGIBILITY_EPOCH: usize = 41;
-    pub const ACTIVATION_EPOCH: usize = 49;
-    pub const EXIT_EPOCH: usize = 57;
-    pub const WITHDRAWABLE_EPOCH: usize = 65;
-    pub const END: usize = 73;
+    pub const EFFECTIVE_BALANCE: usize = 0;
+    pub const SLASHED: usize = 8;
+    pub const ACTIVATION_ELIGIBILITY_EPOCH: usize = 9;
+    pub const ACTIVATION_EPOCH: usize = 17;
+    pub const EXIT_EPOCH: usize = 25;
+    pub const WITHDRAWABLE_EPOCH: usize = 33;
+    pub const END: usize = 41;
 }
 
-const VALIDATOR_SSZ_SIZE: usize = 48 + offset::END;
-pub(crate) const VALIDATOR_PQ_SSZ_SIZE: usize = XMSS_PUBKEY_SIZE + VRF_NODE_SIZE + offset::END;
+const VALIDATOR_SSZ_SIZE: usize = 48 + 32 + offset::END;
+const ADDRESS: usize = 1 + XMSS_PUBKEY_SIZE + VRF_NODE_SIZE;
+pub(crate) const VALIDATOR_PQ_SSZ_SIZE: usize = ADDRESS + 20 + 8 + offset::END;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ValidatorsDecodeError {
@@ -108,13 +107,16 @@ fn record_count(val_bytes: &[u8], size: usize) -> Result<usize, ValidatorsDecode
 }
 
 impl ValidatorInit {
-    fn from_shared_fields(pubkey: BLSPubkey, scheme_key: SchemeKey, shared: &[u8]) -> Self {
+    fn from_shared_fields(
+        pubkey: BLSPubkey,
+        scheme_key: SchemeKey,
+        credentials: Withdrawals,
+        shared: &[u8],
+    ) -> Self {
         Self {
             pubkey,
             scheme_key,
-            credentials: Withdrawals(
-                shared[offset::CREDENTIALS..offset::EFFECTIVE_BALANCE].try_into().unwrap(),
-            ),
+            credentials,
             effective_balance: u64_at(shared, offset::EFFECTIVE_BALANCE),
             slashed: shared[offset::SLASHED] != 0,
             activation_eligibility_epoch: u64_at(shared, offset::ACTIVATION_ELIGIBILITY_EPOCH),
@@ -325,7 +327,8 @@ impl FinalizedValidators {
             Ok(ValidatorInit::from_shared_fields(
                 pubkey,
                 SchemeKey::Bls(pubkey_decompressed),
-                shared,
+                Withdrawals(*shared.first_chunk().unwrap()),
+                &shared[32..],
             ))
         })
     }
@@ -338,9 +341,14 @@ impl FinalizedValidators {
         Self::build(KeyScheme::Xmss, validator_capacity(n), n, |i| {
             let v = &val_bytes[i * VALIDATOR_PQ_SSZ_SIZE..];
             Ok::<_, Infallible>(ValidatorInit::from_shared_fields(
-                xmss_pubkey_padded(v.first_chunk().unwrap()),
-                SchemeKey::Xmss { vrf_root: *v[XMSS_PUBKEY_SIZE..].first_chunk().unwrap() },
-                &v[XMSS_PUBKEY_SIZE + VRF_NODE_SIZE..],
+                xmss_pubkey_padded(v[1..].first_chunk().unwrap()),
+                SchemeKey::Xmss { vrf_root: *v[1 + XMSS_PUBKEY_SIZE..].first_chunk().unwrap() },
+                Withdrawals::izar(
+                    v[0],
+                    v[ADDRESS..].first_chunk().unwrap(),
+                    u64_at(v, ADDRESS + 20),
+                ),
+                &v[ADDRESS + 28..],
             ))
         })
         .map_err(|e| match e {})
@@ -359,11 +367,22 @@ impl FinalizedValidators {
         let record = &mut buf[..self.ssz_record_size()];
         for i in start..end {
             let (keys, shared) = record.split_at_mut(record.len() - offset::END);
+            let withdrawals = &self.val_withdrawal_credentials[i];
             match &self.scheme_keys {
-                SchemeColumn::Bls(_) => keys.copy_from_slice(&self.val_pubkey[i]),
+                SchemeColumn::Bls(_) => {
+                    put(keys, 0, &self.val_pubkey[i]);
+                    put(keys, 48, &withdrawals.0);
+                }
                 SchemeColumn::Xmss(vrf_roots) => {
-                    keys[..XMSS_PUBKEY_SIZE].copy_from_slice(xmss_pubkey(&self.val_pubkey[i]));
-                    keys[XMSS_PUBKEY_SIZE..].copy_from_slice(&vrf_roots[i]);
+                    keys[0] = withdrawals.izar_version();
+                    put(keys, 1, xmss_pubkey(&self.val_pubkey[i]));
+                    put(keys, 1 + XMSS_PUBKEY_SIZE, &vrf_roots[i]);
+                    put(keys, ADDRESS, withdrawals.execution_address());
+                    put(
+                        keys,
+                        ADDRESS + 20,
+                        &withdrawals.izar_max_effective_balance().to_le_bytes(),
+                    );
                 }
             }
             self.put_shared_fields(i, shared);
@@ -373,7 +392,6 @@ impl FinalizedValidators {
     }
 
     fn put_shared_fields(&self, i: usize, shared: &mut [u8]) {
-        put(shared, offset::CREDENTIALS, &self.val_withdrawal_credentials[i].0);
         put(shared, offset::EFFECTIVE_BALANCE, &self.effective_balance[i].to_le_bytes());
         shared[offset::SLASHED] = self.is_slashed(i) as u8;
         let elig = self.activation_eligibility_epoch[i].to_le_bytes();
@@ -496,19 +514,21 @@ impl FinalizedValidators {
                 });
                 merkleize_each(fields.collect(), 8)
             }
-            // Nine fields pad to a 16-leaf tree.
-            SchemeColumn::Xmss(vrf_roots) => {
-                let fields = range.flat_map(|i| {
-                    [
-                        hash_fixed_bytes(xmss_pubkey(&self.val_pubkey[i])),
-                        hash_fixed_bytes(&vrf_roots[i]),
-                    ]
-                    .into_iter()
-                    .chain(shared_fields(i))
-                    .chain([B256::default(); 16 - 9])
-                });
-                merkleize_each(fields.collect(), 16)
-            }
+            SchemeColumn::Xmss(vrf_roots) => range
+                .map(|i| {
+                    validator_hash_xmss(
+                        xmss_pubkey(&self.val_pubkey[i]),
+                        &vrf_roots[i],
+                        &self.val_withdrawal_credentials[i],
+                        self.effective_balance[i],
+                        self.is_slashed(i),
+                        self.activation_eligibility_epoch[i],
+                        self.activation_epoch[i],
+                        self.exit_epoch[i],
+                        self.withdrawable_epoch[i],
+                    )
+                })
+                .collect(),
         }
     }
 

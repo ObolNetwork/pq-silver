@@ -1309,14 +1309,25 @@ impl Json<'_> {
         self.unseparated_quoted_u64(record.balance);
         self.out.extend_from_slice(b",\"status\":\"");
         self.out.extend_from_slice(record.status.name().as_bytes());
-        self.out.extend_from_slice(b"\",\"validator\":{\"pubkey\":");
-        self.unseparated_hex(record.scheme.public_key(&record.pubkey));
+        self.out.extend_from_slice(b"\",\"validator\":{");
+        if record.vrf_root.is_some() {
+            self.out.extend_from_slice(b"\"version\":");
+            self.unseparated_quoted_u64(u64::from(record.withdrawals.izar_version()));
+            self.out.push(b',');
+        }
+        self.out.extend_from_slice(b"\"pubkey\":");
+        self.unseparated_hex(&record.pubkey);
         if let Some(vrf_root) = &record.vrf_root {
             self.out.extend_from_slice(b",\"vrf_root\":");
             self.unseparated_hex(vrf_root);
+            self.out.extend_from_slice(b",\"execution_address\":");
+            self.unseparated_hex(record.withdrawals.execution_address());
+            self.out.extend_from_slice(b",\"max_effective_balance\":");
+            self.unseparated_quoted_u64(record.withdrawals.izar_max_effective_balance());
+        } else {
+            self.out.extend_from_slice(b",\"withdrawal_credentials\":");
+            self.unseparated_hex(&record.withdrawals.0);
         }
-        self.out.extend_from_slice(b",\"withdrawal_credentials\":");
-        self.unseparated_hex(&record.withdrawal_credentials.0);
         self.out.extend_from_slice(b",\"effective_balance\":");
         self.unseparated_quoted_u64(record.effective_balance);
         self.out.extend_from_slice(if lifecycle.slashed {
