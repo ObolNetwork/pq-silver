@@ -9,10 +9,10 @@ use silver_ssz::{
     block_body::BeaconBlockBodyPq,
     ssz_view::{
         BUILDER_DEPOSIT_REQUEST_SIZE, BUILDER_EXIT_REQUEST_SIZE,
-        SET_SWEEP_THRESHOLD_REQUEST_SIZE, BUILDER_PQ_REGISTRATION_REQUEST_SIZE, BUILDER_PREREGISTRATION_REQUEST_SIZE,
-        CONSOLIDATION_REQUEST_SIZE, DEPOSIT_REQUEST_SIZE, VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
-        VALIDATOR_PREREGISTRATION_REQUEST_SIZE, VOLUNTARY_EXIT_REQUEST_SIZE, VRF_PROOF_SIZE,
-        WITHDRAWAL_REQUEST_SIZE, XMSS_SIGNATURE_SIZE,
+        BUILDER_PQ_REGISTRATION_REQUEST_SIZE, BUILDER_PREREGISTRATION_REQUEST_SIZE,
+        CONSOLIDATION_REQUEST_SIZE, DEPOSIT_REQUEST_SIZE, SET_SWEEP_THRESHOLD_REQUEST_SIZE,
+        VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, VALIDATOR_PREREGISTRATION_REQUEST_SIZE,
+        VOLUNTARY_EXIT_REQUEST_SIZE, VRF_PROOF_SIZE, WITHDRAWAL_REQUEST_SIZE, XMSS_SIGNATURE_SIZE,
     },
 };
 
@@ -205,8 +205,8 @@ fn first_pq_block_checks_the_heze_root_and_forbids_each_new_list() {
 #[test]
 fn heze_registrations_are_carried_without_replaying_them_at_izar() {
     let mut lists: [Vec<u8>; 11] = Default::default();
-    lists[5] = vec![5; ORBIT_VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE];
-    lists[6] = vec![6; ORBIT_BUILDER_PQ_REGISTRATION_REQUEST_SIZE];
+    lists[5] = vec![5; VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE];
+    lists[6] = vec![6; BUILDER_PQ_REGISTRATION_REQUEST_SIZE];
     let pq = encode(&lists);
     let heze = encode(&lists[..7]);
     assert_eq!(&*RequestsLayout::Pq.to_layout(&heze), pq);
@@ -222,4 +222,73 @@ fn heze_registrations_are_carried_without_replaying_them_at_izar() {
         assert!(fork.view.pq_registrations.validators.reader().is_empty());
         assert!(fork.view.pq_registrations.builders.reader().is_empty());
     }
+}
+
+fn sweep(key: u8, address: u8, threshold: u64) -> Vec<u8> {
+    [&[address; 20][..], &[key; 40], &threshold.to_le_bytes()].concat()
+}
+
+#[test]
+fn only_authorized_whole_eth_thresholds_covering_the_balance_apply() {
+    let mut state = state(0);
+    let mut fork = state.fresh_fork_writer();
+    let view = &mut fork.view;
+    let eth = EFFECTIVE_BALANCE_INCREMENT;
+    let initial = MIN_ACTIVATION_BALANCE + 8 * eth;
+    let index = view.append_xmss_validator(xmss_pubkey_padded(&[1; 40]), [0; 40], [2; 20], initial);
+    view.balances.set(index, MIN_ACTIVATION_BALANCE + 1);
+    for request in [
+        sweep(3, 2, MAX_EFFECTIVE_BALANCE_IZAR),
+        sweep(1, 3, MAX_EFFECTIVE_BALANCE_IZAR),
+        sweep(1, 2, initial),
+        sweep(1, 2, MIN_ACTIVATION_BALANCE),
+        sweep(1, 2, initial + 1),
+        sweep(1, 2, MAX_EFFECTIVE_BALANCE_IZAR + eth),
+    ] {
+        process_set_sweep_threshold_request(view, request.as_slice().try_into().unwrap());
+        assert_eq!(view.validators.reader().max_effective_balance(0), initial);
+    }
+    view.balances.set(index, 0);
+    let too_low = sweep(1, 2, MIN_ACTIVATION_BALANCE - eth);
+    process_set_sweep_threshold_request(view, too_low.as_slice().try_into().unwrap());
+    assert_eq!(view.validators.reader().max_effective_balance(0), initial);
+    view.balances.set(index, MIN_ACTIVATION_BALANCE);
+    for threshold in [MAX_EFFECTIVE_BALANCE_IZAR, MIN_ACTIVATION_BALANCE] {
+        let request = sweep(1, 2, threshold);
+        process_set_sweep_threshold_request(view, request.as_slice().try_into().unwrap());
+        assert_eq!(view.validators.reader().max_effective_balance(0), threshold);
+    }
+}
+
+#[test]
+fn sweep_thresholds_follow_voluntary_exits_and_apply_in_order() {
+    let mut state = state(0);
+    let mut fork = state.fresh_fork_writer();
+    for key in [1, 2] {
+        let index = fork.view.append_xmss_validator(
+            xmss_pubkey_padded(&[key; 40]),
+            [0; 40],
+            [3; 20],
+            MIN_ACTIVATION_BALANCE,
+        );
+        fork.view.validators.set_activation_epoch(index, 0);
+        fork.view.validators.set_effective_balance(index, MIN_ACTIVATION_BALANCE);
+        fork.view.balances.set(index, MIN_ACTIVATION_BALANCE);
+    }
+    let mut lists: [Vec<u8>; 11] = Default::default();
+    lists[9] = vec![1; 40];
+    let last = MIN_ACTIVATION_BALANCE + EFFECTIVE_BALANCE_INCREMENT;
+    lists[10] = [
+        sweep(1, 3, MAX_EFFECTIVE_BALANCE_IZAR),
+        sweep(2, 3, MAX_EFFECTIVE_BALANCE_IZAR),
+        sweep(2, 3, last),
+    ]
+    .concat();
+    let requests = encode(&lists);
+    process(&mut fork, PARENT_HASH, ExecutionRequestsPqView::hash_tree_root(&requests), &requests)
+        .unwrap();
+    let validators = fork.view.validators.reader();
+    assert_ne!(validators.exit_epoch(0), FAR_FUTURE_EPOCH);
+    assert_eq!(validators.max_effective_balance(0), MIN_ACTIVATION_BALANCE);
+    assert_eq!(validators.max_effective_balance(1), last);
 }

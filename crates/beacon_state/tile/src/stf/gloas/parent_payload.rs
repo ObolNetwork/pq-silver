@@ -1,6 +1,7 @@
 use silver_beacon_state_data::{
-    B256, BodyOffsets, BuilderPendingWithdrawal, EpochView, ForkName, SLOTS_PER_EPOCH, Slot,
-    SpecConfig, StateWriterView,
+    B256, BodyOffsets, BuilderPendingWithdrawal, EFFECTIVE_BALANCE_INCREMENT, EpochView,
+    FAR_FUTURE_EPOCH, ForkName, MAX_EFFECTIVE_BALANCE_IZAR, SLOTS_PER_EPOCH, Slot, SpecConfig,
+    StateWriterView, pq::xmss_pubkey_padded,
 };
 use silver_common::{
     ssz_hash_gloas::{
@@ -9,7 +10,9 @@ use silver_common::{
     ssz_hash_pq::{
         EMPTY_EXECUTION_REQUESTS_PQ, EMPTY_EXECUTION_REQUESTS_PQ_ROOT, ExecutionRequestsPqView,
     },
-    ssz_view::ExecutionPayloadBidView,
+    ssz_view::{
+        ExecutionPayloadBidView, SET_SWEEP_THRESHOLD_REQUEST_SIZE, SetSweepThresholdRequestView,
+    },
 };
 
 use super::builders::{
@@ -19,6 +22,7 @@ use super::builders::{
 use crate::{
     error::ParentExecutionPayloadError as E,
     stf::{
+        MIN_ACTIVATION_BALANCE,
         heze::{
             process_builder_pq_registration_requests, process_validator_pq_registration_requests,
         },
@@ -221,7 +225,7 @@ pub(crate) fn apply_parent_execution_payload(
         validator_requests,
         builder_requests,
         voluntary_exits,
-        _sweep_thresholds,
+        sweep_thresholds,
     ] = layout.sections(requests);
     process_deposit_requests(view, deposits);
     process_withdrawal_requests(view, cfg, withdrawals);
@@ -246,6 +250,9 @@ pub(crate) fn apply_parent_execution_payload(
             process_validator_preregistration_requests(view, validator_requests);
             process_builder_preregistration_requests(view, builder_requests);
             process_voluntary_exit_requests(view, cfg, voluntary_exits);
+            for request in sweep_thresholds.as_chunks::<SET_SWEEP_THRESHOLD_REQUEST_SIZE>().0 {
+                process_set_sweep_threshold_request(view, request);
+            }
         }
         RequestsLayout::Heze => {
             process_validator_pq_registration_requests(view, validator_registrations);
@@ -257,6 +264,34 @@ pub(crate) fn apply_parent_execution_payload(
     let slot = view.slot.state_mut();
     slot.set_payload_available(parent_slot, true);
     slot.latest_block_hash = parent_block_hash;
+}
+
+fn process_set_sweep_threshold_request(
+    view: &mut StateWriterView,
+    request: &[u8; SET_SWEEP_THRESHOLD_REQUEST_SIZE],
+) {
+    let threshold = SetSweepThresholdRequestView::threshold(request);
+    if !(MIN_ACTIVATION_BALANCE..=MAX_EFFECTIVE_BALANCE_IZAR).contains(&threshold) ||
+        !threshold.is_multiple_of(EFFECTIVE_BALANCE_INCREMENT)
+    {
+        return;
+    }
+
+    let validators = view.validators.reader();
+    let pubkey = xmss_pubkey_padded(SetSweepThresholdRequestView::validator_pubkey(request));
+    let Some(index) = validators.find_by_pubkey(&pubkey) else {
+        return;
+    };
+    let ix = index as usize;
+    if validators.execution_address(ix) !=
+        Some(SetSweepThresholdRequestView::source_address(request)) ||
+        validators.exit_epoch(ix) != FAR_FUTURE_EPOCH ||
+        validators.max_effective_balance(ix) == threshold ||
+        threshold < view.balances.get(ix)
+    {
+        return;
+    }
+    view.validators.set_max_effective_balance(index, threshold);
 }
 
 #[cfg(test)]
