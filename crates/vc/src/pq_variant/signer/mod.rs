@@ -1,3 +1,4 @@
+mod bls;
 mod leaf_guard;
 mod load;
 mod remote_cache;
@@ -121,7 +122,12 @@ impl Signer {
         };
         let leaf = match (request.purpose, request.work) {
             (SignPurpose::Randao { .. }, KeyWork::VrfProof) => None,
-            (SignPurpose::Aggregate { .. } | SignPurpose::Randao { .. }, _) |
+            (
+                SignPurpose::Selection { .. } |
+                SignPurpose::Aggregate { .. } |
+                SignPurpose::Randao { .. },
+                _,
+            ) |
             (_, KeyWork::VrfProof) => return Submitted::Refused,
             (_, KeyWork::Sign { signing_root }) => {
                 let Some(leaf) = self.keys[key].guard.reserve(request, signing_root) else {

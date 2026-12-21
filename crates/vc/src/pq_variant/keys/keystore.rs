@@ -5,9 +5,10 @@ use std::{
 };
 
 use aes::{
-    Aes256,
+    Aes128, Aes256,
     cipher::{KeyIvInit, StreamCipher},
 };
+use blst::min_pk::SecretKey;
 use hmac::Hmac;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -63,6 +64,7 @@ pub fn load(
 #[derive(Deserialize)]
 struct Keystore {
     crypto: Crypto,
+    #[serde(default)]
     scheme: String,
     pubkey: String,
     path: String,
@@ -91,6 +93,12 @@ struct KdfParams {
     #[serde(default)]
     prf: String,
     salt: String,
+    #[serde(default)]
+    n: u32,
+    #[serde(default)]
+    r: u32,
+    #[serde(default)]
+    p: u32,
 }
 
 #[derive(Deserialize)]
@@ -128,7 +136,7 @@ fn open(
         .ok_or_else(|| format!("no password for 0x{pubkey_hex} in {}", secrets.display()))?;
     let password = Zeroizing::new(fs::read_to_string(password_path).map_err(|e| e.to_string())?);
     let mode = fs::metadata(password_path).map_err(|e| e.to_string())?.permissions().mode();
-    let account_seed = decrypt(&keystore.crypto, &normalised(&password))?;
+    let account_seed = decrypt(&keystore.crypto, &normalised(&password), false)?;
     let key = AccountSeed::new(account_seed).into_key(Some(pubkey), keystore_path.to_owned());
     Ok((key, mode & 0o077 != 0))
 }
@@ -145,21 +153,35 @@ fn normalised(password: &str) -> Zeroizing<Vec<u8>> {
     bytes
 }
 
-/// ERC-8519: a 64-byte decryption key whose first half is the AES-256 key
-/// and whose second half verifies the password.
-fn decrypt(crypto: &Crypto, password: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
+pub fn bls(path: &Path, secrets: &Path) -> Result<SecretKey, Error> {
+    let store: Keystore = serde_json::from_slice(&fs::read(path)?)?;
+    let mut public = [0; 48];
+    hex::decode_to_slice(store.pubkey.trim_start_matches("0x"), &mut public)
+        .map_err(|_| Error::ConfigError("invalid BLS public key".into()))?;
+    if store.version != 4 {
+        return Err(Error::ConfigError("expected an EIP-2335 version 4 keystore".into()));
+    }
+    let name = hex::encode(public);
+    let password = Zeroizing::new(
+        fs::read_to_string(secrets.join(format!("0x{name}")))
+            .or_else(|_| fs::read_to_string(secrets.join(name)))?,
+    );
+    let secret =
+        decrypt(&store.crypto, &normalised(&password), true).map_err(Error::ConfigError)?;
+    let key = SecretKey::from_bytes(&*secret)
+        .map_err(|_| Error::ConfigError("invalid BLS secret key".into()))?;
+    if key.sk_to_pk().to_bytes() != public {
+        return Err(Error::ConfigError("BLS secret does not match keystore pubkey".into()));
+    }
+    Ok(key)
+}
+
+fn decrypt(crypto: &Crypto, password: &[u8], bls: bool) -> Result<Zeroizing<[u8; 32]>, String> {
     let Crypto { kdf, checksum, cipher } = crypto;
-    if kdf.function != "pbkdf2" || kdf.params.prf != "hmac-sha256" || kdf.params.dklen != 64 {
-        return Err(format!("kdf {} is not pbkdf2 with hmac-sha256 to 64 bytes", kdf.function));
-    }
-    if kdf.params.c == 0 {
-        return Err("pbkdf2 with no rounds".into());
-    }
-    if checksum.function != "sha256" || cipher.function != "aes-256-ctr" {
-        return Err(format!(
-            "{} and {} are not sha256 and aes-256-ctr",
-            checksum.function, cipher.function
-        ));
+    let len = if bls { 32 } else { 64 };
+    let algorithm = if bls { "aes-128-ctr" } else { "aes-256-ctr" };
+    if kdf.params.dklen != len || checksum.function != "sha256" || cipher.function != algorithm {
+        return Err(format!("expected {len} derived bytes, sha256 and {algorithm}"));
     }
     let hex = |field: &str, text: &str| {
         hex::decode(text.trim_start_matches("0x")).map_err(|_| format!("{field} is not hex"))
@@ -174,13 +196,38 @@ fn decrypt(crypto: &Crypto, password: &[u8]) -> Result<Zeroizing<[u8; 32]>, Stri
     );
 
     let mut key = Zeroizing::new([0; 64]);
-    pbkdf2::<Hmac<Sha256>>(password, &salt, kdf.params.c, &mut *key);
-    let sum = Sha256::new().chain_update(&key[32..]).chain_update(*secret).finalize();
+    let params = &kdf.params;
+    match kdf.function.as_str() {
+        "pbkdf2" if params.c == 0 => return Err("pbkdf2 with no rounds".into()),
+        "pbkdf2" if params.prf == "hmac-sha256" && params.c > 0 => {
+            pbkdf2::<Hmac<Sha256>>(password, &salt, params.c, &mut key[..len]);
+        }
+        "scrypt"
+            if bls &&
+                params.n.is_power_of_two() &&
+                u64::from(params.n) * u64::from(params.r) <= 1 << 23 &&
+                params.p <= 32 =>
+        {
+            let settings = scrypt::Params::new(params.n.ilog2() as u8, params.r, params.p, len)
+                .map_err(|_| "invalid scrypt parameters")?;
+            scrypt::scrypt(password, &salt, &settings, &mut key[..len])
+                .map_err(|_| "invalid scrypt output")?;
+        }
+        _ => return Err(format!("unsupported {} parameters", kdf.function)),
+    }
+    let sum = Sha256::new().chain_update(&key[len / 2..len]).chain_update(*secret).finalize();
     if sum[..] != expected[..] {
         return Err("wrong password: checksum mismatch".into());
     }
-    let key: &[u8; 32] = key[..32].try_into().expect("32 bytes");
-    ctr::Ctr128BE::<Aes256>::new(key.into(), &iv.into()).apply_keystream(&mut *secret);
+    if bls {
+        ctr::Ctr128BE::<Aes128>::new_from_slices(&key[..16], &iv)
+            .unwrap()
+            .apply_keystream(&mut *secret);
+    } else {
+        ctr::Ctr128BE::<Aes256>::new_from_slices(&key[..32], &iv)
+            .unwrap()
+            .apply_keystream(&mut *secret);
+    }
     Ok(secret)
 }
 
@@ -188,6 +235,25 @@ fn decrypt(crypto: &Crypto, password: &[u8]) -> Result<Zeroizing<[u8; 32]>, Stri
 mod tests {
     use super::*;
     use crate::keys::Shard;
+
+    #[test]
+    fn eip_2335_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voting-keystore.json");
+        for vector in [
+            r#"{"crypto":{"kdf":{"function":"scrypt","params":{"dklen":32,"n":262144,"p":1,"r":8,"salt":"d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"},"message":""},"checksum":{"function":"sha256","params":{},"message":"d2217fe5f3e9a1e34581ef8a78f7c9928e436d36dacc5e846690a5581e8ea484"},"cipher":{"function":"aes-128-ctr","params":{"iv":"264daa3f303d7259501c93d997d84fe6"},"message":"06ae90d55fe0a6e9c5c3bc5b170827b2e5cce3929ed3f116c2811e6366dfe20f"}},"description":"This is a test keystore that uses scrypt to secure the secret.","pubkey":"9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07","path":"m/12381/60/3141592653/589793238","uuid":"1d85ae20-35c5-4611-98e8-aa14a633906f","version":4}"#,
+            r#"{"crypto":{"kdf":{"function":"pbkdf2","params":{"dklen":32,"c":262144,"prf":"hmac-sha256","salt":"d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"},"message":""},"checksum":{"function":"sha256","params":{},"message":"8a9f5d9912ed7e75ea794bc5a89bca5f193721d30868ade6f73043c6ea6febf1"},"cipher":{"function":"aes-128-ctr","params":{"iv":"264daa3f303d7259501c93d997d84fe6"},"message":"cee03fde2af33149775b7223e7845e4fb2c8ae1792e5f99fe9ecf474cc8c16ad"}},"description":"This is a test keystore that uses PBKDF2 to secure the secret.","pubkey":"9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07","path":"m/12381/60/0/0","uuid":"64625def-3331-4eea-ab6f-782f3ed16a83","version":4}"#,
+        ] {
+            let store: Keystore = serde_json::from_str(vector).unwrap();
+            fs::write(&path, vector).unwrap();
+            fs::write(dir.path().join(store.pubkey), "𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑\n").unwrap();
+            let key = bls(&path, dir.path()).unwrap();
+            assert_eq!(
+                hex::encode(key.to_bytes()),
+                "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+            );
+        }
+    }
 
     /// ERC-8519's PBKDF2 test vector: the account seed of ERC-8517's test
     /// case 0, with eth2-val-tools' public key for leaves 0 through 15.
@@ -218,16 +284,21 @@ mod tests {
     #[test]
     fn decrypts_the_erc_8519_pbkdf2_vector() {
         let keystore: Keystore = serde_json::from_str(VECTOR).unwrap();
-        let secret = decrypt(&keystore.crypto, "testpassword🔑".as_bytes()).unwrap();
+        let secret = decrypt(&keystore.crypto, "testpassword🔑".as_bytes(), false).unwrap();
         assert_eq!(hex::encode(*secret), ACCOUNT_SEED);
         let as_written = normalised("𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑");
-        assert_eq!(hex::encode(*decrypt(&keystore.crypto, &as_written).unwrap()), ACCOUNT_SEED);
-        assert!(decrypt(&keystore.crypto, b"wrong").unwrap_err().contains("checksum"));
+        assert_eq!(
+            hex::encode(*decrypt(&keystore.crypto, &as_written, false).unwrap()),
+            ACCOUNT_SEED
+        );
+        assert!(decrypt(&keystore.crypto, b"wrong", false).unwrap_err().contains("checksum"));
 
         let no_rounds: Keystore =
             serde_json::from_str(&VECTOR.replace(r#""c": 262144, "#, "")).unwrap();
         assert!(
-            decrypt(&no_rounds.crypto, "testpassword🔑".as_bytes()).unwrap_err().contains("rounds")
+            decrypt(&no_rounds.crypto, "testpassword🔑".as_bytes(), false)
+                .unwrap_err()
+                .contains("rounds")
         );
     }
 

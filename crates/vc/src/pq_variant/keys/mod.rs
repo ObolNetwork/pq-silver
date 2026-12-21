@@ -1,6 +1,6 @@
 mod account_seed;
 mod json;
-mod keystore;
+pub(crate) mod keystore;
 mod mnemonic;
 
 use std::{

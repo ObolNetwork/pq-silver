@@ -1,12 +1,15 @@
+mod aggregations;
 mod observations;
 mod proposer;
+mod registrations;
 mod round;
 mod schedule;
 mod validators;
 
-use silver_beacon_state_data::bls::{DOMAIN_BEACON_ATTESTER, DOMAIN_PTC_ATTESTER};
+use silver_beacon_state_data::bls::{DOMAIN_BEACON_ATTESTER, DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO};
 use silver_common::{
     SLOTS_PER_EPOCH,
+    merkle::uint64_chunk,
     ssz_hash::hash_attestation_data,
     ssz_view::{AttestationDataView, PayloadAttestationDataView, XMSSPubkey},
     vc_spine::{
@@ -32,6 +35,7 @@ use crate::{
 };
 
 pub struct Duties {
+    aggregates: aggregations::Aggregations,
     domains: SigningDomains,
     slot_duration_ms: u64,
     clock: Option<DutyClock>,
@@ -46,12 +50,19 @@ pub struct Duties {
 impl Duties {
     /// `pubkeys` sorted.
     pub fn new(config: &Config, pubkeys: Vec<XMSSPubkey>) -> Self {
+        let mut schedule = DutySchedule::new(config.proposals.is_some());
+        schedule.pq_epoch = config.spec.pq_fork_epoch;
         Self {
+            aggregates: Default::default(),
             domains: SigningDomains::new(&config.spec, config.genesis_validators_root),
             slot_duration_ms: config.spec.slot_duration_ms(),
             clock: None,
-            validators: Validators::new(pubkeys),
-            schedule: DutySchedule::new(config.proposals.is_some()),
+            validators: if config.signer.identities.is_empty() {
+                Validators::new(pubkeys)
+            } else {
+                Validators::mapped(config.signer.identities.clone())
+            },
+            schedule,
             attestations: DataRound::new("attestations"),
             payload_attestations: DataRound::new("payload attestations"),
             proposer: config.proposals.map(Proposer::new),
@@ -72,13 +83,26 @@ impl Duties {
     pub fn on_beacon_event(&mut self, event: BeaconEvent<'_>, signs: &mut SignRequests) {
         let slot = self.clock.as_ref().map_or(0, DutyClock::current_slot);
         match event {
+            BeaconEvent::Registrations { body } => {
+                registrations::check(&self.validators.identities, body)
+            }
+            BeaconEvent::Aggregate { id, body } => {
+                self.aggregates.answer(id, body, &self.domains, &self.validators, signs)
+            }
             BeaconEvent::ValidatorIndices { id, validators } => {
                 if self.validators.on_indices(id, &validators) {
                     self.indices_learned();
                 }
             }
             BeaconEvent::AttesterDuties { id, duties } => {
-                self.schedule.on_duties(id, &duties, &self.validators, slot)
+                self.schedule.on_duties(id, &duties, &self.validators, slot);
+                self.aggregates.select(
+                    slot,
+                    &self.schedule,
+                    &self.validators,
+                    &self.domains,
+                    signs,
+                );
             }
             BeaconEvent::AttestationData { id, data } => self.sign_attestations(id, &data, signs),
             BeaconEvent::ProposerDuties { id, duties } => {
@@ -141,8 +165,16 @@ impl Duties {
             report.signed[request.purpose.kind() as usize].record(answer);
         }
         let signature = match answer {
-            SignAnswer::Signature(signature) => Some(signature),
-            SignAnswer::VrfProof(_) | SignAnswer::Refused => None,
+            SignAnswer::Signature(signature) if self.domains.spec.is_pq_at_slot(slot) => {
+                Some(signature.as_slice())
+            }
+            SignAnswer::Bls(signature) if !self.domains.spec.is_pq_at_slot(slot) => {
+                Some(signature.as_slice())
+            }
+            SignAnswer::Signature(_) |
+            SignAnswer::Bls(_) |
+            SignAnswer::VrfProof(_) |
+            SignAnswer::Refused => None,
         };
         match request.purpose {
             SignPurpose::Attestation { validator_index, committee_index, .. } => {
@@ -158,7 +190,12 @@ impl Duties {
                     );
                 }
             }
-            SignPurpose::Aggregate { .. } => {}
+            SignPurpose::Selection { validator_index } => {
+                self.aggregates.selected(slot, validator_index, signature, requests)
+            }
+            SignPurpose::Aggregate { served, .. } => {
+                self.aggregates.publish(slot, served, signature, requests)
+            }
             SignPurpose::PayloadAttestation { validator_index } => {
                 if let (Some(signature), Some(data)) =
                     (signature, self.payload_attestations.signed_json(slot))
@@ -186,8 +223,10 @@ impl Duties {
             }
             SignPurpose::Randao { validator_index } => {
                 let proof = match answer {
-                    SignAnswer::VrfProof(proof) => Some(proof),
-                    SignAnswer::Signature(_) | SignAnswer::Refused => None,
+                    SignAnswer::VrfProof(proof) if self.domains.spec.is_pq_at_slot(slot) => {
+                        Some(proof.as_slice())
+                    }
+                    _ => signature,
                 };
                 self.schedule.on_randao(slot, validator_index, proof);
             }
@@ -233,7 +272,7 @@ impl Duties {
             indices_known: self.validators.known() as u32,
             duties: SlotDuties {
                 attesters: attesters.len() as u32,
-                aggregators: 0,
+                aggregators: self.aggregates.count(slot),
                 ptc: ptc.len() as u32,
                 proposers,
             },
@@ -270,11 +309,27 @@ impl Duties {
 
         self.schedule.request_due(slot, &self.validators, requests);
         self.schedule.subscriptions_due(slot, requests);
+        self.aggregates.fetch(slot, self.attestations.signed_root(slot), requests);
         self.fetch_due_data(slot, requests);
 
         let Self { domains, validators, schedule, proposer, .. } = self;
         schedule.ask_randao(|duty| {
-            signs.vrf_proof(duty.slot, duty.validator_index, validators.pubkey(duty.key))
+            let key = validators.pubkey(duty.key);
+            if domains.spec.is_pq_at_slot(duty.slot) {
+                signs.vrf_proof(duty.slot, duty.validator_index, key)
+            } else {
+                let root = domains.signing_root(
+                    DOMAIN_RANDAO,
+                    duty.slot,
+                    &uint64_chunk(duty.slot / SLOTS_PER_EPOCH),
+                );
+                signs.sign(
+                    duty.slot,
+                    SignPurpose::Randao { validator_index: duty.validator_index },
+                    key,
+                    root,
+                );
+            }
         });
         if let Some(proposer) = proposer {
             proposer.prepare(slot, validators, requests);
@@ -296,6 +351,13 @@ impl Duties {
                 let epoch = slot / SLOTS_PER_EPOCH;
                 self.validators.request_indices(epoch, requests);
                 self.schedule.roll(epoch);
+                if slot.is_multiple_of(SLOTS_PER_EPOCH) &&
+                    epoch >= self.domains.spec.heze_fork_epoch &&
+                    epoch < self.domains.spec.pq_fork_epoch &&
+                    self.validators.any_index_known()
+                {
+                    requests.registrations(self.validators.known_indices());
+                }
                 if let Some(proposer) = &mut self.proposer {
                     if slot.is_multiple_of(SLOTS_PER_EPOCH) {
                         proposer.prepare_again();
@@ -304,6 +366,7 @@ impl Duties {
                 }
                 return ended;
             }
+            DutyPhase::AggregateDue => self.aggregates.due(slot),
             DutyPhase::AttestationDue => self.attestations.due(slot),
             DutyPhase::PayloadAttestationDue => self.payload_attestations.due(slot),
         }
@@ -347,7 +410,7 @@ impl Duties {
             (BeaconRequest::PrepareProposers, Some(proposer)) if accepted => {
                 proposer.on_prepared(id)
             }
-            (BeaconRequest::PublishBlock, Some(proposer)) => {
+            (BeaconRequest::PublishBlock(_), Some(proposer)) => {
                 proposer.on_block_answered(id, accepted, validators, domains, signs)
             }
             (BeaconRequest::PublishEnvelope { .. }, Some(proposer)) => {
@@ -365,6 +428,8 @@ impl Duties {
         signs: &mut SignRequests,
     ) {
         match request {
+            BeaconRequest::Registrations => silver_log::warn!("PQ registration lookup failed"),
+            BeaconRequest::Aggregate => {}
             BeaconRequest::ValidatorIndices => self.validators.on_failed(id),
             BeaconRequest::AttesterDuties |
             BeaconRequest::ProposerDuties |
@@ -377,13 +442,13 @@ impl Duties {
                     proposer.on_prepare_failed(id, slot);
                 }
             }
-            BeaconRequest::ProduceBlock => {
+            BeaconRequest::ProduceBlock(_) => {
                 if let Some(proposer) = &mut self.proposer {
                     proposer.on_produce_failed(id);
                 }
             }
             BeaconRequest::Publish(_) |
-            BeaconRequest::PublishBlock |
+            BeaconRequest::PublishBlock(_) |
             BeaconRequest::PublishEnvelope { .. } => self.on_answered(id, request, false, signs),
         }
     }
@@ -509,7 +574,8 @@ mod tests {
     }
 
     fn signing_root(domain_type: u32, root: &[u8; 32]) -> [u8; 32] {
-        let version = SpecConfig::mainnet().fork_version_at(SLOT / SLOTS_PER_EPOCH);
+        let version = SpecConfig { pq_fork_epoch: 0, ..SpecConfig::mainnet() }
+            .fork_version_at(SLOT / SLOTS_PER_EPOCH);
         compute_signing_root(root, &compute_domain(domain_type, version, &GVR))
     }
 
@@ -519,7 +585,7 @@ mod tests {
         fn attesters() -> Self {
             let config = Config {
                 telemetry: None,
-                spec: SpecConfig::mainnet(),
+                spec: SpecConfig { pq_fork_epoch: 0, ..SpecConfig::mainnet() },
                 genesis_validators_root: GVR,
                 beacon_node: "http://localhost:5052".into(),
                 signer: SignerConfig::default(),
@@ -1091,7 +1157,7 @@ mod tests {
             [&signed_at.to_le_bytes()[..], &[0xb1; XMSS_SIGNATURE_SIZE], &block].concat();
         assert_eq!(publish[0].2, expected);
 
-        harness.accept(publish[0].0, BeaconRequest::PublishBlock);
+        harness.accept(publish[0].0, BeaconRequest::PublishBlock(silver_common::ForkName::Pq));
         let signing = harness.signing();
         let envelope_root = ExecutionPayloadEnvelopeView::hash_tree_root_pq(&envelope);
         assert_eq!(signing[0].work, KeyWork::Sign {
@@ -1108,7 +1174,10 @@ mod tests {
         assert_eq!(outcome.stage, ProposalStage::PublishingEnvelope);
         assert_eq!(outcome.block_root, block_root);
 
-        harness.accept(envelope_publish[0].0, BeaconRequest::PublishEnvelope { blobs: false });
+        harness.accept(envelope_publish[0].0, BeaconRequest::PublishEnvelope {
+            blobs: false,
+            fork: silver_common::ForkName::Pq,
+        });
         assert_eq!(harness.proposer().outcome(SLOT).stage, ProposalStage::Published);
         assert_eq!(harness.proposer().outcome(SLOT + 1), ProposalOutcome::default());
     }

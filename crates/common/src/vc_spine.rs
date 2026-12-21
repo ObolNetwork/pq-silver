@@ -58,6 +58,7 @@ pub struct SignRequest {
 #[repr(C, u8)]
 pub enum SignPurpose {
     Attestation { validator_index: u64, committee_index: u64, source_epoch: u64 },
+    Selection { validator_index: u64 },
     Aggregate { validator_index: u64, served: ServedAggregate },
     PayloadAttestation { validator_index: u64 },
     ProposerPreferences { validator_index: u64, dependent_root: [u8; 32] },
@@ -70,7 +71,7 @@ impl SignPurpose {
     pub fn kind(&self) -> SignKind {
         match self {
             Self::Attestation { .. } => SignKind::Attestation,
-            Self::Aggregate { .. } => SignKind::Aggregate,
+            Self::Selection { .. } | Self::Aggregate { .. } => SignKind::Aggregate,
             Self::PayloadAttestation { .. } => SignKind::PayloadAttestation,
             Self::ProposerPreferences { .. } => SignKind::ProposerPreferences,
             Self::Randao { .. } => SignKind::Randao,
@@ -151,6 +152,7 @@ pub enum KeyWork {
 #[repr(C, u8)]
 pub enum SignAnswer {
     Signature(XMSSSignature),
+    Bls([u8; 96]),
     VrfProof(VRFProof),
     Refused,
 }
@@ -221,7 +223,9 @@ impl SignCount {
     pub fn record(&mut self, answer: &SignAnswer) {
         match answer {
             SignAnswer::Refused => self.refused += 1,
-            SignAnswer::Signature(_) | SignAnswer::VrfProof(_) => self.signed += 1,
+            SignAnswer::Bls(_) | SignAnswer::Signature(_) | SignAnswer::VrfProof(_) => {
+                self.signed += 1
+            }
         }
     }
 }
@@ -296,6 +300,7 @@ impl NextProposals {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
 #[repr(u8)]
 pub enum BeaconCall {
+    Registrations,
     ValidatorIndices,
     AttesterDuties,
     ProposerDuties,
@@ -315,7 +320,8 @@ pub enum BeaconCall {
 }
 
 impl BeaconCall {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
+        Self::Registrations,
         Self::ValidatorIndices,
         Self::AttesterDuties,
         Self::ProposerDuties,
@@ -337,6 +343,7 @@ impl BeaconCall {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Registrations => "PQ registrations",
             Self::ValidatorIndices => "validator indices",
             Self::AttesterDuties => "attester duties",
             Self::ProposerDuties => "proposer duties",

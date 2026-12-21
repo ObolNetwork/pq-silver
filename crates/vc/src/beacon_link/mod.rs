@@ -26,7 +26,7 @@ pub use self::{
     event_stream::Head,
     events::{
         AttestationData, AttesterDuties, BeaconEvent, PayloadAttestationData, ProducedBlock,
-        SlotDuties, ValidatorIndices,
+        SlotDuties, ValidatorIndices, aggregate,
     },
     requests::{BeaconRequest, BeaconRequests, CommitteeSubscription, RequestId},
 };

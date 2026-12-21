@@ -6,12 +6,10 @@ use std::{
 };
 
 use flux_network::http::HttpResponse;
+use silver_chain_spec::SpecConfig;
 use silver_common::{
     ForkName,
-    ssz_view::{
-        PROPOSER_PREFERENCES_SIZE, ProposerPreferencesView, VRFProof, XMSS_SIGNATURE_SIZE,
-        XMSSPubkey, XMSSSignature,
-    },
+    ssz_view::{PROPOSER_PREFERENCES_SIZE, ProposerPreferencesView, XMSSPubkey},
     vc_spine::BeaconCall,
 };
 
@@ -31,18 +29,21 @@ pub struct RequestId(u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BeaconRequest {
+    Registrations,
+    Aggregate,
     ValidatorIndices,
     AttesterDuties,
     AttestationData,
     CommitteeSubscriptions,
     ProposerDuties,
     PrepareProposers,
-    ProduceBlock,
-    PublishBlock,
+    ProduceBlock(ForkName),
+    PublishBlock(ForkName),
     PtcDuties,
     PayloadAttestationData,
     /// With its blobs, or bare.
     PublishEnvelope {
+        fork: ForkName,
         blobs: bool,
     },
     Publish(Batch),
@@ -51,6 +52,7 @@ pub enum BeaconRequest {
 /// Signed objects of one kind and slot, published in one request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Batch {
+    pub fork: ForkName,
     pub kind: Published,
     pub slot: u64,
     pub count: u32,
@@ -58,6 +60,7 @@ pub struct Batch {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Published {
+    Aggregates,
     Attestations,
     PayloadAttestations,
     ProposerPreferences,
@@ -66,6 +69,7 @@ pub enum Published {
 impl Published {
     fn path(self) -> &'static str {
         match self {
+            Self::Aggregates => "/eth/v2/validator/aggregate_and_proofs",
             Self::Attestations => "/eth/v2/beacon/pool/attestations",
             Self::PayloadAttestations => "/eth/v1/beacon/pool/payload_attestations",
             Self::ProposerPreferences => "/eth/v1/validator/proposer_preferences",
@@ -76,13 +80,17 @@ impl Published {
 impl BeaconRequest {
     pub fn method(self) -> &'static str {
         match self {
-            Self::AttestationData | Self::ProposerDuties | Self::PayloadAttestationData => "GET",
+            Self::Aggregate |
+            Self::AttestationData |
+            Self::ProposerDuties |
+            Self::PayloadAttestationData => "GET",
+            Self::Registrations |
             Self::ValidatorIndices |
             Self::AttesterDuties |
             Self::CommitteeSubscriptions |
             Self::PrepareProposers |
-            Self::ProduceBlock |
-            Self::PublishBlock |
+            Self::ProduceBlock(_) |
+            Self::PublishBlock(_) |
             Self::PtcDuties |
             Self::PublishEnvelope { .. } |
             Self::Publish(_) => "POST",
@@ -91,10 +99,12 @@ impl BeaconRequest {
 
     pub fn consensus_version(self) -> Option<&'static str> {
         match self {
-            Self::ProduceBlock |
-            Self::PublishBlock |
-            Self::PublishEnvelope { .. } |
-            Self::Publish(_) => Some(ForkName::Pq.name()),
+            Self::ProduceBlock(fork) |
+            Self::PublishBlock(fork) |
+            Self::PublishEnvelope { fork, .. } |
+            Self::Publish(Batch { fork, .. }) => Some(fork.name()),
+            Self::Aggregate => None,
+            Self::Registrations |
             Self::ValidatorIndices |
             Self::AttesterDuties |
             Self::AttestationData |
@@ -108,18 +118,21 @@ impl BeaconRequest {
 
     pub fn call(self) -> BeaconCall {
         match self {
+            Self::Registrations => BeaconCall::Registrations,
+            Self::Aggregate => BeaconCall::AggregateAttestation,
             Self::ValidatorIndices => BeaconCall::ValidatorIndices,
             Self::AttesterDuties => BeaconCall::AttesterDuties,
             Self::AttestationData => BeaconCall::AttestationData,
             Self::CommitteeSubscriptions => BeaconCall::Subscriptions,
             Self::ProposerDuties => BeaconCall::ProposerDuties,
             Self::PrepareProposers => BeaconCall::PrepareProposers,
-            Self::ProduceBlock => BeaconCall::ProduceBlock,
-            Self::PublishBlock => BeaconCall::PublishBlock,
+            Self::ProduceBlock(_) => BeaconCall::ProduceBlock,
+            Self::PublishBlock(_) => BeaconCall::PublishBlock,
             Self::PtcDuties => BeaconCall::PtcDuties,
             Self::PayloadAttestationData => BeaconCall::PayloadAttestationData,
             Self::PublishEnvelope { .. } => BeaconCall::PublishEnvelope,
             Self::Publish(Batch { kind, .. }) => match kind {
+                Published::Aggregates => BeaconCall::PublishAggregates,
                 Published::Attestations => BeaconCall::PublishAttestations,
                 Published::PayloadAttestations => BeaconCall::PublishPayloadAttestations,
                 Published::ProposerPreferences => BeaconCall::PublishPreferences,
@@ -137,19 +150,21 @@ impl BeaconRequest {
 
     pub fn media_type(self) -> &'static str {
         match self {
-            Self::ProduceBlock | Self::PublishBlock | Self::PublishEnvelope { .. } => SSZ,
+            Self::ProduceBlock(_) | Self::PublishBlock(_) | Self::PublishEnvelope { .. } => SSZ,
             _ => JSON,
         }
     }
 
     pub fn extra_header(self) -> Option<(&'static str, &'static str)> {
-        let Self::PublishEnvelope { blobs } = self else { return None };
+        let Self::PublishEnvelope { blobs, .. } = self else { return None };
         Some(("Eth-Blob-Data-Included", if blobs { "true" } else { "false" }))
     }
 
     pub fn answered<'a>(self, id: RequestId, response: &HttpResponse<'a>) -> BeaconEvent<'a> {
         let body = response.body;
         match self {
+            Self::Registrations => BeaconEvent::Registrations { body },
+            Self::Aggregate => BeaconEvent::Aggregate { id, body },
             Self::ValidatorIndices => {
                 BeaconEvent::ValidatorIndices { id, validators: ValidatorIndices(body) }
             }
@@ -164,7 +179,7 @@ impl BeaconRequest {
             Self::PayloadAttestationData => {
                 BeaconEvent::PayloadAttestationData { id, data: PayloadAttestationData(body) }
             }
-            Self::ProduceBlock => {
+            Self::ProduceBlock(_) => {
                 let payload_included = response
                     .header("Eth-Execution-Payload-Included")
                     .is_some_and(|got| got.eq_ignore_ascii_case(b"true"));
@@ -173,7 +188,7 @@ impl BeaconRequest {
             }
             Self::CommitteeSubscriptions |
             Self::PrepareProposers |
-            Self::PublishBlock |
+            Self::PublishBlock(_) |
             Self::PublishEnvelope { .. } |
             Self::Publish(_) => BeaconEvent::Accepted { id, request: self },
         }
@@ -198,6 +213,7 @@ struct QueuedRequest {
 /// Paths and bodies are written into two buffers reused across loops.
 #[derive(Default)]
 pub struct BeaconRequests {
+    spec: Option<SpecConfig>,
     next_id: u64,
     queued: Vec<QueuedRequest>,
     paths: String,
@@ -205,6 +221,31 @@ pub struct BeaconRequests {
 }
 
 impl BeaconRequests {
+    pub fn new(spec: &SpecConfig) -> Self {
+        Self { spec: Some(spec.clone()), ..Self::default() }
+    }
+    fn fork(&self, slot: u64) -> ForkName {
+        self.spec.as_ref().map_or(ForkName::Pq, |spec| spec.fork_at_slot(slot))
+    }
+    pub fn registrations(&mut self, indices: impl Iterator<Item = u64>) {
+        let path = self.path(format_args!("/eth/v1/beacon/states/head/validator_pq_registrations"));
+        let start = self.bodies.len();
+        self.bodies.extend_from_slice(br#"{"ids":"#);
+        self.push_array(indices, |this, index| write!(this.bodies, "\"{index}\"").unwrap());
+        self.bodies.push(b'}');
+        self.push(BeaconRequest::Registrations, path, start);
+    }
+    pub fn aggregate(&mut self, slot: u64, committee: u64, root: &[u8; 32]) -> RequestId {
+        let path=self.path(format_args!("/eth/v2/validator/aggregate_attestation?slot={slot}&attestation_data_root=0x{}&committee_index={committee}",Hex(root)));
+        self.push(BeaconRequest::Aggregate, path, self.bodies.len())
+    }
+    pub fn publish_aggregate(&mut self, slot: u64, message: &str, signature: &[u8]) {
+        self.append(Published::Aggregates, slot, |this| {
+            write!(this.bodies, "{{\"message\":{message},\"signature\":").unwrap();
+            this.push_hex(signature);
+            this.bodies.push(b'}');
+        });
+    }
     pub fn validator_indices<'a>(
         &mut self,
         pubkeys: impl IntoIterator<Item = &'a XMSSPubkey>,
@@ -240,7 +281,7 @@ impl BeaconRequests {
         committee_index: u64,
         attester_index: u64,
         data_json: &str,
-        signature: &XMSSSignature,
+        signature: &[u8],
     ) {
         self.append(Published::Attestations, slot, |this| {
             write!(
@@ -295,7 +336,7 @@ impl BeaconRequests {
     pub fn produce_block(
         &mut self,
         slot: u64,
-        randao_reveal: &VRFProof,
+        randao_reveal: &[u8],
         graffiti: &[u8; 32],
     ) -> RequestId {
         const LOCAL_ONLY_BOOST: u64 = 0;
@@ -308,45 +349,46 @@ impl BeaconRequests {
         let path = self.path(format_args!(
             "/eth/v4/validator/blocks/{slot}?randao_reveal=0x{randao}&graffiti=0x{graffiti}&include_payload=true"
         ));
-        self.push(BeaconRequest::ProduceBlock, path, start)
+        self.push(BeaconRequest::ProduceBlock(self.fork(slot)), path, start)
     }
 
-    pub fn publish_block(&mut self, block: &[u8], signature: &XMSSSignature) -> RequestId {
-        const SIGNED_BLOCK_FIXED: usize = 4 + XMSS_SIGNATURE_SIZE;
+    pub fn publish_block(&mut self, slot: u64, block: &[u8], signature: &[u8]) -> RequestId {
+        let signed_block_fixed = 4 + signature.len();
         let path = self.path(format_args!("/eth/v2/beacon/blocks"));
         let start = self.bodies.len();
-        self.bodies.extend_from_slice(&(SIGNED_BLOCK_FIXED as u32).to_le_bytes());
+        self.bodies.extend_from_slice(&(signed_block_fixed as u32).to_le_bytes());
         self.bodies.extend_from_slice(signature);
         self.bodies.extend_from_slice(block);
-        self.push(BeaconRequest::PublishBlock, path, start)
+        self.push(BeaconRequest::PublishBlock(self.fork(slot)), path, start)
     }
 
     /// The signed envelope alone when it has no blobs, else with its blobs
     /// and their proofs.
     pub fn publish_envelope(
         &mut self,
+        slot: u64,
         contents: &BlockContents<'_>,
-        signature: &XMSSSignature,
+        signature: &[u8],
     ) -> RequestId {
-        const SIGNED_ENVELOPE_FIXED: usize = 4 + XMSS_SIGNATURE_SIZE;
+        let signed_envelope_fixed = 4 + signature.len();
         let path = self.path(format_args!("/eth/v1/beacon/execution_payload_envelopes"));
         let start = self.bodies.len();
         let blobs = !contents.blobs.is_empty();
         if blobs {
-            let proofs_at = 3 * 4 + SIGNED_ENVELOPE_FIXED + contents.envelope.len();
+            let proofs_at = 3 * 4 + signed_envelope_fixed + contents.envelope.len();
             let blobs_at = proofs_at + contents.kzg_proofs.len();
             for offset in [3 * 4, proofs_at, blobs_at] {
                 self.bodies.extend_from_slice(&(offset as u32).to_le_bytes());
             }
         }
-        self.bodies.extend_from_slice(&(SIGNED_ENVELOPE_FIXED as u32).to_le_bytes());
+        self.bodies.extend_from_slice(&(signed_envelope_fixed as u32).to_le_bytes());
         self.bodies.extend_from_slice(signature);
         self.bodies.extend_from_slice(contents.envelope);
         if blobs {
             self.bodies.extend_from_slice(contents.kzg_proofs);
             self.bodies.extend_from_slice(contents.blobs);
         }
-        self.push(BeaconRequest::PublishEnvelope { blobs }, path, start)
+        self.push(BeaconRequest::PublishEnvelope { blobs, fork: self.fork(slot) }, path, start)
     }
 
     pub fn ptc_duties(
@@ -370,7 +412,7 @@ impl BeaconRequests {
         slot: u64,
         validator_index: u64,
         data_json: &str,
-        signature: &XMSSSignature,
+        signature: &[u8],
     ) {
         self.append(Published::PayloadAttestations, slot, |this| {
             write!(
@@ -386,7 +428,7 @@ impl BeaconRequests {
     pub fn publish_proposer_preferences(
         &mut self,
         message: &[u8; PROPOSER_PREFERENCES_SIZE],
-        signature: &XMSSSignature,
+        signature: &[u8],
     ) {
         let slot = ProposerPreferencesView::proposal_slot(message);
         self.append(Published::ProposerPreferences, slot, |this| {
@@ -442,7 +484,11 @@ impl BeaconRequests {
 
         if !joins {
             let path = self.path(format_args!("{}", kind.path()));
-            self.push(BeaconRequest::Publish(Batch { kind, slot, count: 1 }), path, start);
+            self.push(
+                BeaconRequest::Publish(Batch { kind, slot, count: 1, fork: self.fork(slot) }),
+                path,
+                start,
+            );
             return;
         }
         let last = self.queued.last_mut().expect("joined");
@@ -525,7 +571,7 @@ impl fmt::Display for Hex<'_> {
 #[cfg(test)]
 pub mod tests {
     use serde_json::{Value, json};
-    use silver_common::ssz_view::{ATTESTATION_DATA_SIZE, VRF_PROOF_SIZE};
+    use silver_common::ssz_view::{ATTESTATION_DATA_SIZE, VRF_PROOF_SIZE, XMSS_SIGNATURE_SIZE};
 
     use super::*;
 
@@ -629,7 +675,7 @@ pub mod tests {
             })
         };
         let batch = |slot, count| {
-            BeaconRequest::Publish(Batch { kind: Published::Attestations, slot, count })
+            BeaconRequest::Publish(Batch { kind: Published::Attestations, slot, count, .. })
         };
         let path = "/eth/v2/beacon/pool/attestations".to_owned();
         assert_eq!(published(&mut requests), [
@@ -706,8 +752,8 @@ pub mod tests {
             [&at(16)[..], &at(16 + block.len()), &at(end), &at(end), &block, &envelope].concat();
         let contents = BlockContents::parse(&produced).unwrap();
         let signatures = [[0xc1; XMSS_SIGNATURE_SIZE], [0xc2; XMSS_SIGNATURE_SIZE]];
-        requests.publish_block(contents.block, &signatures[0]);
-        requests.publish_envelope(&contents, &signatures[1]);
+        requests.publish_block(0, contents.block, &signatures[0]);
+        requests.publish_envelope(0, &contents, &signatures[1]);
         let mut sent = Vec::new();
         requests.drain(|_, request, path, body| {
             sent.push((path.to_owned(), request.extra_header(), body.to_vec()))
@@ -741,7 +787,7 @@ pub mod tests {
         .concat();
         let contents = BlockContents::parse(&produced).unwrap();
         let signature = [0xc2; XMSS_SIGNATURE_SIZE];
-        requests.publish_envelope(&contents, &signature);
+        requests.publish_envelope(0, &contents, &signature);
         let mut sent = Vec::new();
         requests.drain(|_, request, _, body| sent.push((request.extra_header(), body.to_vec())));
         assert_eq!(sent[0].0, Some(("Eth-Blob-Data-Included", "true")));

@@ -14,6 +14,7 @@ pub struct AttesterDuty {
     pub key: usize,
     pub validator_index: u64,
     pub committee_index: u64,
+    pub committee_length: u64,
     pub committees_at_slot: u64,
     pub slot: u64,
 }
@@ -31,9 +32,17 @@ impl AttesterDuty {
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum DutyKey {
+    Bls(#[serde(deserialize_with = "bytes")] [u8; 48]),
+    Xmss(#[serde(deserialize_with = "bytes")] XMSSPubkey),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 pub struct AttesterAssignment {
-    #[serde(deserialize_with = "bytes")]
-    pub pubkey: XMSSPubkey,
+    pub pubkey: DutyKey,
+    #[serde(default, deserialize_with = "uint64")]
+    pub committee_length: u64,
     #[serde(deserialize_with = "uint64")]
     pub validator_index: u64,
     #[serde(deserialize_with = "uint64")]
@@ -48,6 +57,7 @@ impl AttesterAssignment {
     pub(crate) fn for_key(self, key: usize) -> AttesterDuty {
         AttesterDuty {
             key,
+            committee_length: self.committee_length,
             validator_index: self.validator_index,
             committee_index: self.committee_index,
             committees_at_slot: self.committees_at_slot,

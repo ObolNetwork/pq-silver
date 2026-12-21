@@ -32,7 +32,7 @@ impl SignRequests {
 }
 
 pub struct SigningDomains {
-    spec: SpecConfig,
+    pub spec: SpecConfig,
     genesis_validators_root: [u8; 32],
 }
 

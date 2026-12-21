@@ -17,6 +17,7 @@ pub enum Reveal {
     Unasked,
     Asked,
     Proved(VRFProof),
+    Bls([u8; 96]),
     Refused,
 }
 
@@ -135,6 +136,8 @@ impl EpochDuties {
 
 pub struct DutySchedule {
     proposes: bool,
+    pub pq_epoch: u64,
+    head_epoch: Option<u64>,
     epochs: [EpochDuties; 2],
 }
 
@@ -147,7 +150,7 @@ impl DutySchedule {
             ptc: Fetched::new(),
             subscription: Fetch::Done,
         };
-        Self { proposes, epochs: [empty(), empty()] }
+        Self { proposes, pq_epoch: 0, head_epoch: None, epochs: [empty(), empty()] }
     }
 
     pub fn roll(&mut self, current_epoch: u64) {
@@ -182,6 +185,18 @@ impl DutySchedule {
         }
         for entry in &mut self.epochs {
             let Some(epoch) = entry.epoch else { continue };
+            // The previous head cannot serve next epoch's duties. Wait for the
+            // boundary head, or try next slot if the head event never arrives.
+            let current = slot / SLOTS_PER_EPOCH;
+            if epoch > current && epoch == self.pq_epoch {
+                continue;
+            }
+            if epoch > current &&
+                slot.is_multiple_of(SLOTS_PER_EPOCH) &&
+                self.head_epoch.is_some_and(|head| head < current)
+            {
+                continue;
+            }
             if entry.attesters.is_due(slot) {
                 let id = requests.attester_duties(epoch, validators.known_indices());
                 entry.attesters.fetch = Fetch::InFlight(id);
@@ -213,7 +228,11 @@ impl DutySchedule {
                 // The node returns only members of this epoch's core and orbit.
                 if Some(duty.slot / SLOTS_PER_EPOCH) == entry.epoch &&
                     duty.committee_index < duty.committees_at_slot &&
-                    let Some(key) = validators.key(&duty.pubkey, duty.validator_index)
+                    let Some(key) = validators.key(
+                        &duty.pubkey,
+                        duty.validator_index,
+                        duty.slot / SLOTS_PER_EPOCH >= self.pq_epoch,
+                    )
                 {
                     attesters.push(duty.for_key(key));
                 }
@@ -243,7 +262,11 @@ impl DutySchedule {
             let dependent_root = duties.for_each(SLOTS_PER_EPOCH as usize, |duty| {
                 // Proposers are drawn independently of the attesting set.
                 if Some(duty.slot / SLOTS_PER_EPOCH) == entry.epoch &&
-                    let Some(key) = validators.key(&duty.pubkey, duty.validator_index)
+                    let Some(key) = validators.key(
+                        &duty.pubkey,
+                        duty.validator_index,
+                        duty.slot / SLOTS_PER_EPOCH >= self.pq_epoch,
+                    )
                 {
                     proposers.push(ProposerDuty {
                         key,
@@ -279,7 +302,11 @@ impl DutySchedule {
             let max = PTC_SIZE_PQ * SLOTS_PER_EPOCH as usize;
             let dependent_root = duties.for_each(max, |duty| {
                 if Some(duty.slot / SLOTS_PER_EPOCH) == entry.epoch &&
-                    let Some(key) = validators.key(&duty.pubkey, duty.validator_index)
+                    let Some(key) = validators.key(
+                        &duty.pubkey,
+                        duty.validator_index,
+                        duty.slot / SLOTS_PER_EPOCH >= self.pq_epoch,
+                    )
                 {
                     members.push(PtcDuty {
                         key,
@@ -311,6 +338,7 @@ impl DutySchedule {
     /// E + 1's.
     pub fn on_head(&mut self, head: &Head) {
         let head_epoch = head.slot / SLOTS_PER_EPOCH;
+        self.head_epoch = Some(head_epoch);
         let expected = [
             (head_epoch, head.previous_duty_dependent_root),
             (head_epoch + 1, head.current_duty_dependent_root),
@@ -362,6 +390,9 @@ impl DutySchedule {
         self.epochs.iter_mut().find(|entry| entry.subscription == Fetch::InFlight(id))
     }
 
+    pub fn attesters(&self) -> impl Iterator<Item = &AttesterDuty> {
+        self.epochs.iter().flat_map(|epoch| epoch.attesters.fetched())
+    }
     pub fn attesters_at(&self, slot: u64) -> &[AttesterDuty] {
         let entry = &self.epochs[(slot / SLOTS_PER_EPOCH % 2) as usize];
         let duties = entry.attesters.fetched();
@@ -388,14 +419,18 @@ impl DutySchedule {
         }
     }
 
-    pub fn on_randao(&mut self, slot: u64, validator_index: u64, proof: Option<&VRFProof>) {
+    pub fn on_randao(&mut self, slot: u64, validator_index: u64, proof: Option<&[u8]>) {
         let entry = self.entry_mut(slot / SLOTS_PER_EPOCH);
         let asked = entry.proposers.duties.iter_mut().find(|duty| {
             (duty.slot, duty.validator_index) == (slot, validator_index) &&
                 duty.randao == Reveal::Asked
         });
         if let Some(duty) = asked {
-            duty.randao = proof.map_or(Reveal::Refused, |proof| Reveal::Proved(*proof));
+            duty.randao = match proof {
+                Some(bytes) if bytes.len() == 96 => Reveal::Bls(bytes.try_into().unwrap()),
+                Some(bytes) => Reveal::Proved(bytes.try_into().unwrap()),
+                None => Reveal::Refused,
+            };
         }
     }
 
@@ -501,6 +536,7 @@ mod tests {
         schedule.on_duties(sent[0].0, &AttesterDuties(json.as_bytes()), &validators, 64);
         let duty = |key, validator_index, committee_index, slot| AttesterDuty {
             key,
+            committee_length: 1,
             validator_index,
             committee_index,
             committees_at_slot: 8,
@@ -534,6 +570,30 @@ mod tests {
             previous_duty_dependent_root: [previous; 32],
             current_duty_dependent_root: [current; 32],
             ..Head::default()
+        }
+    }
+
+    #[test]
+    fn next_epoch_fetch_waits_for_the_boundary_head_or_one_slot() {
+        let validators = validators();
+        for head_arrives in [true, false] {
+            let mut schedule = DutySchedule::new(true);
+            let mut requests = BeaconRequests::default();
+            schedule.on_head(&head(63, 1, 2));
+            schedule.roll(2);
+            schedule.request_due(64, &validators, &mut requests);
+            let current = sent(&mut requests);
+            assert_eq!(current.len(), 3);
+            assert!(current.iter().all(|(_, path)| path.ends_with("/2")));
+
+            if head_arrives {
+                schedule.on_head(&head(64, 2, 3));
+            }
+            let slot = if head_arrives { 64 } else { 65 };
+            schedule.request_due(slot, &validators, &mut requests);
+            let next = sent(&mut requests);
+            assert_eq!(next.len(), 3);
+            assert!(next.iter().all(|(_, path)| path.ends_with("/3")));
         }
     }
 

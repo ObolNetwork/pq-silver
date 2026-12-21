@@ -1,8 +1,16 @@
+use std::{collections::HashMap, sync::Arc};
+
 use silver_common::ssz_view::XMSSPubkey;
 
-use crate::beacon_link::{BeaconRequests, RequestId, ValidatorIndices};
+use crate::{
+    beacon_link::{BeaconRequests, RequestId, ValidatorIndices},
+    config::Identity,
+    pq_variant::DutyKey,
+};
 
 pub struct Validators {
+    pub identities: Arc<[Identity]>,
+    bls: HashMap<[u8; 48], usize>,
     /// Sorted, so answers find their key by binary search.
     pubkeys: Vec<XMSSPubkey>,
     indices: Vec<Option<u64>>,
@@ -15,12 +23,25 @@ impl Validators {
     pub fn new(pubkeys: Vec<XMSSPubkey>) -> Self {
         debug_assert!(pubkeys.is_sorted());
         Self {
+            identities: Default::default(),
+            bls: HashMap::new(),
             indices: vec![None; pubkeys.len()],
             pubkeys,
             known: 0,
             lookup: None,
             looked_up_epoch: None,
         }
+    }
+
+    pub fn mapped(identities: Arc<[Identity]>) -> Self {
+        let mut validators = Self::new(identities.iter().map(|id| id.xmss_pubkey).collect());
+        for (i, id) in identities.iter().enumerate() {
+            validators.bls.insert(id.bls_pubkey, i);
+            validators.indices[i] = Some(id.validator_index);
+        }
+        validators.known = identities.len();
+        validators.identities = identities;
+        validators
     }
 
     /// Keys arrive sorted. A new one is looked up from the next slot.
@@ -39,8 +60,12 @@ impl Validators {
         &self.pubkeys[key]
     }
 
-    pub fn key(&self, pubkey: &XMSSPubkey, index: u64) -> Option<usize> {
-        let key = self.pubkeys.binary_search(pubkey).ok()?;
+    pub fn key(&self, pubkey: &DutyKey, index: u64, pq: bool) -> Option<usize> {
+        let key = match (pubkey, pq) {
+            (DutyKey::Bls(key), false) => *self.bls.get(key)?,
+            (DutyKey::Xmss(key), true) => self.pubkeys.binary_search(key).ok()?,
+            _ => return None,
+        };
         (self.indices[key] == Some(index)).then_some(key)
     }
 

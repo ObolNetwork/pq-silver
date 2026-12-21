@@ -3,12 +3,14 @@ use silver_beacon_state_data::{
     bls::{DOMAIN_BEACON_PROPOSER, DOMAIN_PROPOSER_PREFERENCES},
 };
 use silver_common::{
-    ssz_hash::hash_beacon_block_header_bytes,
+    ForkName,
+    body_offsets::BodyFork,
+    ssz_hash::{hash_beacon_block_header_bytes, hash_tree_root_body},
+    ssz_hash_gloas::ExecutionRequestsView,
     ssz_hash_pq::ExecutionRequestsPqView,
     ssz_view::{
-        BEACON_BLOCK_HEADER_SIZE, BeaconBlockBodyPqView, BeaconBlockHeaderView,
-        ExecutionPayloadEnvelopeView, ExecutionPayloadView, PROPOSER_PREFERENCES_SIZE,
-        ProposerPreferencesView, XMSSSignature,
+        BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView, ExecutionPayloadEnvelopeView,
+        ExecutionPayloadView, PROPOSER_PREFERENCES_SIZE, ProposerPreferencesView,
     },
     vc_spine::{ProposalOutcome, ProposalStage, SignPurpose},
 };
@@ -53,16 +55,22 @@ impl Produced {
     }
 
     /// The block's header, once the block and any envelope are well-formed.
-    fn header(&self) -> Result<[u8; BEACON_BLOCK_HEADER_SIZE], &'static str> {
+    fn header(&self, fork: BodyFork) -> Result<[u8; BEACON_BLOCK_HEADER_SIZE], &'static str> {
         if let Some(contents) = self.contents() {
             let envelope = contents?.envelope;
             let envelope_ok = ExecutionPayloadEnvelopeView::check_size(envelope) &&
                 ExecutionPayloadView::check_canonical_gloas(
                     ExecutionPayloadEnvelopeView::payload(envelope),
                 ) &&
-                ExecutionRequestsPqView::check_canonical(
-                    ExecutionPayloadEnvelopeView::execution_requests(envelope),
-                );
+                if fork == BodyFork::Pq {
+                    ExecutionRequestsPqView::check_canonical(
+                        ExecutionPayloadEnvelopeView::execution_requests(envelope),
+                    )
+                } else {
+                    ExecutionRequestsView::check_canonical(
+                        ExecutionPayloadEnvelopeView::execution_requests(envelope),
+                    )
+                };
             if !envelope_ok {
                 return Err("envelope malformed");
             }
@@ -74,13 +82,12 @@ impl Produced {
             return Err("block body offset is not canonical");
         }
         let body = &block[BEACON_BLOCK_FIXED..];
-        if !BeaconBlockBodyPqView::check_canonical(body) {
+        if !fork.check_canonical(body) {
             return Err("block body malformed");
         }
         let mut header = [0; BEACON_BLOCK_HEADER_SIZE];
         header[..HEADER_BEFORE_BODY_ROOT].copy_from_slice(&fixed[..HEADER_BEFORE_BODY_ROOT]);
-        header[HEADER_BEFORE_BODY_ROOT..]
-            .copy_from_slice(&BeaconBlockBodyPqView::hash_tree_root(body));
+        header[HEADER_BEFORE_BODY_ROOT..].copy_from_slice(&hash_tree_root_body(body, fork));
         Ok(header)
     }
 }
@@ -275,7 +282,12 @@ impl Proposer {
         self.validator_index = duty.validator_index;
         self.proposal = Proposal::Due;
         match &duty.randao {
-            Reveal::Proved(randao) => {
+            Reveal::Proved(_) | Reveal::Bls(_) => {
+                let randao: &[u8] = match &duty.randao {
+                    Reveal::Proved(proof) => proof,
+                    Reveal::Bls(sig) => sig,
+                    _ => unreachable!(),
+                };
                 if let Some(obs) = &mut self.observations {
                     obs.attempted(slot);
                 }
@@ -318,7 +330,13 @@ impl Proposer {
     ) -> Result<BlockSigning, &'static str> {
         let slot = self.slot;
         let duty = schedule.proposer_at(slot).ok_or("duty gone before signing")?;
-        let header = self.produced.header()?;
+        let fork = match domains.spec.fork_at_slot(slot) {
+            ForkName::Pq => BodyFork::Pq,
+            ForkName::Heze => BodyFork::Heze,
+            ForkName::Gloas => BodyFork::Gloas,
+            _ => return Err("unsupported proposal fork"),
+        };
+        let header = self.produced.header(fork)?;
         if BeaconBlockHeaderView::slot(&header) != slot ||
             BeaconBlockHeaderView::proposer_index(&header) != duty.validator_index
         {
@@ -347,7 +365,7 @@ impl Proposer {
     pub fn on_block_signed(
         &mut self,
         slot: u64,
-        signature: Option<&XMSSSignature>,
+        signature: Option<&[u8]>,
         requests: &mut BeaconRequests,
     ) {
         let Proposal::SigningBlock { key } = self.proposal else { return };
@@ -359,7 +377,7 @@ impl Proposer {
                 if let Some(obs) = &mut self.observations {
                     obs.signed(slot, self.block_root);
                 }
-                let id = requests.publish_block(self.produced.block(), signature);
+                let id = requests.publish_block(slot, self.produced.block(), signature);
                 self.proposal = Proposal::PublishingBlock { id, key };
             }
             None => self.missed("block not signed"),
@@ -396,7 +414,11 @@ impl Proposer {
     ) -> bool {
         let Some(contents) = self.produced.contents() else { return false };
         let envelope = contents.expect("checked when produced").envelope;
-        let root = ExecutionPayloadEnvelopeView::hash_tree_root_pq(envelope);
+        let root = if domains.spec.is_pq_at_slot(self.slot) {
+            ExecutionPayloadEnvelopeView::hash_tree_root_pq(envelope)
+        } else {
+            ExecutionPayloadEnvelopeView::hash_tree_root(envelope)
+        };
         let signing_root = domains.signing_root(DOMAIN_BEACON_BUILDER, self.slot, &root);
         signs.sign(self.slot, SignPurpose::Envelope, validators.pubkey(key), signing_root);
         true
@@ -405,7 +427,7 @@ impl Proposer {
     pub fn on_envelope_signed(
         &mut self,
         slot: u64,
-        signature: Option<&XMSSSignature>,
+        signature: Option<&[u8]>,
         requests: &mut BeaconRequests,
     ) {
         if self.slot != slot || self.proposal != Proposal::SigningEnvelope {
@@ -416,7 +438,8 @@ impl Proposer {
             return self.envelope_missed();
         };
         let contents = self.produced.contents().expect("signed with its envelope");
-        let id = requests.publish_envelope(&contents.expect("checked when produced"), signature);
+        let id =
+            requests.publish_envelope(slot, &contents.expect("checked when produced"), signature);
         self.proposal = Proposal::PublishingEnvelope(id);
     }
 
