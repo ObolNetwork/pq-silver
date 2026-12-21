@@ -1,4 +1,4 @@
-//! Orbit parameters from consensus-specs/pq-orbit, eda0e51e.
+//! Orbit parameters from consensus-specs/pq-orbit, 9954c20c.
 use crate::MAX_COMMITTEES_PER_SLOT;
 
 pub const MAX_COMMITTEES_PER_SLOT_PQ: usize = MAX_COMMITTEES_PER_SLOT;

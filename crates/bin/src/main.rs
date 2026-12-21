@@ -131,7 +131,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("metrics.enabled requires building silver with --features metrics".into());
     }
     let chain_config = config.chain()?;
-    chain_config.require_pq_from_genesis()?;
     chain_config.require_orbit_config()?;
     chain_config.claim_data_dir_preset()?;
     if config.pbs().is_some() {
@@ -422,15 +421,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         booting_from_local_checkpoint,
         io_worker_cores,
     )?
-    .with_retention(config.retention())
-    .with_genesis_block(
-        genesis,
-        (beacon_state_tile.head_state_slot() == 0).then(|| beacon_state_tile.head_block_root()),
-        || match beacon_state_tile.signed_genesis_block()? {
-            Some(block) => Ok(Some(block)),
-            None => BootCheckpoint::genesis_block(&chain_config),
-        },
-    )?;
+    .with_retention(config.retention());
+    let storage_tile = if spec.is_pq_at(0) {
+        storage_tile.with_genesis_block(
+            genesis,
+            (beacon_state_tile.head_state_slot() == 0).then(|| beacon_state_tile.head_block_root()),
+            || match beacon_state_tile.signed_genesis_block()? {
+                Some(block) => Ok(Some(block)),
+                None => BootCheckpoint::genesis_block(&chain_config),
+            },
+        )?
+    } else {
+        storage_tile
+    };
 
     let state_reader = beacon_state_tile.reader();
     let data_columns_tile = DataColumnsTile::new(

@@ -118,20 +118,6 @@ impl ChainConfig {
         Ok(self.spec.fork_digest_at(epoch, &genesis.validators_root))
     }
 
-    /// This build has no fork-transition logic into PQ, so it runs only
-    /// chains that are PQ from genesis.
-    pub fn require_pq_from_genesis(&self) -> Result<(), Error> {
-        if self.spec.pq_fork_epoch != 0 {
-            return Err(Error::ConfigError(format!(
-                "{} sets IZAR_FORK_EPOCH {}; this build runs only chains that are PQ from \
-                 genesis (IZAR_FORK_EPOCH 0)",
-                self.spec.network_name(),
-                self.spec.pq_fork_epoch
-            )));
-        }
-        Ok(())
-    }
-
     /// Binds `data_dir` to the compiled preset on first use. Its states are
     /// laid out by preset, so a build for another one must not open them.
     pub fn claim_data_dir_preset(&self) -> Result<(), Error> {
@@ -200,14 +186,6 @@ mod tests {
             genesis_state_path: None,
             data_dir: data_dir.to_str().unwrap().to_owned(),
         }
-    }
-
-    #[test]
-    fn reference_network_requires_pq_from_genesis() {
-        let chain = chain_config(Path::new("."));
-        let err = chain.require_pq_from_genesis().unwrap_err();
-        let text = format!("{err}");
-        assert!(text.contains("IZAR_FORK_EPOCH"), "error should name the key: {text}");
     }
 
     #[test]

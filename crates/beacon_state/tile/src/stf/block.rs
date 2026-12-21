@@ -2,7 +2,7 @@ use blst::min_pk::PublicKey;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BodyOffsets, Epoch, EpochView, EpochWriteView, Eth1Data,
-    Eth1WriteView, ForkName, ForkWriter, Immutable, LongtailGroup, LongtailId, SLOTS_PER_EPOCH,
+    Eth1WriteView, ForkWriter, Immutable, LongtailGroup, LongtailId, SLOTS_PER_EPOCH,
     SLOTS_PER_HISTORICAL_ROOT, Slot, SlotStateView, SlotStateWriteView, SpecConfig, StateView,
     StateWriterView,
     bls::{self, SigBatch},
@@ -43,7 +43,7 @@ use crate::{
         process_execution_payload, process_execution_payload_bid, process_execution_requests,
         process_parent_execution_payload, process_payload_attestations, process_proposer_slashings,
         process_sync_aggregate, process_voluntary_exits, process_withdrawals_fulu,
-        process_withdrawals_gloas, upgrade_to_gloas, upgrade_to_heze,
+        process_withdrawals_gloas, upgrade_to_gloas, upgrade_to_heze, upgrade_to_izar,
         verify_execution_payload_bid_signature_pq, verify_indexed_attestation_pq,
         verify_proposer_slashing_signatures_pq,
     },
@@ -111,8 +111,14 @@ fn transition(
     let block_slot = input.header.slot;
     check_slot_after_header(&fork.view.slot.reader(), block_slot).map_err(|e| input.invalid(e))?;
     let head_slot = fork.view.slot.state().slot;
-    check_proposer_lookahead(&fork.epoch_view(), block_slot, head_slot, input.proposer_index())
-        .map_err(|e| input.invalid(e))?;
+    check_proposer_lookahead(
+        cfg,
+        &fork.epoch_view(),
+        block_slot,
+        head_slot,
+        input.proposer_index(),
+    )
+    .map_err(|e| input.invalid(e))?;
 
     if block_slot > head_slot {
         process_slots(cfg, fork, block_slot, scratch);
@@ -163,7 +169,7 @@ pub fn apply_signed_block_debug(
     if proposer_index >= count as u64 {
         return Err(wrap(BlockError::ProposerOutOfRange { idx: proposer_index, count }));
     }
-    check_proposer_lookahead(&fork.epoch_view(), block_slot, head_slot, proposer_index as u32)
+    check_proposer_lookahead(cfg, &fork.epoch_view(), block_slot, head_slot, proposer_index as u32)
         .map_err(wrap)?;
     if block_slot > head_slot {
         process_slots(cfg, fork, block_slot, &mut scratch);
@@ -249,6 +255,7 @@ fn check_slot_after_header(
 /// Proposer must match `proposer_lookahead` (Fulu, valid for current_epoch
 /// and next_epoch — 64 slots from current_epoch start).
 fn check_proposer_lookahead(
+    cfg: &SpecConfig,
     epoch: &EpochView,
     block_slot: Slot,
     head_slot: Slot,
@@ -256,6 +263,11 @@ fn check_proposer_lookahead(
 ) -> std::result::Result<(), BlockError> {
     let head_epoch = head_slot / SLOTS_PER_EPOCH;
     let block_epoch = block_slot / SLOTS_PER_EPOCH;
+    // Izar redraws both epochs. process_block_header checks the new lookahead after
+    // the upgrade.
+    if head_epoch < cfg.pq_fork_epoch && block_epoch >= cfg.pq_fork_epoch {
+        return Ok(());
+    }
     if block_epoch != head_epoch && block_epoch != head_epoch + 1 {
         return Ok(());
     }
@@ -364,21 +376,12 @@ pub(super) fn maybe_upgrade_fork(
         silver_log::info!(epoch = current_epoch, "state upgraded to gloas");
         upgrade_to_gloas(view, epoch, deposit_signatures);
     }
-    if cfg.is_heze_activation_epoch(current_epoch) &&
-        cfg.fork_at(current_epoch) == ForkName::Heze &&
-        !epoch.reader().since_heze(view.imm)
-    {
+    if cfg.is_heze_activation_epoch(current_epoch) && !epoch.reader().since_heze(view.imm) {
         silver_log::info!(epoch = current_epoch, "state upgraded to heze");
         upgrade_to_heze(view, epoch);
     }
     if current_epoch == cfg.pq_fork_epoch && !epoch.reader().is_pq(view.imm) {
-        super::initialize_attesting_sets(
-            cfg,
-            &view.validators.reader(),
-            &view.randao_mixes.reader(),
-            current_epoch,
-            epoch.pq_tail_mut(),
-        );
+        upgrade_to_izar(cfg, view, epoch);
     }
 }
 

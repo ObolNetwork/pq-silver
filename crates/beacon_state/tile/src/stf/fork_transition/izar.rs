@@ -1,8 +1,9 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use silver_beacon_state_data::{
-    BuilderPendingPayment, BuilderPendingWithdrawal, Epoch, EpochView, ExecutionAddress, Fork,
-    MAX_EFFECTIVE_BALANCE_IZAR, PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE_PQ, PendingConsolidation,
-    PendingDeposit, PtcCommittee, SLOTS_PER_EPOCH, Slot, SpecConfig, StateWriterView,
+    BuilderPendingPayment, BuilderPendingWithdrawal, Epoch, EpochView, EpochWriteView,
+    ExecutionAddress, Fork, IzarValidator, MAX_EFFECTIVE_BALANCE_IZAR, PROPOSER_LOOKAHEAD_SIZE,
+    PTC_SIZE_PQ, PendingConsolidation, PendingDeposit, PtcCommittee, SLOTS_PER_EPOCH, Slot,
+    SpecConfig, StateWriterView,
     gloas::{BUILDER_PENDING_PAYMENTS_LEN, PTC_WINDOW_LEN},
     pq::{KeyScheme, legacy_vrf_root, legacy_xmss_pubkey, xmss_pubkey_padded},
     pq_variant::StateTail,
@@ -11,8 +12,10 @@ use silver_ssz::ssz_view::{VRF_NODE_SIZE, VRFNode, XMSS_PUBKEY_SIZE, XMSSPubkey}
 
 use super::build_ptc_window;
 use crate::stf::{
-    EFFECTIVE_BALANCE_INCREMENT, MIN_ACTIVATION_BALANCE, get_beacon_proposer_indices,
-    initialize_attesting_sets, validator::is_active,
+    EFFECTIVE_BALANCE_INCREMENT, MIN_ACTIVATION_BALANCE,
+    epoch::refresh_attesting_balance,
+    get_beacon_proposer_indices, initialize_attesting_sets,
+    validator::{is_active, sweep_epoch_balances},
 };
 
 #[cfg(test)]
@@ -49,7 +52,63 @@ struct IzarUpgrade {
     additional_withdrawals: Vec<BuilderPendingWithdrawal>,
 }
 
+/// Apply the combined Izar and Orbit upgrade to a Heze state at the first
+/// Izar slot. Use `process_slots` to advance a parent across the boundary.
+pub fn upgrade_to_izar(cfg: &SpecConfig, view: &mut StateWriterView, epoch: &mut EpochWriteView) {
+    let plan = IzarUpgrade::compute(cfg, view, &epoch.reader());
+    let current = plan.fork.epoch;
+    epoch.state_mut().fork = plan.fork;
+    plan.apply(view);
+
+    let duties = UpgradeDuties::compute(cfg, view, &epoch.reader());
+    *epoch.pq_tail_mut() = duties.tail;
+    epoch.state_mut().proposer_lookahead = duties.proposers;
+    epoch.upgrade_ptc_window(duties.window);
+    epoch.set_increments(view.validators.iter_effective_balances());
+    *view.slot.epoch_balances_mut() = sweep_epoch_balances(view, current);
+    refresh_attesting_balance(view, &epoch.reader(), current);
+}
+
 impl IzarUpgrade {
+    fn apply(mut self, view: &mut StateWriterView) {
+        for (i, validator) in self.validators.iter().enumerate() {
+            let index = i as u32;
+            if view.balances.get(i) != validator.balance {
+                view.balances.set(index, validator.balance);
+            }
+            if view.validators.effective_balance(i) != validator.effective_balance {
+                view.validators.set_effective_balance(index, validator.effective_balance);
+            }
+            if view.validators.exit_epoch(i) != validator.exit_epoch {
+                view.validators.set_exit_epoch(index, validator.exit_epoch);
+            }
+            if view.validators.withdrawable_epoch(i) != validator.withdrawable_epoch {
+                view.validators.set_withdrawable_epoch(index, validator.withdrawable_epoch);
+            }
+        }
+        view.validators.upgrade_to_izar(self.validators.into_iter().map(|v| IzarValidator {
+            pubkey: v.pubkey,
+            vrf_root: v.vrf_root,
+            execution_address: v.execution_address,
+            max_effective_balance: v.max_effective_balance,
+        }));
+        for (i, builder) in self.builders.iter().enumerate() {
+            if !builder.registered {
+                view.builders.set_withdrawable_epoch(i, builder.withdrawable_epoch);
+            }
+        }
+        view.builders.upgrade_to_xmss(self.builders.into_iter().map(|b| b.pubkey));
+        let pending = &mut view.pending;
+        pending.deposits.drain(pending.deposits.reader().len());
+        pending.deposits.append(&mut self.deposits);
+        pending.consolidations.drain(pending.consolidations.reader().len());
+        pending.consolidations.append(&mut self.consolidations);
+        pending.builder_withdrawals.append(&mut self.additional_withdrawals);
+        view.slot.state_mut().builder_pending_payments = self.payments;
+        view.preregistrations.validators().retain(|_| false);
+        view.preregistrations.builders().retain(|_| false);
+    }
+
     fn compute(cfg: &SpecConfig, view: &StateWriterView, epoch: &EpochView) -> Self {
         let current = view.slot.reader().current_epoch();
         let finalized_slot = epoch.state().finalized_checkpoint.epoch * SLOTS_PER_EPOCH;
@@ -270,7 +329,9 @@ impl UpgradeDuties {
         let balances: Vec<_> = view.validators.iter_effective_balances().collect();
         let mut candidates = Vec::new();
         let mut proposers = [0; PROPOSER_LOOKAHEAD_SIZE];
-        for (offset, row) in proposers.chunks_exact_mut(SLOTS_PER_EPOCH as usize).enumerate() {
+        for (offset, row) in
+            proposers.as_chunks_mut::<{ SLOTS_PER_EPOCH as usize }>().0.iter_mut().enumerate()
+        {
             row.copy_from_slice(&get_beacon_proposer_indices(
                 view,
                 epoch,

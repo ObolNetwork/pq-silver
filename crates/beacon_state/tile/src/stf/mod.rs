@@ -40,7 +40,7 @@ pub(crate) use epoch::{
 pub use epoch_shuffling::{EpochShuffling, ShufflingRef};
 pub use epoch_transition::{EpochTransition, process_epoch};
 pub(crate) use fork_transition::build_ptc_window;
-pub use fork_transition::{upgrade_to_gloas, upgrade_to_heze};
+pub use fork_transition::{upgrade_to_gloas, upgrade_to_heze, upgrade_to_izar};
 pub use gloas::*;
 pub(crate) use gloas::{
     RequestsLayout, apply_parent_execution_payload, get_expected_withdrawals_gloas, get_ptc,
