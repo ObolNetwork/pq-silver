@@ -5,7 +5,7 @@ use silver_beacon_state_data::{
 use crate::{
     ctx::ApiCtx,
     http::{response::Response, router::Request},
-    validator::duties::epoch_param,
+    validator::duties::duty_epoch,
 };
 
 pub(crate) fn proposer_duties(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
@@ -20,7 +20,7 @@ pub(crate) fn proposer_duties_v2(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Res
 }
 
 fn respond(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>, epochs_back: u64) {
-    let Some(epoch) = epoch_param(req, resp) else {
+    let Some(epoch) = duty_epoch(req, ctx, resp) else {
         return;
     };
 

@@ -194,6 +194,17 @@ impl ApiCtx {
     fn serves_state(&self, req: &Request<'_>, resp: &mut Response<'_>) -> bool {
         let state_id = req.params.get("state_id").expect("{state_id} in the route pattern");
         if state_id == "head" {
+            // The state tile publishes the empty-slot advance before its new wall status.
+            // During catch-up, never answer a validator lookup with the old registry.
+            if self.wall_fork() == ForkName::Pq &&
+                req.path
+                    .split('/')
+                    .any(|part| matches!(part, "validators" | "validator_balances")) &&
+                !self.read_state(|view| view.is_pq())
+            {
+                resp.error(503, "the upgraded state is not published yet");
+                return false;
+            }
             return true;
         }
         if is_recognized_id(state_id) {

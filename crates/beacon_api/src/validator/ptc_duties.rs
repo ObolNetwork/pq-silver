@@ -8,13 +8,13 @@ use silver_beacon_state_data::{
 use crate::{
     ctx::ApiCtx,
     http::{response::Response, router::Request},
-    validator::duties::{epoch_param, head_state_lags_boundary, requested_indices},
+    validator::duties::{duty_epoch, head_state_lags_boundary, requested_indices},
 };
 
 /// Lighthouse and Prysm VCs poll the current and the next epoch, from the
 /// epoch before the Gloas fork on.
 pub(crate) fn post_ptc_duties(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
-    let Some(epoch) = epoch_param(req, resp) else {
+    let Some(epoch) = duty_epoch(req, ctx, resp) else {
         return;
     };
     let Some(indices) = requested_indices(req, resp) else {

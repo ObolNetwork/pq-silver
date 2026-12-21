@@ -19,6 +19,9 @@ pub(crate) fn post_payload_envelope(req: &Request<'_>, ctx: &ApiCtx, resp: &mut 
         Some("false") => false,
         _ => return resp.error(400, "Eth-Blob-Data-Included must be true or false"),
     };
+    if !req.matches_wall_scheme(ctx) {
+        return resp.error(400, "Eth-Consensus-Version must match the active signature scheme");
+    }
     let Some(validation) = requested_validation(req) else {
         return resp.error(400, "invalid broadcast_validation");
     };
@@ -58,6 +61,7 @@ pub(crate) fn post_payload_envelope(req: &Request<'_>, ctx: &ApiCtx, resp: &mut 
 
 #[cfg(test)]
 mod tests {
+    use silver_beacon_state_data::SLOTS_PER_EPOCH;
     use silver_common::{
         BroadcastValidation, TCache, TCacheId, TCacheProducer,
         ssz_view::{BYTES_PER_BLOB, BYTES_PER_KZG_PROOF, NUMBER_OF_COLUMNS, SIGNED_PQ_FIXED},
@@ -229,6 +233,25 @@ mod tests {
         assert_eq!(submission.envelope, Some(EnvelopePublication { blob_data_included: true }));
         assert_eq!(submission.validation, BroadcastValidation::ConsensusAndEquivocation);
         assert_eq!(producer.read_buffer(submission.accepted[0].ssz).unwrap(), body);
+    }
+
+    #[test]
+    fn envelope_publication_changes_scheme_at_izar() {
+        let mut ctx = pq_ctx();
+        ctx.spec.heze_fork_epoch = 1;
+        ctx.spec.pq_fork_epoch = 5;
+        let start = ctx.spec.pq_fork_epoch * SLOTS_PER_EPOCH;
+        for (slot, version, bytes) in [
+            (start - 1, "heze", empty_signed_envelope(start - 1, [3; 32])),
+            (start, "izar", empty_signed_envelope_pq(start, [3; 32])),
+        ] {
+            let req =
+                ParsedRequest { eth_consensus_version: Some(version), ..request(&bytes, false) };
+            ctx.node_status.wall_slot = slot;
+            assert!(matches!(dispatch(&ctx, &req).0, Outcome::AwaitingVerdicts(_)));
+            ctx.node_status.wall_slot = if slot == start { start - 1 } else { start };
+            assert_eq!(status_code(&dispatch(&ctx, &req).1), "400");
+        }
     }
 
     #[test]

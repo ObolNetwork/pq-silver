@@ -79,6 +79,11 @@ pub(crate) struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
+    pub(crate) fn matches_wall_scheme(&self, ctx: &ApiCtx) -> bool {
+        self.eth_consensus_version
+            .is_none_or(|fork| (fork == ForkName::Pq) == (ctx.wall_fork() == ForkName::Pq))
+    }
+
     pub(crate) fn names_active_bls_fork(&self, ctx: &ApiCtx, first: ForkName) -> bool {
         let wall = ctx.wall_fork();
         wall <= ForkName::Heze &&
