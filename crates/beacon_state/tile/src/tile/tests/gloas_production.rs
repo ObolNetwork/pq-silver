@@ -21,6 +21,8 @@ use super::*;
 use crate::tile::block_production::BlockProduction;
 
 mod orbit;
+#[path = "../../../tests/support/pq_variant.rs"]
+mod pq_variant;
 mod publication;
 
 struct ProductionRig {
@@ -77,14 +79,11 @@ impl ProductionRig {
 
     fn from_fixture(layout: SignedBlockLayout, pre: &[u8], block: &[u8]) -> Self {
         let pq = layout == SignedBlockLayout::Pq;
-        let mut spec = SpecConfig {
-            fulu_fork_epoch: 0,
-            gloas_fork_epoch: 0,
-            ..if pq { SpecConfig::reference() } else { SpecConfig::mainnet() }
+        let spec = if pq {
+            pq_variant::pq_config()
+        } else {
+            SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() }
         };
-        if pq {
-            (spec.heze_fork_epoch, spec.pq_fork_epoch) = (0, 0);
-        }
         let state = BeaconState::from_checkpoint(pre, &spec, &[]).unwrap();
         let slot = layout.slot(block);
         let body = layout.body(block);
