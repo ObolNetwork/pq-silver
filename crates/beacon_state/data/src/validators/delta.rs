@@ -13,7 +13,7 @@ use crate::{
     ring::{Reset, Slot as RingSlot},
     sparse::Edits,
     tree::{TreeView, TreeWriteView, ValidatorsHash},
-    types::{BLSPubkey, Epoch, FAR_FUTURE_EPOCH},
+    types::{BLSPubkey, Epoch, ExecutionAddress, FAR_FUTURE_EPOCH},
 };
 
 /// A validator appended in this fork. Only the immutable identity fields are
@@ -279,6 +279,21 @@ impl<'a> ValidatorsView<'a> {
         } else {
             &self.delta.appended[ix - self.delta.base_count].credentials
         }
+    }
+
+    /// The Izar record's `max_effective_balance`. Before Izar the credential
+    /// type decides it.
+    #[inline]
+    pub fn max_effective_balance(&self, ix: usize) -> u64 {
+        self.credentials(ix).max_effective_balance()
+    }
+
+    /// Where the validator's withdrawals go. `None` locks the balance: BLS
+    /// credentials before Izar, a zero `execution_address` from Izar on.
+    #[inline]
+    pub fn execution_address(&self, ix: usize) -> Option<&'a ExecutionAddress> {
+        let credentials = self.credentials(ix);
+        credentials.has_execution_credential().then(|| credentials.execution_address())
     }
 
     /// Effective value of a `Copy` field at `ix` with no edit: the base column

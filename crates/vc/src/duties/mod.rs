@@ -926,7 +926,7 @@ mod tests {
             "payload_present": true,
             "blob_data_available": false,
         });
-        let answer = PayloadAttestationData(leaked(json!({"version": "pq", "data": data})));
+        let answer = PayloadAttestationData(leaked(json!({"version": "izar", "data": data})));
         harness.event(BeaconEvent::PayloadAttestationData { id: fetch[0].0, data: answer });
 
         let signing = harness.signing();

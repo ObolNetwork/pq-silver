@@ -28,18 +28,20 @@ fn requests_name_xmss_keys_by_their_key_suffix() {
     assert_eq!(KeyScheme::Bls.request_pubkey(&legacy_key()), legacy_key());
 }
 
-/// Independent SHAKE256 results from Python hashlib.
+/// `keccak256(..) ‖ Bytes8()` from an independent Python Keccak.
 #[test]
 fn legacy_deposit_keys_are_domain_separated_and_validator_deposits_bind_credentials() {
     let pk = legacy_key();
     let xmss =
-        node("65f9e654f6b6e3b1a1967257162bf95c019c2a82cdecda948280f60050905f6a37d81ef8d2f31191");
+        node("61bbbd1d135b03659ec259668deaae000b58fd9b2bc30145dfb0d0e8b504452c0000000000000000");
     let vrf_root =
-        node("e202890c2cdbb75df495d40801814eeb32cfaea44f0116d86c6d814a5e6676705dfd1b01c9619617");
+        node("cb9d96c7f52678e22304e20a8119555677907e5e9f94cd45a72f960b7dcc74b50000000000000000");
     let deposit =
-        node("8dee46e0d94bbfd6f0d77739ff5c6844ef96747d060061edea27f0e9dfe6ce7c88e49fbd8e025fc8");
+        node("6efd6887dbd2cb2ce3dc5d966c7b3227e089e7a82b0178d248ded1912a1de8de0000000000000000");
     let credentials = [0x44; 32];
 
+    assert_eq!(legacy_xmss_pubkey(&pk), xmss);
+    assert_eq!(legacy_vrf_root(&pk), vrf_root);
     assert_eq!(KeyScheme::Xmss.deposit_pubkey(&pk), xmss_pubkey_padded(&xmss));
     assert_eq!(deposit_vrf_root(&pk, &[0x33; 96]), vrf_root);
     assert_eq!(

@@ -112,7 +112,7 @@ mod tests {
         let ctx = ctx();
         let mut submissions = submissions();
         let body = format!("[{},{}]", message(7), message(9));
-        let posted = versioned(&body, Some("pq"));
+        let posted = versioned(&body, Some("izar"));
         let Outcome::AwaitingVerdicts(submission) =
             dispatch_into(&ctx, &posted, &mut submissions).0
         else {
@@ -144,7 +144,7 @@ mod tests {
             assert_eq!(status_code(&response), "400", "{version:?}");
         }
         for body in ["", "[]", "{}", &message(7)] {
-            let response = dispatch(&ctx, &versioned(body, Some("pq"))).1;
+            let response = dispatch(&ctx, &versioned(body, Some("izar"))).1;
             assert_eq!(status_code(&response), "400", "{body:?}");
         }
     }
@@ -179,7 +179,7 @@ mod tests {
         ParsedRequest {
             body,
             content_type: Some("application/octet-stream"),
-            ..versioned("", Some("pq"))
+            ..versioned("", Some("izar"))
         }
     }
 
@@ -219,7 +219,7 @@ mod tests {
     fn another_media_type_is_a_415() {
         let body = format!("[{}]", message(7));
         let posted =
-            ParsedRequest { content_type: Some("text/plain"), ..versioned(&body, Some("pq")) };
+            ParsedRequest { content_type: Some("text/plain"), ..versioned(&body, Some("izar")) };
         assert_eq!(status_code(&dispatch(&ctx(), &posted).1), "415");
     }
 }

@@ -321,7 +321,7 @@ pub(crate) mod tests {
     fn signed_json(block: &[u8]) -> serde_json::Value {
         let mut out = Vec::new();
         let flags = ReadFlags { execution_optimistic: false, finalized: false };
-        Json::new(&mut out).signed_beacon_block_pq("pq", flags, block);
+        Json::new(&mut out).signed_beacon_block_pq("izar", flags, block);
         serde_json::from_slice::<serde_json::Value>(&out).unwrap()["data"].take()
     }
 
@@ -370,7 +370,7 @@ pub(crate) mod tests {
         let mut submissions = submissions();
         let mut post = |value: &serde_json::Value| {
             let json = value.to_string();
-            let req = ParsedRequest { eth_consensus_version: Some("pq"), ..posting(PATH, &json) };
+            let req = ParsedRequest { eth_consensus_version: Some("izar"), ..posting(PATH, &json) };
             dispatch_into(&ctx, &req, &mut submissions)
         };
         let Outcome::AwaitingVerdicts(submission) = post(&signed).0 else {
@@ -413,7 +413,7 @@ pub(crate) mod tests {
                 signed["signature"] = format!("0x{}", hex::encode(signature)).into();
             }
             let json = signed.to_string();
-            let req = ParsedRequest { eth_consensus_version: Some("pq"), ..posting(PATH, &json) };
+            let req = ParsedRequest { eth_consensus_version: Some("izar"), ..posting(PATH, &json) };
             let (outcome, response) = dispatch_into(&ctx, &req, &mut producer);
             if count == remaining {
                 let Outcome::AwaitingVerdicts(submission) = outcome else { panic!("at the cap") };
@@ -433,7 +433,7 @@ pub(crate) mod tests {
         let block = pq_block();
         let mut submissions = submissions();
         let Outcome::AwaitingVerdicts(submission) =
-            dispatch_into(&ctx, &publishing(&block, "pq"), &mut submissions).0
+            dispatch_into(&ctx, &publishing(&block, "izar"), &mut submissions).0
         else {
             panic!("the block defers")
         };
@@ -444,7 +444,7 @@ pub(crate) mod tests {
 
         let mut forged = block;
         forged[100] ^= 1;
-        let (outcome, out) = dispatch(&ctx, &publishing(&forged, "pq"));
+        let (outcome, out) = dispatch(&ctx, &publishing(&forged, "izar"));
         assert_eq!(outcome, Outcome::Response(None));
         assert_eq!(status_code(&out), "400");
     }
@@ -532,7 +532,7 @@ pub(crate) mod tests {
             let mut production = Production::new(message, [9; 32]);
             let mut ctx = pq_ctx();
             ctx.produced_body = production.held(Instant::now() + Duration::from_secs(12));
-            let (outcome, _) = dispatch_into(&ctx, &publishing(&block, "pq"), &mut submissions());
+            let (outcome, _) = dispatch_into(&ctx, &publishing(&block, "izar"), &mut submissions());
             assert_eq!(matches!(outcome, Outcome::AwaitingVerdicts(_)), accepted, "{outcome:?}");
         }
     }
@@ -557,7 +557,7 @@ pub(crate) mod tests {
     fn publication_carries_its_validation_level() {
         let ctx = pq_ctx();
         let body = pq_block();
-        let request = |query| ParsedRequest { query, ..publishing(&body, "pq") };
+        let request = |query| ParsedRequest { query, ..publishing(&body, "izar") };
         for (query, validation) in [
             (
                 "broadcast_validation=consensus_and_equivocation",
@@ -578,7 +578,7 @@ pub(crate) mod tests {
     fn unknown_level_or_a_missing_or_wrong_version_is_a_400() {
         let ctx = pq_ctx();
         let body = pq_block();
-        let request = publishing(&body, "pq");
+        let request = publishing(&body, "izar");
         for refused in [
             ParsedRequest { query: "broadcast_validation=full", ..request },
             ParsedRequest { eth_consensus_version: Some("gloas"), ..request },
@@ -605,7 +605,7 @@ pub(crate) mod tests {
         let mut truncated = pq_block();
         truncated.truncate(truncated.len() - 1);
         for body in [gloas_block(), truncated] {
-            let (outcome, out) = dispatch(&pq_ctx(), &publishing(&body, "pq"));
+            let (outcome, out) = dispatch(&pq_ctx(), &publishing(&body, "izar"));
             assert_eq!(outcome, Outcome::Response(None));
             assert_eq!(status_code(&out), "400");
         }

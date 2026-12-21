@@ -84,9 +84,9 @@ mod tests {
     fn the_head_block_slot_answers_with_its_observation() {
         let ctx = ctx();
         let response = get(&ctx, "slot=9000", None);
-        assert!(std::str::from_utf8(&response).unwrap().contains("Eth-Consensus-Version: pq"));
+        assert!(std::str::from_utf8(&response).unwrap().contains("Eth-Consensus-Version: izar"));
         let body = json(&response);
-        assert_eq!(body["version"], "pq");
+        assert_eq!(body["version"], "izar");
         assert_eq!(body["data"]["beacon_block_root"], format!("0x{}", hex::encode(ROOT)));
         assert_eq!(body["data"]["slot"], "9000");
         assert_eq!(body["data"]["payload_present"], true);

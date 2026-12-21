@@ -458,7 +458,7 @@ mod tests {
         let body = builder_config(7, 150, &[]);
         let mut submissions = submissions();
         let ssz = Some(SSZ_MEDIA_TYPE);
-        let (outcome, out) = post_v4(&pq_ctx(), &query, Some("pq"), ssz, &body, &mut submissions);
+        let (outcome, out) = post_v4(&pq_ctx(), &query, Some("izar"), ssz, &body, &mut submissions);
         assert!(out.is_empty());
         let Outcome::AwaitingProducedBlock(request) = outcome else { panic!("{outcome:?}") };
         let RandaoReveal::Vrf(reveal) = request.randao_reveal else { panic!("a PQ reveal") };
@@ -480,7 +480,7 @@ mod tests {
     fn proposals_name_no_builder() {
         let entry = builder_entry();
         let body = builder_config(0, 100, &[8u32.to_le_bytes().as_slice(), &entry].concat());
-        assert_eq!(refused(&pq_ctx(), &query(), Some("pq"), &body), "400");
+        assert_eq!(refused(&pq_ctx(), &query(), Some("izar"), &body), "400");
     }
 
     #[test]
@@ -489,7 +489,7 @@ mod tests {
         let body = builder_config(0, 100, &[]);
         let short = &body[..BUILDER_CONFIG_FIXED - 1];
         let misplaced = [&body[..16], &21u32.to_le_bytes()].concat();
-        let pq = Some("pq");
+        let pq = Some("izar");
         for (query, version, body) in [
             (query(), pq, short),
             (query(), pq, &misplaced[..]),
@@ -518,7 +518,7 @@ mod tests {
             query: &query,
             accept: Some("application/json"),
             content_type: Some("application/json"),
-            eth_consensus_version: Some("pq"),
+            eth_consensus_version: Some("izar"),
             body: body.as_bytes(),
             ..request("POST", &path)
         };
@@ -631,6 +631,6 @@ mod tests {
     fn slots_before_pq_are_a_400() {
         let mut ctx = pq_ctx();
         ctx.spec.pq_fork_epoch = u64::MAX;
-        assert_eq!(refused(&ctx, &query(), Some("pq"), &builder_config(0, 100, &[])), "400");
+        assert_eq!(refused(&ctx, &query(), Some("izar"), &builder_config(0, 100, &[])), "400");
     }
 }

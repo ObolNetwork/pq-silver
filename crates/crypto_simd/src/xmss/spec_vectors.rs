@@ -1,5 +1,5 @@
 //! ethereum/lean-xmss reference vectors distributed with the pinned leanVM.
-//! The reference stores the leaf index separately. Consensus prepends it in LE.
+//! The reference stores the leaf index separately. Consensus prepends it in BE.
 
 use std::{collections::HashMap, fs, path::Path};
 
@@ -37,7 +37,7 @@ fn vectors() -> Vec<(String, bool, Signed)> {
                 sig,
             }
         };
-        signed.sig[..4].copy_from_slice(&index.to_le_bytes());
+        signed.sig[..4].copy_from_slice(&index.to_be_bytes());
         bases.insert(fields[0], signed.clone());
         cases.push((fields[0].to_owned(), fields[1] == "accept", signed));
     }

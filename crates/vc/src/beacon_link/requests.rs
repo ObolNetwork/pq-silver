@@ -605,7 +605,7 @@ pub mod tests {
     fn published(requests: &mut BeaconRequests) -> Vec<(BeaconRequest, String, Value)> {
         let mut sent = Vec::new();
         requests.drain(|_, request, path, body| {
-            assert_eq!(request.consensus_version(), Some("pq"));
+            assert_eq!(request.consensus_version(), Some("izar"));
             sent.push((request, path.to_owned(), serde_json::from_slice::<Value>(body).unwrap()));
         });
         sent
@@ -683,7 +683,7 @@ pub mod tests {
         let mut sent = Vec::new();
         requests.drain(|_, request, path, body| {
             assert_eq!(request.method(), "POST");
-            assert_eq!(request.consensus_version(), Some("pq"));
+            assert_eq!(request.consensus_version(), Some("izar"));
             sent.push((path.to_owned(), body.to_vec()))
         });
         let path = format!(

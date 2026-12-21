@@ -36,13 +36,13 @@ mod tests {
     #[test]
     fn orbit_defaults_and_network_overrides() {
         let main = SpecConfig::mainnet();
-        assert_eq!(main.pq_fork_version, [0xef, 0, 0, 0]);
+        assert_eq!(main.pq_fork_version, [0x09, 0, 0, 0]);
         assert_eq!((main.pq.core_size, main.pq.orbit_size), (7168, 1024));
         let custom: SpecConfig = toml::from_str(
             r#"CORE_SIZE = 52
                ORBIT_SIZE = 12
-               PQ_FORK_VERSION = "0x90000069"
-               PQ_FORK_EPOCH = 0"#,
+               IZAR_FORK_VERSION = "0x90000069"
+               IZAR_FORK_EPOCH = 0"#,
         )
         .unwrap();
         assert_eq!((custom.pq.core_size, custom.pq.orbit_size), (52, 12));

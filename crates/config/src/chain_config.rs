@@ -123,8 +123,8 @@ impl ChainConfig {
     pub fn require_pq_from_genesis(&self) -> Result<(), Error> {
         if self.spec.pq_fork_epoch != 0 {
             return Err(Error::ConfigError(format!(
-                "{} sets PQ_FORK_EPOCH {}; this build runs only chains that are PQ from \
-                 genesis (PQ_FORK_EPOCH 0)",
+                "{} sets IZAR_FORK_EPOCH {}; this build runs only chains that are PQ from \
+                 genesis (IZAR_FORK_EPOCH 0)",
                 self.spec.network_name(),
                 self.spec.pq_fork_epoch
             )));
@@ -207,7 +207,7 @@ mod tests {
         let chain = chain_config(Path::new("."));
         let err = chain.require_pq_from_genesis().unwrap_err();
         let text = format!("{err}");
-        assert!(text.contains("PQ_FORK_EPOCH"), "error should name the key: {text}");
+        assert!(text.contains("IZAR_FORK_EPOCH"), "error should name the key: {text}");
     }
 
     #[test]

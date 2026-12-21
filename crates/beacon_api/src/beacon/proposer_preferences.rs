@@ -206,11 +206,11 @@ pub(crate) mod tests {
         ] {
             let response = answer(&ctx, &ParsedRequest { query, ..request("GET", PATH) });
             assert!(
-                std::str::from_utf8(&response).unwrap().contains("Eth-Consensus-Version: pq\r\n")
+                std::str::from_utf8(&response).unwrap().contains("Eth-Consensus-Version: izar\r\n")
             );
             let expected: Vec<_> =
                 expected.into_iter().map(|(s, r)| preferences_json(s, r)).collect();
-            assert_eq!(json(&response), value!({ "version": "pq", "data": expected }), "{query}");
+            assert_eq!(json(&response), value!({ "version": "izar", "data": expected }), "{query}");
         }
     }
 
@@ -266,7 +266,7 @@ pub(crate) mod tests {
             let headers = std::str::from_utf8(&response[..split]).unwrap();
             assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
             assert!(headers.contains("Content-Type: application/octet-stream\r\n"));
-            assert!(headers.contains("Eth-Consensus-Version: pq\r\n"));
+            assert!(headers.contains("Eth-Consensus-Version: izar\r\n"));
             assert!(headers.contains(&format!("Content-Length: {}\r\n", expected.len())));
             assert_eq!(response[split..], expected, "{query}");
         }
@@ -306,7 +306,7 @@ pub(crate) mod tests {
         assert!(ctx.proposer_preferences.signed.is_empty());
         assert_eq!(
             json(&answer(&ctx, &request("GET", PATH))),
-            value!({ "version": "pq", "data": [] })
+            value!({ "version": "izar", "data": [] })
         );
     }
 }

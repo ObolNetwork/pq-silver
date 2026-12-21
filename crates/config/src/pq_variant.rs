@@ -38,7 +38,7 @@ mod tests {
         std::fs::write(&genesis, [1; 40]).unwrap();
         std::fs::write(
             dir.path().join("config.yaml"),
-            format!("PRESET_BASE: {PRESET_BASE}\nGENESIS_FORK_VERSION: 0x00000000\nPQ_FORK_EPOCH: 0\nCORE_SIZE: 256\nORBIT_SIZE: 32\n"),
+            format!("PRESET_BASE: {PRESET_BASE}\nGENESIS_FORK_VERSION: 0x00000000\nIZAR_FORK_EPOCH: 0\nCORE_SIZE: 256\nORBIT_SIZE: 32\n"),
         )
         .unwrap();
         let mut chain = ChainConfig::new(&network, &ChainOverrides::default(), None).unwrap();

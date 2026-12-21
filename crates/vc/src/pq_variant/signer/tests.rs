@@ -105,7 +105,7 @@ fn answer(signer: &mut Signer, request: SignRequest) -> SignAnswer {
 fn signature(signer: &mut Signer, request: SignRequest, leaf: u32) -> XMSSSignature {
     let KeyWork::Sign { signing_root } = request.work else { unreachable!() };
     let SignAnswer::Signature(sig) = answer(signer, request) else { panic!("signature refused") };
-    assert_eq!(sig[..4], leaf.to_le_bytes());
+    assert_eq!(sig[..4], leaf.to_be_bytes());
     assert_eq!(sig.len(), 2264);
     let mut padded = [0u8; 40];
     padded[..32].copy_from_slice(&signing_root);
@@ -165,7 +165,7 @@ fn orbit_slot_signing_time() {
         eprintln!("86 votes on four signing threads in {:?}", start.elapsed());
         assert_eq!(results.iter().map(Vec::len).sum::<usize>(), 86);
         for (public_key, signature) in results.into_iter().flatten() {
-            assert_eq!(signature[..4], u32::from(round).to_le_bytes());
+            assert_eq!(signature[..4], u32::from(round).to_be_bytes());
             assert!(
                 SignatureCheck {
                     public_key: &public_key,

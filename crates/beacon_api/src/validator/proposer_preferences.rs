@@ -105,7 +105,7 @@ mod tests {
         let ctx = ctx();
         let mut submissions = submissions();
         let body = format!("[{},{}]", preferences(40), preferences(41));
-        let posted = versioned(&body, Some("pq"));
+        let posted = versioned(&body, Some("izar"));
         let Outcome::AwaitingVerdicts(submission) =
             dispatch_into(&ctx, &posted, &mut submissions).0
         else {
@@ -137,7 +137,7 @@ mod tests {
             assert_eq!(status_code(&response), "400", "{version:?}");
         }
         for body in ["", "[]", "{}", &preferences(40)] {
-            let response = dispatch(&ctx, &versioned(body, Some("pq"))).1;
+            let response = dispatch(&ctx, &versioned(body, Some("izar"))).1;
             assert_eq!(status_code(&response), "400", "{body:?}");
         }
     }
@@ -149,7 +149,7 @@ mod tests {
         let json = format!("[{},{}]", preferences(40), preferences(41));
         let mut submissions = submissions();
         let Outcome::AwaitingVerdicts(from_json) =
-            dispatch_into(&ctx(), &versioned(&json, Some("pq")), &mut submissions).0
+            dispatch_into(&ctx(), &versioned(&json, Some("izar")), &mut submissions).0
         else {
             panic!("the preferences defer")
         };
@@ -163,7 +163,7 @@ mod tests {
         let posted = ParsedRequest {
             body: &body,
             content_type: Some("application/octet-stream"),
-            ..versioned("", Some("pq"))
+            ..versioned("", Some("izar"))
         };
         let Outcome::AwaitingVerdicts(from_ssz) =
             dispatch_into(&ctx(), &posted, &mut submissions).0

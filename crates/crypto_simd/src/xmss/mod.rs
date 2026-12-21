@@ -14,9 +14,9 @@ mod spec_vectors;
 #[cfg(test)]
 mod tests;
 
-/// The four-byte little-endian index embedded in a consensus signature.
+/// The four-byte big-endian index embedded in a consensus signature.
 pub fn leaf_index(signature: &[u8; SIGNATURE_LEN]) -> u32 {
-    u32::from_le_bytes(*signature.first_chunk().unwrap())
+    u32::from_be_bytes(*signature.first_chunk().unwrap())
 }
 
 pub fn verify(

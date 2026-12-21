@@ -23,7 +23,7 @@ impl Signed {
         let key = LeanXmssExpandedSecretKey::pruned(&[index as u8; 32], index..=index).unwrap();
         let message = [index as u8 ^ 0x5a; 40];
         let sig = sign(&key, &message, index).to_bytes();
-        assert_eq!(sig[..4], index.to_le_bytes());
+        assert_eq!(sig[..4], index.to_be_bytes());
         Self { key: key.public_key().to_bytes(), message, sig }
     }
 }

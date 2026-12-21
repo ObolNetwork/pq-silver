@@ -1,3 +1,4 @@
+use keccak256::{Hasher, OUT_LEN};
 use silver_ssz::ssz_view::{
     VRF_NODE_SIZE, VRFNode, VRFProof, XMSS_DEPOSIT_PREFIX, XMSS_DEPOSIT_PREFIX_LEN, XMSSPubkey,
 };
@@ -37,7 +38,7 @@ impl KeyScheme {
     /// form.
     pub fn deposit_pubkey(self, pubkey: &BLSPubkey) -> BLSPubkey {
         if self.is_legacy(pubkey) {
-            xmss_pubkey_padded(&legacy_hash(&[pubkey, LEGACY_XMSS_PUBKEY_DOMAIN]))
+            xmss_pubkey_padded(&legacy_xmss_pubkey(pubkey))
         } else {
             *pubkey
         }
@@ -82,15 +83,30 @@ const LEGACY_XMSS_PUBKEY_DOMAIN: &[u8] = &[0x00];
 const LEGACY_VRF_ROOT_DOMAIN: &[u8] = &[0x01];
 const LEGACY_DEPOSIT_PUBKEY_DOMAIN: &[u8] = &[0x02];
 
+/// `keccak256(parts) ‖ Bytes8()`.
 fn legacy_hash(parts: &[&[u8]]) -> XMSSPubkey {
-    let mut digest = [0; VRF_NODE_SIZE];
-    keccak256::shake256(parts, &mut digest);
-    digest
+    let mut hasher = Hasher::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    let mut key = [0; VRF_NODE_SIZE];
+    key[..OUT_LEN].copy_from_slice(&hasher.finalize());
+    key
+}
+
+/// Spec `compute_legacy_xmss_pubkey`.
+pub fn legacy_xmss_pubkey(pubkey: &BLSPubkey) -> XMSSPubkey {
+    legacy_hash(&[pubkey, LEGACY_XMSS_PUBKEY_DOMAIN])
+}
+
+/// Spec `compute_legacy_vrf_root`.
+pub fn legacy_vrf_root(pubkey: &BLSPubkey) -> VRFNode {
+    legacy_hash(&[pubkey, LEGACY_VRF_ROOT_DOMAIN])
 }
 
 pub fn deposit_vrf_root(pubkey: &BLSPubkey, signature: &[u8; 96]) -> VRFNode {
     if KeyScheme::Xmss.is_legacy(pubkey) {
-        legacy_hash(&[pubkey, LEGACY_VRF_ROOT_DOMAIN])
+        legacy_vrf_root(pubkey)
     } else {
         signature[..VRF_NODE_SIZE].try_into().unwrap()
     }

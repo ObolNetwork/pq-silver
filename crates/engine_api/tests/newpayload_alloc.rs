@@ -75,7 +75,7 @@ fn complete_round_trip(
         }
         readiness.wait(Duration::ZERO);
         client.dispatch(readiness.events(), |kind, response| {
-            assert!(matches!(kind, ReqKind::NewPayload(_)));
+            assert!(matches!(kind, ReqKind::NewPayload(..)));
             response.expect("newPayload response");
             done = true;
         });

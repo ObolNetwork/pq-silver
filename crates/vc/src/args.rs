@@ -194,7 +194,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("config.yaml"),
-            "CONFIG_NAME: minimal\nPRESET_BASE: minimal\nPQ_FORK_EPOCH: 0\nDEPOSIT_CHAIN_ID: 1\n",
+            "CONFIG_NAME: minimal\nPRESET_BASE: minimal\nIZAR_FORK_EPOCH: 0\nDEPOSIT_CHAIN_ID: 1\n",
         )
         .unwrap();
         fs::write(dir.path().join("genesis.ssz"), [0u8; 40]).unwrap();

@@ -1610,10 +1610,10 @@ mod tests {
 
         let signed = SynthBlock::pq(9, SynthBid::new(&[0x33; BYTES_PER_KZG_COMMITMENT]));
         let flags = ReadFlags { execution_optimistic: false, finalized: true };
-        let body = write(|json| json.signed_beacon_block_pq("pq", flags, signed.bytes()));
+        let body = write(|json| json.signed_beacon_block_pq("izar", flags, signed.bytes()));
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
 
-        assert_eq!(parsed["version"], "pq");
+        assert_eq!(parsed["version"], "izar");
         assert_eq!(
             (&parsed["execution_optimistic"], &parsed["finalized"]),
             (&false.into(), &true.into())
@@ -1648,7 +1648,7 @@ mod tests {
             block_value: [0; 32],
         };
         let metadata = ProducedBlockMetadata {
-            version: "pq",
+            version: "izar",
             payload_included: true,
             execution_payload_value: "7".into(),
             consensus_block_value: "9".into(),

@@ -82,7 +82,7 @@ mod tests {
         ParsedRequest {
             body,
             content_type: Some(SSZ_MEDIA_TYPE),
-            eth_consensus_version: Some("pq"),
+            eth_consensus_version: Some("izar"),
             eth_blob_data_included: Some(if included { "true" } else { "false" }),
             from_web_page: false,
             ..posting(PATH, "")
@@ -108,7 +108,7 @@ mod tests {
     fn signed_json(signed: &[u8]) -> serde_json::Value {
         let mut out = Vec::new();
         let flags = ReadFlags { execution_optimistic: false, finalized: false };
-        Json::new(&mut out).signed_execution_payload_envelope_pq("pq", flags, signed);
+        Json::new(&mut out).signed_execution_payload_envelope_pq("izar", flags, signed);
         serde_json::from_slice::<serde_json::Value>(&out).unwrap()["data"].take()
     }
 

@@ -678,7 +678,7 @@ mod tests {
         pq.spec.pq_fork_epoch = 0;
         let (_, out) = get_from(&pq, path, Some(SSZ_MEDIA_TYPE));
         assert!(crate::testing::body(&out).is_empty());
-        assert!(std::str::from_utf8(&out).unwrap().contains("Eth-Consensus-Version: pq\r\n"));
+        assert!(std::str::from_utf8(&out).unwrap().contains("Eth-Consensus-Version: izar\r\n"));
 
         let mut ctx = genesis_ctx();
         ctx.genesis_block = None;

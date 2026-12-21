@@ -2828,7 +2828,7 @@ dependencies = [
 [[package]]
 name = "keccak256"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
+source = "git+https://github.com/leanEthereum/leanVM?tag=bindings-v0.25.0#9e2be15fa108cebd2b374f20e7e5955af6cacdbf"
 
 [[package]]
 name = "kv-log-macro"
@@ -2854,7 +2854,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 [[package]]
 name = "lean_vrf"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
+source = "git+https://github.com/leanEthereum/leanVM?tag=bindings-v0.25.0#9e2be15fa108cebd2b374f20e7e5955af6cacdbf"
 dependencies = [
  "keccak256",
 ]
@@ -2862,7 +2862,7 @@ dependencies = [
 [[package]]
 name = "lean_xmss"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=bf2fbc09607809b6f000755e0a2d435c1005b074#bf2fbc09607809b6f000755e0a2d435c1005b074"
+source = "git+https://github.com/leanEthereum/leanVM?tag=bindings-v0.25.0#9e2be15fa108cebd2b374f20e7e5955af6cacdbf"
 dependencies = [
  "keccak256",
 ]

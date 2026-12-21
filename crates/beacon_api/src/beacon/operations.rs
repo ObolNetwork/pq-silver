@@ -387,7 +387,7 @@ pub(crate) mod tests {
         let binary = ParsedRequest {
             body: ssz,
             content_type: Some(SSZ_MEDIA_TYPE),
-            eth_consensus_version: Some("pq"),
+            eth_consensus_version: Some("izar"),
             ..posted
         };
         assert!(matches!(dispatch(&ctx, &binary).0, Outcome::AwaitingVerdicts(_)));
@@ -590,7 +590,7 @@ pub(crate) mod tests {
         let value = attester_slashing();
         let posted = value.to_string();
         let mut handoff = submissions();
-        let req = versioned(ATTESTER_SLASHINGS, &posted, Some("pq"));
+        let req = versioned(ATTESTER_SLASHINGS, &posted, Some("izar"));
         let Outcome::AwaitingVerdicts(submission) = dispatch_into(&ctx, &req, &mut handoff).0
         else {
             panic!("valid slashing should await validation")
@@ -609,7 +609,7 @@ pub(crate) mod tests {
 
         let get = request("GET", ATTESTER_SLASHINGS);
         let response = json(&answer(&ctx, &get));
-        assert_eq!(response["version"], "pq");
+        assert_eq!(response["version"], "izar");
         assert_eq!(response["data"][0], value);
         let response = answer(&ctx, &ParsedRequest { accept: Some(SSZ_MEDIA_TYPE), ..get });
         assert!(variable_list_items(body(&response)).eq([bytes]));
@@ -627,7 +627,7 @@ pub(crate) mod tests {
         let mut handoff = TCache::producer(TCacheId::BoundaryProcessing, 1 << 20);
         let mut post = |value: &serde_json::Value| {
             let body = value.to_string();
-            dispatch_into(&ctx, &versioned(ATTESTER_SLASHINGS, &body, Some("pq")), &mut handoff)
+            dispatch_into(&ctx, &versioned(ATTESTER_SLASHINGS, &body, Some("izar")), &mut handoff)
         };
         for bad in [&[][..], &[4, 4], &[9, 1]] {
             value["attestation_2"] = indexed_attestation(bad, &"55".repeat(32));
@@ -657,7 +657,7 @@ pub(crate) mod tests {
         let proposer = format!("[{{\"signed_header_1\":{header},\"signed_header_2\":{header}}}]");
         assert_eq!(status_code(&dispatch(&ctx, &posting(PROPOSER_SLASHINGS, &proposer)).1), "400");
         let attester = format!("[{}]", attester_slashing());
-        let posted = versioned(ATTESTER_SLASHINGS, &attester, Some("pq"));
+        let posted = versioned(ATTESTER_SLASHINGS, &attester, Some("izar"));
         assert_eq!(status_code(&dispatch(&ctx, &posted).1), "400");
     }
 

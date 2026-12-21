@@ -107,7 +107,7 @@ impl ForkName {
             Self::Fulu => "fulu",
             Self::Gloas => "gloas",
             Self::Heze => "heze",
-            Self::Pq => "pq",
+            Self::Pq => "izar",
         }
     }
 
@@ -223,9 +223,9 @@ pub struct SpecConfig {
     pub heze_fork_version: [u8; 4],
     #[serde(default = "unscheduled")]
     pub heze_fork_epoch: u64,
-    #[serde(default = "pq_variant::fork_version", with = "hex_0x")]
+    #[serde(rename = "IZAR_FORK_VERSION", default = "pq_variant::fork_version", with = "hex_0x")]
     pub pq_fork_version: [u8; 4],
-    #[serde(default = "unscheduled")]
+    #[serde(rename = "IZAR_FORK_EPOCH", default = "unscheduled")]
     pub pq_fork_epoch: u64,
     #[serde(flatten)]
     pub pq: PqConfig,
@@ -1058,7 +1058,7 @@ mod tests {
         assert_eq!(spec.electra_fork_epoch, 364032);
         assert_eq!(spec.fulu_fork_epoch, 411392);
         assert_eq!(spec.gloas_fork_epoch, u64::MAX);
-        assert_eq!(spec.pq_fork_version, [0xef, 0x00, 0x00, 0x00]);
+        assert_eq!(spec.pq_fork_version, [0x09, 0x00, 0x00, 0x00]);
         assert_eq!(spec.pq_fork_epoch, u64::MAX);
         assert_eq!(spec.deposit_chain_id, 1);
         assert_eq!(spec.deposit_network_id, 1);
@@ -1335,7 +1335,7 @@ mod tests {
         };
         assert_eq!(spec.fork_at(599_999), ForkName::Gloas);
         assert_eq!(spec.fork_at(600_000), ForkName::Pq);
-        assert_eq!(spec.fork_version_at(600_000), [0xef, 0x00, 0x00, 0x00]);
+        assert_eq!(spec.fork_version_at(600_000), [0x09, 0x00, 0x00, 0x00]);
         assert_eq!(spec.next_fork(599_999), (spec.pq_fork_version, 600_000));
         assert_eq!(spec.next_fork(600_000), (spec.pq_fork_version, u64::MAX));
     }
@@ -1384,7 +1384,7 @@ mod tests {
             "fulu",
             "gloas",
             "heze",
-            "pq",
+            "izar",
         ]);
     }
 

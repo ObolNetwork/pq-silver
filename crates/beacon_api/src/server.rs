@@ -3000,7 +3000,7 @@ mod tests {
         let slashing = max_attester_slashing();
         let posted = slashing.to_string();
         let req = ParsedRequest {
-            eth_consensus_version: Some("pq"),
+            eth_consensus_version: Some("izar"),
             ..posting("/eth/v2/beacon/pool/attester_slashings", &posted)
         };
         let Outcome::AwaitingVerdicts(submission) =
@@ -3259,7 +3259,7 @@ mod tests {
             let events = serve(&mut server, reader, "preferences event and marker");
             assert_eq!(events.len(), 1, "{cache:?}");
             assert_eq!(events[0].topic, "proposer_preferences");
-            assert_eq!(events[0].data, serde_json::json!({ "version": "pq", "data": expected }));
+            assert_eq!(events[0].data, serde_json::json!({ "version": "izar", "data": expected }));
 
             server.api.handle_beacon_state_event(status(34, 0xab, false));
             assert_eq!(json(&answer(&server.api.ctx, &get))["data"], serde_json::json!([]));
@@ -3284,7 +3284,7 @@ mod tests {
         let expected = preferences::preferences_json(32, 0x11);
         let body = serde_json::json!([expected]).to_string();
         let posted = ParsedRequest {
-            eth_consensus_version: Some("pq"),
+            eth_consensus_version: Some("izar"),
             ..posting("/eth/v1/validator/proposer_preferences", &body)
         };
         let Outcome::AwaitingVerdicts(submission) =
@@ -3304,7 +3304,7 @@ mod tests {
         let events = serve(&mut server, reader, "local preferences event");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].topic, "proposer_preferences");
-        assert_eq!(events[0].data, serde_json::json!({ "version": "pq", "data": expected }));
+        assert_eq!(events[0].data, serde_json::json!({ "version": "izar", "data": expected }));
     }
 
     #[test]
@@ -3672,7 +3672,7 @@ mod tests {
             "aa".repeat(96),
         );
         let client = connect(tcp_addr(&server));
-        post_builder_preferences(&client, "application/json", "pq", json.as_bytes());
+        post_builder_preferences(&client, "application/json", "izar", json.as_bytes());
         pump_until(&mut server, "preferences handed on", |server| !server.preferences.is_empty());
         let (_, sent) = server.preferences.remove(0);
         assert_eq!(sent, json.into_bytes());
@@ -3687,7 +3687,7 @@ mod tests {
             let mut server = server_with(4, Duration::from_secs(5));
             let body = builder_preferences_ssz("https://builder.example");
             let client = connect(tcp_addr(&server));
-            post_builder_preferences(&client, "application/octet-stream", "pq", &body);
+            post_builder_preferences(&client, "application/octet-stream", "izar", &body);
             pump_until(&mut server, "preferences handed on", |server| {
                 !server.preferences.is_empty()
             });
@@ -3721,10 +3721,10 @@ mod tests {
     fn builder_preferences_refused_before_any_builder() {
         let ssz = builder_preferences_ssz("https://builder.example");
         let cases: [(&str, &str, &[u8], &str); 4] = [
-            ("text/plain", "pq", b"[]", "HTTP/1.1 415"),
-            ("application/json", "pq", b"[{}]", "HTTP/1.1 400"),
+            ("text/plain", "izar", b"[]", "HTTP/1.1 415"),
+            ("application/json", "izar", b"[{}]", "HTTP/1.1 400"),
             ("application/octet-stream", "gloas", &ssz, "HTTP/1.1 400"),
-            ("application/octet-stream", "pq", &ssz[..ssz.len() - 120], "HTTP/1.1 400"),
+            ("application/octet-stream", "izar", &ssz[..ssz.len() - 120], "HTTP/1.1 400"),
         ];
         for (content_type, version, body, expected) in cases {
             let mut server = server_with(4, Duration::from_secs(5));
@@ -3833,7 +3833,7 @@ mod tests {
             write!(
                 client,
                 "POST /eth/v2/beacon/blocks HTTP/1.1\r\nHost: x\r\n\
-                 Content-Type: application/octet-stream\r\nEth-Consensus-Version: pq\r\n\
+                 Content-Type: application/octet-stream\r\nEth-Consensus-Version: izar\r\n\
                  Content-Length: {}\r\nConnection: close\r\n\r\n",
                 block.len()
             )
@@ -4281,10 +4281,10 @@ mod tests {
                 assert!(
                     std::str::from_utf8(&response)
                         .unwrap()
-                        .contains("Eth-Consensus-Version: pq\r\n")
+                        .contains("Eth-Consensus-Version: izar\r\n")
                 );
                 let json = json(&response);
-                assert_eq!(json["version"], "pq");
+                assert_eq!(json["version"], "izar");
                 assert_eq!(json["finalized"], true);
                 assert_eq!(json["data"], signed["message"]["body"]["attestations"]);
             }
@@ -4394,7 +4394,7 @@ mod tests {
             client,
             "POST /eth/v4/validator/blocks/{slot}?randao_reveal=0x{}&include_payload={include_payload} \
              HTTP/1.1\r\nHost: localhost\r\nAccept: application/octet-stream\r\n\
-             Content-Type: application/octet-stream\r\nEth-Consensus-Version: pq\r\n\
+             Content-Type: application/octet-stream\r\nEth-Consensus-Version: izar\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n",
             "11".repeat(VRF_PROOF_SIZE),
             config.len()
@@ -4456,7 +4456,7 @@ mod tests {
             let response = serve(&mut server, reader, "PQ block response");
             let text = String::from_utf8_lossy(&response);
             assert!(text.starts_with("HTTP/1.1 200 OK"));
-            assert!(text.contains("Eth-Consensus-Version: pq\r\n"));
+            assert!(text.contains("Eth-Consensus-Version: izar\r\n"));
             assert!(
                 text.contains(&format!("Eth-Execution-Payload-Included: {include_payload}\r\n"))
             );
@@ -4538,7 +4538,7 @@ mod tests {
         let response = serve(&mut server, reader, "PQ block contents");
         let text = String::from_utf8_lossy(&response);
         assert!(text.starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"));
-        assert!(text.contains("Eth-Consensus-Version: pq\r\n"));
+        assert!(text.contains("Eth-Consensus-Version: izar\r\n"));
         let body = body(&response);
         let envelope_at = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
         assert_eq!(&body[..4], 8u32.to_le_bytes());
@@ -4559,7 +4559,7 @@ mod tests {
             client,
             "POST /eth/v4/validator/blocks/{slot}?randao_reveal=0x{}&include_payload=true \
              HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\
-             Content-Type: application/json\r\nEth-Consensus-Version: pq\r\n\
+             Content-Type: application/json\r\nEth-Consensus-Version: izar\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{config}",
             "11".repeat(VRF_PROOF_SIZE),
             config.len()
@@ -4608,7 +4608,7 @@ mod tests {
             String::from_utf8_lossy(&response)
         );
         let parsed: serde_json::Value = serde_json::from_slice(body(&response)).unwrap();
-        assert_eq!(parsed["version"], "pq");
+        assert_eq!(parsed["version"], "izar");
         assert_eq!(parsed["execution_payload_included"], true);
         assert_eq!(parsed["consensus_block_value"], "9");
         let data = &parsed["data"];
@@ -4702,7 +4702,7 @@ mod tests {
         let reader = std::thread::spawn(move || read_to_eof(client));
         let response = serve(&mut server, reader, "produced block");
         let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
-                    Eth-Consensus-Version: pq\r\nEth-Execution-Payload-Included: false\r\n\
+                    Eth-Consensus-Version: izar\r\nEth-Execution-Payload-Included: false\r\n\
                     Eth-Execution-Payload-Value: 7\r\nEth-Consensus-Block-Value: 9\r\n";
         assert!(response.starts_with(head.as_bytes()), "{}", String::from_utf8_lossy(&response));
         assert_eq!(body(&response), beacon_block);
@@ -4808,7 +4808,7 @@ mod tests {
         write!(
             client,
             "POST /eth/v1/beacon/execution_payload_envelopes HTTP/1.1\r\nHost: x\r\n\
-            Content-Type: application/octet-stream\r\nEth-Consensus-Version: pq\r\n\
+            Content-Type: application/octet-stream\r\nEth-Consensus-Version: izar\r\n\
             Eth-Blob-Data-Included: false\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             signed.len()
         )

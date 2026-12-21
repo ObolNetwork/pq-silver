@@ -64,6 +64,8 @@ pub const PENDING_DEPOSITS_LIMIT: usize = 1 << 27;
 pub const MIN_ATTESTATION_INCLUSION_DELAY: Slot = 1;
 pub const EFFECTIVE_BALANCE_INCREMENT: u64 = 1_000_000_000;
 pub(crate) const MAX_EFFECTIVE_BALANCE_COMPOUNDING: u64 = 2048 * EFFECTIVE_BALANCE_INCREMENT;
+pub(crate) const MIN_ACTIVATION_BALANCE: u64 = 32 * EFFECTIVE_BALANCE_INCREMENT;
+pub const MAX_EFFECTIVE_BALANCE_IZAR: u64 = 8192 * EFFECTIVE_BALANCE_INCREMENT;
 pub const TIMELY_SOURCE_FLAG: u8 = 1 << 0;
 pub const TIMELY_TARGET_FLAG: u8 = 1 << 1;
 pub const TIMELY_HEAD_FLAG: u8 = 1 << 2;
@@ -583,7 +585,6 @@ impl Withdrawals {
     /// caps at 2048 ETH, eth1/bls cap at 32 ETH.
     #[inline]
     pub fn max_effective_balance(&self) -> u64 {
-        const MIN_ACTIVATION_BALANCE: u64 = 32 * EFFECTIVE_BALANCE_INCREMENT;
         if self.has_compounding_credential() {
             MAX_EFFECTIVE_BALANCE_COMPOUNDING
         } else {
