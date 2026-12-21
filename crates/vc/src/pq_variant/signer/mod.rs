@@ -123,6 +123,9 @@ impl Signer {
         let leaf = match (request.purpose, request.work) {
             (SignPurpose::Randao { .. }, KeyWork::VrfProof) => None,
             (
+                SignPurpose::SyncMessage { .. } |
+                SignPurpose::SyncSelection { .. } |
+                SignPurpose::Contribution { .. } |
                 SignPurpose::Selection { .. } |
                 SignPurpose::Aggregate { .. } |
                 SignPurpose::Randao { .. },

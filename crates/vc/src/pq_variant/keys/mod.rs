@@ -49,7 +49,6 @@ pub struct Shard {
 }
 
 impl Shard {
-    #[cfg(test)]
     pub const WHOLE: Self = Self { index: 0, count: 1 };
 
     fn accounts(self, accounts: Range<u32>) -> impl Iterator<Item = u32> {
@@ -69,6 +68,24 @@ impl Shard {
 /// This shard's keys of the configured sources: JSON key files, ERC-8519
 /// keystores, a mnemonic's accounts, or any of them together.
 pub fn load_keys(config: &SignerConfig, shard: Shard) -> Result<Vec<ValidatorKey>, Error> {
+    if !config.identities.is_empty() {
+        let mut total = config.accounts.len();
+        if let Some(dir) = &config.keys_dir {
+            total += Shard::WHOLE
+                .entries(dir)?
+                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .count();
+        }
+        if let Some(dir) = &config.keystores_dir {
+            total += Shard::WHOLE.entries(dir)?.filter_map(keystore::file).count();
+        }
+        if total != config.identities.len() {
+            return Err(Error::ConfigError(format!(
+                "found {total} XMSS sources for {} mapped validators",
+                config.identities.len()
+            )));
+        }
+    }
     let mut keys = Vec::new();
     if let Some(dir) = &config.keys_dir {
         keys.extend(json::load(shard.entries(dir)?)?);

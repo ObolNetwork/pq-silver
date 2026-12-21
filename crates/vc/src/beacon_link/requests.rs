@@ -29,6 +29,10 @@ pub struct RequestId(u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BeaconRequest {
+    SyncDuties,
+    SyncSubscriptions,
+    SyncHead,
+    SyncContribution,
     Registrations,
     Aggregate,
     ValidatorIndices,
@@ -60,6 +64,8 @@ pub struct Batch {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Published {
+    SyncMessages,
+    Contributions,
     Aggregates,
     Attestations,
     PayloadAttestations,
@@ -69,6 +75,8 @@ pub enum Published {
 impl Published {
     fn path(self) -> &'static str {
         match self {
+            Self::SyncMessages => "/eth/v1/beacon/pool/sync_committees",
+            Self::Contributions => "/eth/v1/validator/contribution_and_proofs",
             Self::Aggregates => "/eth/v2/validator/aggregate_and_proofs",
             Self::Attestations => "/eth/v2/beacon/pool/attestations",
             Self::PayloadAttestations => "/eth/v1/beacon/pool/payload_attestations",
@@ -80,10 +88,14 @@ impl Published {
 impl BeaconRequest {
     pub fn method(self) -> &'static str {
         match self {
+            Self::SyncHead |
+            Self::SyncContribution |
             Self::Aggregate |
             Self::AttestationData |
             Self::ProposerDuties |
             Self::PayloadAttestationData => "GET",
+            Self::SyncDuties |
+            Self::SyncSubscriptions |
             Self::Registrations |
             Self::ValidatorIndices |
             Self::AttesterDuties |
@@ -103,7 +115,9 @@ impl BeaconRequest {
             Self::PublishBlock(fork) |
             Self::PublishEnvelope { fork, .. } |
             Self::Publish(Batch { fork, .. }) => Some(fork.name()),
-            Self::Aggregate => None,
+            Self::SyncHead | Self::SyncContribution | Self::Aggregate => None,
+            Self::SyncDuties |
+            Self::SyncSubscriptions |
             Self::Registrations |
             Self::ValidatorIndices |
             Self::AttesterDuties |
@@ -118,6 +132,10 @@ impl BeaconRequest {
 
     pub fn call(self) -> BeaconCall {
         match self {
+            Self::SyncDuties |
+            Self::SyncSubscriptions |
+            Self::SyncHead |
+            Self::SyncContribution => BeaconCall::Sync,
             Self::Registrations => BeaconCall::Registrations,
             Self::Aggregate => BeaconCall::AggregateAttestation,
             Self::ValidatorIndices => BeaconCall::ValidatorIndices,
@@ -132,6 +150,7 @@ impl BeaconRequest {
             Self::PayloadAttestationData => BeaconCall::PayloadAttestationData,
             Self::PublishEnvelope { .. } => BeaconCall::PublishEnvelope,
             Self::Publish(Batch { kind, .. }) => match kind {
+                Published::SyncMessages | Published::Contributions => BeaconCall::Sync,
                 Published::Aggregates => BeaconCall::PublishAggregates,
                 Published::Attestations => BeaconCall::PublishAttestations,
                 Published::PayloadAttestations => BeaconCall::PublishPayloadAttestations,
@@ -163,6 +182,10 @@ impl BeaconRequest {
     pub fn answered<'a>(self, id: RequestId, response: &HttpResponse<'a>) -> BeaconEvent<'a> {
         let body = response.body;
         match self {
+            Self::SyncDuties | Self::SyncHead | Self::SyncContribution => {
+                BeaconEvent::Sync { id, body }
+            }
+            Self::SyncSubscriptions => BeaconEvent::Accepted { id, request: self },
             Self::Registrations => BeaconEvent::Registrations { body },
             Self::Aggregate => BeaconEvent::Aggregate { id, body },
             Self::ValidatorIndices => {
@@ -227,6 +250,35 @@ impl BeaconRequests {
     fn fork(&self, slot: u64) -> ForkName {
         self.spec.as_ref().map_or(ForkName::Pq, |spec| spec.fork_at_slot(slot))
     }
+    pub fn sync_duties(&mut self, epoch: u64, indices: impl Iterator<Item = u64>) -> RequestId {
+        let path = self.path(format_args!("/eth/v1/validator/duties/sync/{epoch}"));
+        self.duties(BeaconRequest::SyncDuties, path, indices)
+    }
+    pub fn sync_subscriptions(&mut self, subscriptions: &[serde_json::Value]) {
+        let path = self.path(format_args!("/eth/v1/validator/sync_committee_subscriptions"));
+        let start = self.bodies.len();
+        serde_json::to_writer(&mut self.bodies, subscriptions).unwrap();
+        self.push(BeaconRequest::SyncSubscriptions, path, start);
+    }
+    pub fn sync_head(&mut self) -> RequestId {
+        let path = self.path(format_args!("/eth/v1/beacon/blocks/head/root"));
+        self.push(BeaconRequest::SyncHead, path, self.bodies.len())
+    }
+    pub fn sync_contribution(
+        &mut self,
+        slot: u64,
+        subcommittee: u64,
+        root: &[u8; 32],
+    ) -> RequestId {
+        let path=self.path(format_args!("/eth/v1/validator/sync_committee_contribution?slot={slot}&subcommittee_index={subcommittee}&beacon_block_root=0x{}",Hex(root)));
+        self.push(BeaconRequest::SyncContribution, path, self.bodies.len())
+    }
+    pub fn sync_message(&mut self, slot: u64, index: u64, root: &[u8; 32], signature: &[u8]) {
+        self.append(Published::SyncMessages,slot,|this|{
+            write!(this.bodies,r#"{{"slot":"{slot}","validator_index":"{index}","beacon_block_root":"0x{}","signature":"0x{}"}}"#,Hex(root),Hex(signature)).unwrap();
+        });
+    }
+
     pub fn registrations(&mut self, indices: impl Iterator<Item = u64>) {
         let path = self.path(format_args!("/eth/v1/beacon/states/head/validator_pq_registrations"));
         let start = self.bodies.len();
@@ -239,8 +291,8 @@ impl BeaconRequests {
         let path=self.path(format_args!("/eth/v2/validator/aggregate_attestation?slot={slot}&attestation_data_root=0x{}&committee_index={committee}",Hex(root)));
         self.push(BeaconRequest::Aggregate, path, self.bodies.len())
     }
-    pub fn publish_aggregate(&mut self, slot: u64, message: &str, signature: &[u8]) {
-        self.append(Published::Aggregates, slot, |this| {
+    pub fn publish_proof(&mut self, kind: Published, slot: u64, message: &str, signature: &[u8]) {
+        self.append(kind, slot, |this| {
             write!(this.bodies, "{{\"message\":{message},\"signature\":").unwrap();
             this.push_hex(signature);
             this.bodies.push(b'}');
@@ -675,7 +727,12 @@ pub mod tests {
             })
         };
         let batch = |slot, count| {
-            BeaconRequest::Publish(Batch { kind: Published::Attestations, slot, count, .. })
+            BeaconRequest::Publish(Batch {
+                kind: Published::Attestations,
+                slot,
+                count,
+                fork: ForkName::Pq,
+            })
         };
         let path = "/eth/v2/beacon/pool/attestations".to_owned();
         assert_eq!(published(&mut requests), [
@@ -706,6 +763,25 @@ pub mod tests {
             sent.push((path.to_owned(), body))
         });
         sent
+    }
+
+    #[test]
+    fn preferences_crossing_the_fork_are_separate_batches() {
+        let spec = SpecConfig { heze_fork_epoch: 1, pq_fork_epoch: 2, ..SpecConfig::mainnet() };
+        let mut requests = BeaconRequests::new(&spec);
+        let mut message = [0; PROPOSER_PREFERENCES_SIZE];
+        let fork_slot = 2 * silver_common::SLOTS_PER_EPOCH;
+        message[32..40].copy_from_slice(&(fork_slot - 1).to_le_bytes());
+        requests.publish_proposer_preferences(&message, &[1; 96]);
+        message[32..40]
+            .copy_from_slice(&(fork_slot + silver_common::SLOTS_PER_EPOCH).to_le_bytes());
+        requests.publish_proposer_preferences(&message, &[2; XMSS_SIGNATURE_SIZE]);
+        let mut versions = Vec::new();
+        requests.drain(|_, request, _, body| {
+            versions.push(request.consensus_version().unwrap());
+            assert_eq!(serde_json::from_slice::<Vec<Value>>(body).unwrap().len(), 1);
+        });
+        assert_eq!(versions, ["heze", "izar"]);
     }
 
     #[test]

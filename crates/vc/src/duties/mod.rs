@@ -4,6 +4,7 @@ mod proposer;
 mod registrations;
 mod round;
 mod schedule;
+mod sync;
 mod validators;
 
 use silver_beacon_state_data::bls::{DOMAIN_BEACON_ATTESTER, DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO};
@@ -35,6 +36,7 @@ use crate::{
 };
 
 pub struct Duties {
+    sync: sync::SyncCommittee,
     aggregates: aggregations::Aggregations,
     domains: SigningDomains,
     slot_duration_ms: u64,
@@ -53,6 +55,7 @@ impl Duties {
         let mut schedule = DutySchedule::new(config.proposals.is_some());
         schedule.pq_epoch = config.spec.pq_fork_epoch;
         Self {
+            sync: Default::default(),
             aggregates: Default::default(),
             domains: SigningDomains::new(&config.spec, config.genesis_validators_root),
             slot_duration_ms: config.spec.slot_duration_ms(),
@@ -83,6 +86,9 @@ impl Duties {
     pub fn on_beacon_event(&mut self, event: BeaconEvent<'_>, signs: &mut SignRequests) {
         let slot = self.clock.as_ref().map_or(0, DutyClock::current_slot);
         match event {
+            BeaconEvent::Sync { id, body } => {
+                self.sync.answer(id, body, &self.validators, &self.domains, signs)
+            }
             BeaconEvent::Registrations { body } => {
                 registrations::check(&self.validators.identities, body)
             }
@@ -177,6 +183,17 @@ impl Duties {
             SignAnswer::Refused => None,
         };
         match request.purpose {
+            SignPurpose::SyncMessage { validator_index, block_root } => {
+                if let Some(signature) = signature {
+                    requests.sync_message(slot, validator_index, &block_root, signature)
+                }
+            }
+            SignPurpose::SyncSelection { validator_index, subcommittee } => {
+                self.sync.selected(slot, validator_index, subcommittee, signature)
+            }
+            SignPurpose::Contribution { served } => {
+                self.sync.publish(slot, served, signature, requests)
+            }
             SignPurpose::Attestation { validator_index, committee_index, .. } => {
                 if let (Some(signature), Some(data)) =
                     (signature, self.attestations.signed_json(slot))
@@ -191,7 +208,7 @@ impl Duties {
                 }
             }
             SignPurpose::Selection { validator_index } => {
-                self.aggregates.selected(slot, validator_index, signature, requests)
+                self.aggregates.selected(slot, validator_index, signature)
             }
             SignPurpose::Aggregate { served, .. } => {
                 self.aggregates.publish(slot, served, signature, requests)
@@ -303,12 +320,13 @@ impl Duties {
         }
         let clock = self.clock.as_mut()?;
         let (slot, ended) = match clock.tick() {
-            Some(Tick { slot, phase }) => (slot, self.on_phase(slot, phase, requests)),
+            Some(Tick { slot, phase }) => (slot, self.on_phase(slot, phase, requests, signs)),
             None => (clock.current_slot(), None),
         };
 
+        self.sync.drive(slot, requests);
         self.schedule.request_due(slot, &self.validators, requests);
-        self.schedule.subscriptions_due(slot, requests);
+        self.schedule.subscriptions_due(slot, &self.aggregates, requests);
         self.aggregates.fetch(slot, self.attestations.signed_root(slot), requests);
         self.fetch_due_data(slot, requests);
 
@@ -344,6 +362,7 @@ impl Duties {
         slot: u64,
         phase: DutyPhase,
         requests: &mut BeaconRequests,
+        signs: &mut SignRequests,
     ) -> Option<SlotReport> {
         match phase {
             DutyPhase::SlotStart => {
@@ -351,6 +370,7 @@ impl Duties {
                 let epoch = slot / SLOTS_PER_EPOCH;
                 self.validators.request_indices(epoch, requests);
                 self.schedule.roll(epoch);
+                self.sync.start(slot, &self.validators, &self.domains, requests, signs);
                 if slot.is_multiple_of(SLOTS_PER_EPOCH) &&
                     epoch >= self.domains.spec.heze_fork_epoch &&
                     epoch < self.domains.spec.pq_fork_epoch &&
@@ -366,8 +386,14 @@ impl Duties {
                 }
                 return ended;
             }
-            DutyPhase::AggregateDue => self.aggregates.due(slot),
-            DutyPhase::AttestationDue => self.attestations.due(slot),
+            DutyPhase::AggregateDue => {
+                self.sync.contributions_due = true;
+                self.aggregates.due(slot)
+            }
+            DutyPhase::AttestationDue => {
+                self.sync.messages_due = true;
+                self.attestations.due(slot)
+            }
             DutyPhase::PayloadAttestationDue => self.payload_attestations.due(slot),
         }
         None
@@ -428,6 +454,10 @@ impl Duties {
         signs: &mut SignRequests,
     ) {
         match request {
+            BeaconRequest::SyncDuties |
+            BeaconRequest::SyncHead |
+            BeaconRequest::SyncContribution |
+            BeaconRequest::SyncSubscriptions => self.sync.failed(id),
             BeaconRequest::Registrations => silver_log::warn!("PQ registration lookup failed"),
             BeaconRequest::Aggregate => {}
             BeaconRequest::ValidatorIndices => self.validators.on_failed(id),
@@ -708,7 +738,7 @@ mod tests {
         }
 
         fn start(&mut self, slot: u64) -> Option<SlotReport> {
-            self.duties.on_phase(slot, DutyPhase::SlotStart, &mut self.requests)
+            self.duties.on_phase(slot, DutyPhase::SlotStart, &mut self.requests, &mut self.signs)
         }
 
         fn proposer(&mut self) -> &mut Proposer {
@@ -1180,5 +1210,129 @@ mod tests {
         });
         assert_eq!(harness.proposer().outcome(SLOT).stage, ProposalStage::Published);
         assert_eq!(harness.proposer().outcome(SLOT + 1), ProposalOutcome::default());
+    }
+    #[test]
+    fn heze_to_izar_changes_duties_and_wire_signatures() {
+        use crate::config::Identity;
+        let spec = SpecConfig {
+            gloas_fork_epoch: 0,
+            heze_fork_epoch: 1,
+            pq_fork_epoch: 2,
+            ..SpecConfig::mainnet()
+        };
+        let config = Config {
+            telemetry: None,
+            spec,
+            genesis_validators_root: GVR,
+            beacon_node: String::new(),
+            signer_tiles: 1,
+            proposals: None,
+            signer: SignerConfig {
+                identities: vec![Identity {
+                    validator_index: 7,
+                    bls_pubkey: [1; 48],
+                    xmss_pubkey: PUBKEY_A,
+                    vrf_root: [3; 40],
+                    keystore: Default::default(),
+                }]
+                .into(),
+                ..Default::default()
+            },
+        };
+        let mut h = Harness {
+            duties: Duties::new(&config, vec![]),
+            requests: BeaconRequests::new(&config.spec),
+            signs: SignRequests::default(),
+        };
+        for epoch in [1, 2] {
+            let slot = epoch * SLOTS_PER_EPOCH;
+            h.duties.on_phase(slot, DutyPhase::SlotStart, &mut h.requests, &mut h.signs);
+            h.duties.schedule.request_due(slot, &h.duties.validators, &mut h.requests);
+            let sent = h.sent();
+            if epoch == 1 {
+                assert!(sent.iter().all(|(_, path, _)| !path.ends_with("/2")));
+                let (_, _, body) = sent
+                    .iter()
+                    .find(|(_, path, _)| path.ends_with("/validator_pq_registrations"))
+                    .unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(body).unwrap(), json!({"ids":["7"]}));
+            }
+            let id = sent
+                .iter()
+                .find(|(_, path, _)| path.ends_with(&format!("attester/{epoch}")))
+                .unwrap()
+                .0;
+            let pubkey = if epoch == 1 {
+                format!("0x{}", hex::encode([1; 48]))
+            } else {
+                pubkey_hex(PUBKEY_A)
+            };
+            let answer = json!({"dependent_root":hex32(1),"data":[{"pubkey":pubkey,"validator_index":"7","committee_index":"3","committees_at_slot":"4","committee_length":"1","slot":slot.to_string()}]});
+            h.event(BeaconEvent::AttesterDuties { id, duties: AttesterDuties(leaked(answer)) });
+            let selection = h.signing();
+            if epoch == 1 {
+                assert!(matches!(selection.as_slice(), [SignRequest {
+                    purpose: SignPurpose::Selection { .. },
+                    ..
+                }]));
+                h.duties.on_signed(&selection[0], &SignAnswer::Bls([2; 96]), &mut h.requests);
+                h.duties.schedule.subscriptions_due(slot, &h.duties.aggregates, &mut h.requests);
+                assert_eq!(h.sent_json()[0].2[0]["is_aggregator"], true);
+            } else {
+                assert!(selection.is_empty());
+            }
+            h.duties.attestations.due(slot);
+            h.duties.fetch_due_data(slot, &mut h.requests);
+            let id = h.sent()[0].0;
+            let data = data_json(slot, epoch);
+            h.event(BeaconEvent::AttestationData {
+                id,
+                data: AttestationData(leaked(json!({"data":data}))),
+            });
+            let signing = h.signing();
+            assert_eq!(signing.len(), 1);
+            assert_eq!(signing[0].pubkey, PUBKEY_A);
+            let answer = if epoch == 1 {
+                SignAnswer::Bls([4; 96])
+            } else {
+                SignAnswer::Signature([4; XMSS_SIGNATURE_SIZE])
+            };
+            h.duties.on_signed(&signing[0], &answer, &mut h.requests);
+            let mut count = 0;
+            h.requests.drain(|_, request, _, body| {
+                count += 1;
+                assert_eq!(
+                    request.consensus_version(),
+                    Some(if epoch == 1 { "heze" } else { "izar" })
+                );
+                let body: Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(body[0]["committee_index"], "3");
+                assert_eq!(
+                    body[0]["signature"].as_str().unwrap().len(),
+                    2 + 2 * if epoch == 1 { 96 } else { XMSS_SIGNATURE_SIZE }
+                );
+            });
+            assert_eq!(count, 1);
+            if epoch == 1 {
+                h.duties.aggregates.due(slot);
+                h.duties.aggregates.fetch(
+                    slot,
+                    h.duties.attestations.signed_root(slot),
+                    &mut h.requests,
+                );
+                let id = h.sent()[0].0;
+                let mut bits = [0; silver_common::ssz_view::COMMITTEE_BITS_SIZE];
+                bits[0] = 8;
+                let aggregate = json!({"aggregation_bits":"0x03","committee_bits":format!("0x{}",hex::encode(bits)),"data":data,"signature":format!("0x{}",hex::encode([4;96]))});
+                h.event(BeaconEvent::Aggregate { id, body: leaked(json!({"data":aggregate})) });
+                let signing = h.signing();
+                assert!(matches!(signing.as_slice(), [SignRequest {
+                    purpose: SignPurpose::Aggregate { .. },
+                    ..
+                }]));
+                h.duties.on_signed(&signing[0], &SignAnswer::Bls([5; 96]), &mut h.requests);
+                assert_eq!(h.sent_json()[0].2[0]["message"]["aggregate"], aggregate);
+            }
+        }
     }
 }

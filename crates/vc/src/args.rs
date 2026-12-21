@@ -209,14 +209,10 @@ mod tests {
         ["silver-vc", "--beacon-node=http://bn:5052", "--keys-dir=/keys", "--data-dir=/data"];
 
     fn configured(mut args: Args) -> Config {
-        if PRESET_BASE == "mainnet" {
-            return args.config().unwrap();
-        }
-        // Public networks require the mainnet preset.
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("config.yaml"),
-            "CONFIG_NAME: minimal\nPRESET_BASE: minimal\nIZAR_FORK_EPOCH: 0\nDEPOSIT_CHAIN_ID: 1\n",
+            format!("CONFIG_NAME: {PRESET_BASE}\nPRESET_BASE: {PRESET_BASE}\nIZAR_FORK_EPOCH: 0\nDEPOSIT_CHAIN_ID: 1\n"),
         )
         .unwrap();
         fs::write(dir.path().join("genesis.ssz"), [0u8; 40]).unwrap();

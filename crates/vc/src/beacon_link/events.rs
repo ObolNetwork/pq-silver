@@ -14,6 +14,10 @@ use crate::{
 };
 
 pub enum BeaconEvent<'a> {
+    Sync {
+        id: RequestId,
+        body: &'a [u8],
+    },
     Registrations {
         body: &'a [u8],
     },

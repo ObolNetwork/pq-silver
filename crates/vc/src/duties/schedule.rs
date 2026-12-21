@@ -1,12 +1,12 @@
 use std::ops::Range;
 
-use silver_beacon_state_data::PTC_SIZE_PQ;
 use silver_common::{SLOTS_PER_EPOCH, ssz_view::VRFProof};
+use silver_preset::{PTC_SIZE, pq_variant::PTC_SIZE_PQ};
 
 pub use crate::pq_variant::AttesterDuty;
 use crate::{
     beacon_link::{AttesterDuties, BeaconRequests, Head, RequestId, SlotDuties},
-    duties::validators::Validators,
+    duties::{aggregations::Aggregations, validators::Validators},
 };
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[expect(
@@ -120,7 +120,6 @@ struct EpochDuties {
     attesters: Fetched<AttesterDuty>,
     proposers: Fetched<ProposerDuty>,
     ptc: Fetched<PtcDuty>,
-    /// Subscribe for the assigned single votes. Orbit has no aggregators.
     subscription: Fetch,
 }
 
@@ -225,7 +224,6 @@ impl DutySchedule {
         };
         let fetched = entry.attesters.answered(slot, entry.epoch, "attester", |attesters| {
             let dependent_root = duties.for_each(validators.len(), |duty| {
-                // The node returns only members of this epoch's core and orbit.
                 if Some(duty.slot / SLOTS_PER_EPOCH) == entry.epoch &&
                     duty.committee_index < duty.committees_at_slot &&
                     let Some(key) = validators.key(
@@ -299,7 +297,12 @@ impl DutySchedule {
         entry.ptc.answered(slot, entry.epoch, "PTC", |members| {
             // A key can occupy multiple positions in a slot and many
             // slots per epoch. Only one signature per validator and slot.
-            let max = PTC_SIZE_PQ * SLOTS_PER_EPOCH as usize;
+            let width = if entry.epoch.is_some_and(|epoch| epoch < self.pq_epoch) {
+                PTC_SIZE
+            } else {
+                PTC_SIZE_PQ
+            };
+            let max = width * SLOTS_PER_EPOCH as usize;
             let dependent_root = duties.for_each(max, |duty| {
                 if Some(duty.slot / SLOTS_PER_EPOCH) == entry.epoch &&
                     let Some(key) = validators.key(
@@ -360,14 +363,26 @@ impl DutySchedule {
         }
     }
 
-    pub fn subscriptions_due(&mut self, slot: u64, requests: &mut BeaconRequests) {
+    pub fn subscriptions_due(
+        &mut self,
+        slot: u64,
+        aggregations: &Aggregations,
+        requests: &mut BeaconRequests,
+    ) {
         for entry in &mut self.epochs {
             let Fetch::Due { from_slot } = entry.subscription else { continue };
             let attesters = entry.attesters.fetched();
             if attesters.is_empty() || from_slot > slot {
                 continue;
             }
-            let subscriptions = attesters.iter().map(AttesterDuty::subscription);
+            if attesters.iter().any(|duty| aggregations.selected_for(duty).is_none()) {
+                continue
+            }
+            let subscriptions = attesters.iter().map(|duty| {
+                let mut subscription = duty.subscription();
+                subscription.is_aggregator = aggregations.selected_for(duty) == Some(true);
+                subscription
+            });
             entry.subscription = Fetch::InFlight(requests.committee_subscriptions(subscriptions));
         }
     }
@@ -655,7 +670,7 @@ mod tests {
         let votes = duties_json(1, &[(A, 7, 0, 65), (B, 7, 0, 65)]);
         schedule.on_duties(sent[0].0, &AttesterDuties(votes.as_bytes()), &validators, 64);
         assert_eq!(schedule.attesters_at(65).len(), 1);
-        schedule.subscriptions_due(64, &mut requests);
+        schedule.subscriptions_due(64, &Aggregations::default(), &mut requests);
         let mut subscribed = Vec::new();
         requests.drain(|_, _, _, body| {
             subscribed = serde_json::from_slice::<Vec<serde_json::Value>>(body).unwrap();

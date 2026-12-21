@@ -1,6 +1,8 @@
 use std::{
     fs,
+    os::fd::RawFd,
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use flux::{
@@ -10,7 +12,7 @@ use flux::{
 use silver_beacon_state_data::{pq_builder_keys, pq_validator_keys};
 use silver_common::{
     Error, SLOTS_PER_EPOCH, VcSpine,
-    vc_spine::{SignAnswer, SignerEvent, SignerRequest, SigningReport, VcStat},
+    vc_spine::{SignAnswer, SignRequest, SignerEvent, SignerRequest, SigningReport, VcStat},
 };
 
 use super::{Signer, Submitted, bls::BlsKeys};
@@ -29,6 +31,7 @@ pub struct SignerTile {
     config: SignerConfig,
     bls: Option<BlsKeys>,
     signer: Option<Signer>,
+    waiting: Vec<SignRequest>,
     loading: Option<JoinHandle<Result<Signer, Error>>>,
 }
 
@@ -36,7 +39,7 @@ impl SignerTile {
     pub fn new(config: SignerConfig, shard: Shard) -> Self {
         let name = format!("SignerTile{}", shard.index);
         let name = TileName::try_from(name.as_str()).expect("a short tile name");
-        Self { shard, name, config, bls: None, signer: None, loading: None }
+        Self { shard, name, config, bls: None, signer: None, loading: None, waiting: Vec::new() }
     }
 
     fn start_load(&mut self) {
@@ -45,18 +48,43 @@ impl SignerTile {
         self.loading = Some(thread::spawn(move || load(&config, shard)));
     }
 
-    fn finish_load(&mut self, adapter: &mut SpineAdapter<VcSpine>) {
+    fn submit(&mut self, request: SignRequest) -> Option<SignAnswer> {
+        if request.slot / SLOTS_PER_EPOCH < self.config.pq_fork_epoch {
+            return self.bls.as_mut().and_then(|keys| keys.sign(&request))
+        }
+        if let Some(signer) = &mut self.signer {
+            return (signer.submit(&request) == Submitted::Refused).then_some(SignAnswer::Refused)
+        }
+        self.waiting.push(request);
+        None
+    }
+
+    fn prepare(&mut self, slot: u64) {
+        if self.signer.is_none() {
+            self.waiting.retain(|request| request.slot >= slot);
+            if self.loading.is_none() {
+                self.start_load();
+            }
+        }
+    }
+
+    fn finish_load(&mut self, mut send: impl FnMut(SignerEvent)) {
         if !self.loading.as_ref().is_some_and(JoinHandle::is_finished) {
             return
         }
         match self.loading.take().unwrap().join() {
-            Ok(Ok(signer)) => {
+            Ok(Ok(mut signer)) => {
                 silver_log::info!(keys = signer.pubkeys().len(), "validator keys");
                 if self.config.identities.is_empty() {
                     for pubkey in signer.pubkeys() {
-                        adapter.produce(SignerEvent::KeyLoaded(*pubkey));
+                        send(SignerEvent::KeyLoaded(*pubkey));
                     }
-                    adapter.produce(SignerEvent::Ready);
+                    send(SignerEvent::Ready);
+                }
+                for request in self.waiting.drain(..) {
+                    if signer.submit(&request) == Submitted::Refused {
+                        send(SignerEvent::Signed { request, answer: SignAnswer::Refused });
+                    }
                 }
                 self.signer = Some(signer);
             }
@@ -86,25 +114,15 @@ impl Tile<VcSpine> for SignerTile {
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<VcSpine>) {
-        self.finish_load(adapter);
+        self.finish_load(|event| adapter.produce(event));
         adapter.consume(|request: SignerRequest, producers| match request {
             SignerRequest::Sign(request) => {
-                let answer = if request.slot / SLOTS_PER_EPOCH < self.config.pq_fork_epoch {
-                    self.bls.as_mut().and_then(|keys| keys.sign(&request))
-                } else {
-                    self.signer.as_mut().and_then(|signer| {
-                        (signer.submit(&request) == Submitted::Refused)
-                            .then_some(SignAnswer::Refused)
-                    })
-                };
-                if let Some(answer) = answer {
+                if let Some(answer) = self.submit(request) {
                     producers.produce(SignerEvent::Signed { request, answer });
                 }
             }
             SignerRequest::PrepareFor { slot } => {
-                if self.signer.is_none() && self.loading.is_none() {
-                    self.start_load();
-                }
+                self.prepare(slot);
                 if let Some(report) =
                     self.signer.as_mut().and_then(|signer| signer.slot_started(slot))
                 {
@@ -120,6 +138,10 @@ impl Tile<VcSpine> for SignerTile {
         {
             adapter.mark_work();
         }
+    }
+
+    fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
+        self.loading.as_ref().map(|_| Instant::now() + Duration::from_millis(10))
     }
 
     fn name(&self) -> TileName {
@@ -148,4 +170,84 @@ fn load(config: &SignerConfig, shard: Shard) -> Result<Signer, Error> {
         .collect::<Vec<_>>();
     drop(state);
     Signer::load(&keys, config, &registry, &builders)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use lean_vrf::VrfKey;
+    use lean_xmss::LeanXmssExpandedSecretKey;
+    use silver_common::vc_spine::{KeyWork, SignPurpose};
+
+    use super::*;
+    use crate::config::Identity;
+
+    #[test]
+    fn failed_load_retries_and_signs_at_the_next_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        let ranges = dir.path().join("ranges.json");
+        let pubkey =
+            LeanXmssExpandedSecretKey::pruned(&[7; 32], 0..=3).unwrap().public_key().to_bytes();
+        let vrf_root = VrfKey::pruned([8; 32], 0..=127).unwrap().root();
+        let config = SignerConfig {
+            pq_fork_epoch: 2,
+            keys_dir: Some(keys.clone()),
+            key_ranges: Some(ranges.clone()),
+            data_dir: dir.path().join("data"),
+            init_leaf_records: true,
+            identities: vec![Identity {
+                validator_index: 7,
+                bls_pubkey: [1; 48],
+                xmss_pubkey: pubkey,
+                vrf_root,
+                keystore: Default::default(),
+            }]
+            .into(),
+            ..Default::default()
+        };
+        let mut tile = SignerTile::new(config, Shard::WHOLE);
+        let finish = |tile: &mut SignerTile| {
+            while !tile.loading.as_ref().unwrap().is_finished() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            tile.finish_load(|_| panic!("mapped keys already known"));
+        };
+        let fork = 2 * SLOTS_PER_EPOCH;
+        fs::create_dir(&keys).unwrap();
+        tile.prepare(fork);
+        finish(&mut tile);
+        assert!(tile.signer.is_none());
+        let file = keys.join("key.json");
+        fs::write(
+            &file,
+            format!(
+                r#"{{"pubkey":"0x{}","privkey":"0x{}","vrf_seed":"0x{}"}}"#,
+                hex::encode(pubkey),
+                hex::encode([7; 32]),
+                hex::encode([8; 32])
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(ranges, r#"{"leanvm":"0.25","xmss_leaves":"0:3","vrf_slots":"0:127"}"#).unwrap();
+        tile.prepare(fork + 1);
+        let request = SignRequest {
+            slot: fork + 1,
+            purpose: SignPurpose::Block,
+            pubkey,
+            work: KeyWork::Sign { signing_root: [1; 32] },
+        };
+        tile.submit(request);
+        finish(&mut tile);
+        tile.submit(SignRequest { slot: fork - 1, ..request });
+        let signer = tile.signer.as_mut().unwrap();
+        assert!(signer.work(|signed, answer| {
+            assert_eq!(signed, &request);
+            let SignAnswer::Signature(sig) = answer else { panic!() };
+            assert_eq!(sig[..4], 0u32.to_be_bytes());
+        }));
+        assert!(!signer.work(|_, _| panic!("pre-fork duty consumed an XMSS leaf")));
+    }
 }

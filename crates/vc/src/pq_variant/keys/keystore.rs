@@ -26,6 +26,17 @@ const LIGHTHOUSE_KEYSTORE: &str = "voting-keystore.json";
 const VERSION: u32 = 5;
 const SCHEME: &str = "leanxmss";
 
+pub(super) fn file(path: PathBuf) -> Option<PathBuf> {
+    let file = if path.is_dir() {
+        path.join(LIGHTHOUSE_KEYSTORE)
+    } else if path.extension().is_some_and(|extension| extension == "json") {
+        path
+    } else {
+        return None
+    };
+    file.is_file().then_some(file)
+}
+
 /// Every ERC-8519 keystore of `entries`, either `*.json` or the Lighthouse
 /// layout `<0xpubkey>/voting-keystore.json`, each opened with the password in
 /// `secrets/<0xpubkey>`. A keystore whose path is not a validator account on
@@ -37,15 +48,7 @@ pub fn load(
 ) -> Result<Vec<ValidatorKey>, Error> {
     let mut keys = Vec::new();
     let mut readable_passwords = 0;
-    for path in entries {
-        let keystore = match path.is_dir() {
-            true => path.join(LIGHTHOUSE_KEYSTORE),
-            false if path.extension().is_some_and(|extension| extension == "json") => path,
-            false => continue,
-        };
-        if !keystore.is_file() {
-            continue;
-        }
+    for keystore in entries.filter_map(file) {
         let (key, readable) = open(&keystore, secrets, chain_id)
             .map_err(|why| Error::ConfigError(format!("keystore {}: {why}", keystore.display())))?;
         readable_passwords += usize::from(readable);

@@ -61,3 +61,33 @@ pub fn check(identities: &[Identity], body: &[u8]) {
         Err(error) => silver_log::warn!(%error,"invalid PQ registration response"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reports_each_mismatch_for_our_indices() {
+        let identities = [1, 2, 3, 4, 5].map(|n| Identity {
+            validator_index: n.into(),
+            bls_pubkey: [n; 48],
+            xmss_pubkey: [n; 40],
+            vrf_root: [n; 40],
+            keystore: Default::default(),
+        });
+        let data = [(1, 1, 1), (2, 8, 2), (3, 3, 9), (4, 1, 4)].map(|(n, key, root)| {
+            let mut pq_data = [key; 80];
+            pq_data[40..].fill(root);
+            Registration { validator_index: n.into(), validator_pubkey: [n; 48], pq_data }
+        });
+        let mut issues = Vec::new();
+        Response { data: data.into() }.issues(&identities, |i, reason| issues.push((i, reason)));
+        assert_eq!(issues, [
+            (1, "duplicate XMSS key"),
+            (2, "different XMSS key"),
+            (3, "different VRF root"),
+            (4, "different XMSS key"),
+            (4, "duplicate XMSS key"),
+            (5, "missing registration")
+        ]);
+    }
+}

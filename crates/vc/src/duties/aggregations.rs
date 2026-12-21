@@ -1,9 +1,8 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt::Write};
 
-use sha2::{Digest, Sha256};
 use silver_beacon_state_data::bls::{DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_SELECTION_PROOF};
 use silver_common::{
-    merkle::uint64_chunk,
+    merkle::{sha256, uint64_chunk},
     ssz_hash::{hash_attestation_data, hash_tree_root_aggregate_and_proof},
     ssz_view::{AttestationView, bitvector_word},
     vc_spine::{ServedAggregate, SignPurpose},
@@ -14,12 +13,13 @@ use super::{
     validators::Validators,
 };
 use crate::{
-    beacon_link::{BeaconRequests, RequestId, aggregate},
+    beacon_link::{BeaconRequests, Published, RequestId, aggregate},
     signing::{SignRequests, SigningDomains},
 };
 
 struct Selection {
     duty: AttesterDuty,
+    pending: bool,
     proof: Option<[u8; 96]>,
     fetch: Option<(RequestId, [u8; 32])>,
 }
@@ -48,7 +48,7 @@ impl Aggregations {
             if self.selections.get(&id).is_some_and(|s| s.duty == duty) {
                 continue
             }
-            self.selections.insert(id, Selection { duty, proof: None, fetch: None });
+            self.selections.insert(id, Selection { duty, pending: true, proof: None, fetch: None });
             let root =
                 domains.signing_root(DOMAIN_SELECTION_PROOF, duty.slot, &uint64_chunk(duty.slot));
             signs.sign(
@@ -59,24 +59,24 @@ impl Aggregations {
             );
         }
     }
-    pub fn selected(
-        &mut self,
-        slot: u64,
-        index: u64,
-        signature: Option<&[u8]>,
-        requests: &mut BeaconRequests,
-    ) {
+    pub fn selected(&mut self, slot: u64, index: u64, signature: Option<&[u8]>) {
         let Some(selection) = self.selections.get_mut(&(slot, index)) else { return };
+        selection.pending = false;
         let Some(proof) = signature else { return };
         let modulo = (selection.duty.committee_length / 16).max(1);
-        let hash = Sha256::digest(proof);
+        let hash = sha256(proof);
         if u64::from_le_bytes(hash[..8].try_into().unwrap()).is_multiple_of(modulo) {
             selection.proof = Some(proof.try_into().unwrap());
-            let mut subscription = selection.duty.subscription();
-            subscription.is_aggregator = true;
-            requests.committee_subscriptions([subscription]);
         }
     }
+    pub fn selected_for(&self, duty: &AttesterDuty) -> Option<bool> {
+        match self.selections.get(&(duty.slot, duty.validator_index)) {
+            Some(s) if s.pending => None,
+            Some(s) => Some(s.proof.is_some()),
+            None => Some(false),
+        }
+    }
+
     pub fn count(&self, slot: u64) -> u32 {
         self.selections.values().filter(|s| s.duty.slot == slot && s.proof.is_some()).count() as u32
     }
@@ -127,7 +127,10 @@ impl Aggregations {
         let signing_root =
             domains.signing_root(DOMAIN_AGGREGATE_AND_PROOF, duty.slot, &message_root);
         let start = self.messages.len() as u32;
-        self.messages.push_str(&format!(r#"{{"aggregator_index":"{validator_index}","aggregate":{json},"selection_proof":"0x{}"}}"#,hex::encode(proof)));
+        write!(self.messages,
+            r#"{{"aggregator_index":"{validator_index}","aggregate":{json},"selection_proof":"0x{}"}}"#,
+            hex::encode(proof)
+        ).unwrap();
         let served = ServedAggregate { start, end: self.messages.len() as u32 };
         signs.sign(
             duty.slot,
@@ -146,7 +149,8 @@ impl Aggregations {
         if self.due == Some(slot) &&
             let Some(signature) = signature
         {
-            requests.publish_aggregate(
+            requests.publish_proof(
+                Published::Aggregates,
                 slot,
                 &self.messages[served.start as usize..served.end as usize],
                 signature,

@@ -252,7 +252,7 @@ impl Proposer {
         slot: u64,
         validator_index: u64,
         dependent_root: &[u8; 32],
-        signature: &XMSSSignature,
+        signature: &[u8],
         requests: &mut BeaconRequests,
     ) {
         let message = self.preferences(slot, validator_index, dependent_root);
@@ -479,5 +479,60 @@ impl Proposer {
         }
         silver_log::warn!(slot = self.slot, reason, "proposal missed");
         self.proposal = Proposal::Missed { at: self.proposal.stage() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use silver_chain_spec::SpecConfig;
+    use silver_common::{
+        SLOTS_PER_EPOCH, block_root,
+        ssz_view::SIGNED_BLS_FIXED,
+        test_util::{SynthBid, SynthBlock, empty_signed_envelope},
+    };
+
+    use super::*;
+
+    #[test]
+    fn bls_block_and_envelope_use_the_duty_fork_and_short_signature_offset() {
+        let spec = SpecConfig {
+            gloas_fork_epoch: 0,
+            heze_fork_epoch: 1,
+            pq_fork_epoch: 2,
+            ..SpecConfig::mainnet()
+        };
+        let mut requests = BeaconRequests::new(&spec);
+        for (slot, fork, block) in [
+            (1, BodyFork::Gloas, SynthBlock::gloas(1, SynthBid::new(&[]))),
+            (
+                SLOTS_PER_EPOCH,
+                BodyFork::Heze,
+                SynthBlock::heze(SLOTS_PER_EPOCH, SynthBid::new(&[])),
+            ),
+        ] {
+            let root = block_root(block.bytes(), fork);
+            let block = &block.bytes()[SIGNED_BLS_FIXED..];
+            let envelope = empty_signed_envelope(slot, root);
+            let envelope = &envelope[SIGNED_BLS_FIXED..];
+            let end = 16 + block.len() + envelope.len();
+            let mut ssz = Vec::new();
+            for offset in [16, 16 + block.len(), end, end] {
+                ssz.extend((offset as u32).to_le_bytes());
+            }
+            ssz.extend(block);
+            ssz.extend(envelope);
+            let produced = Produced { ssz, payload_included: true };
+            assert_eq!(hash_beacon_block_header_bytes(&produced.header(fork).unwrap()), root);
+            requests.publish_block(slot, block, &[4; 96]);
+            requests.publish_envelope(slot, &produced.contents().unwrap().unwrap(), &[5; 96]);
+            let mut sent = 0;
+            requests.drain(|_, request, _, bytes| {
+                assert_eq!(request.consensus_version(), Some(spec.fork_at_slot(slot).name()));
+                assert_eq!(bytes[..4], (SIGNED_BLS_FIXED as u32).to_le_bytes());
+                assert_eq!(&bytes[SIGNED_BLS_FIXED..], if sent == 0 { block } else { envelope });
+                sent += 1;
+            });
+            assert_eq!(sent, 2);
+        }
     }
 }
