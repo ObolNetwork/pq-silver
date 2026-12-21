@@ -402,7 +402,7 @@ fn heze_head_ignores_preferences_and_rejects_pre_fork_pq_payload_votes() {
 }
 
 #[test]
-fn first_izar_proposer_and_orphan_share_the_parent_upgrade() {
+fn first_izar_block_precheck_and_orphan_share_the_parent_upgrade() {
     use silver_beacon_state_data::ValidatorPqRegistration;
 
     let spec = live_spec();
@@ -438,10 +438,34 @@ fn first_izar_proposer_and_orphan_share_the_parent_upgrade() {
     tile.last_applied = parent;
     tile.fork_choice.nodes[0].state_id = parent;
     assert_eq!(tile.signing_state(parent, start - 1), parent);
-    let proposer = tile.proposer_on_head(start).unwrap();
+    // Start with an empty cache and the Heze proposer. The known-parent
+    // precheck must redraw the schedule before checking the signature.
+    let mut child = SynthBlock::pq(start, SynthBid::new(&[])).parent_root(ANCHOR_ROOT).into_bytes();
+    let bid = SignedBlockLayout::Pq.bid(&child).unwrap();
+    let parent_field = silver_common::ssz_view::ExecutionPayloadBidView::parent_block_root(bid);
+    let range = child.subslice_range(parent_field).unwrap();
+    child[range].copy_from_slice(&ANCHOR_ROOT);
+    assert!(tile.precomputed_epochs.find(ANCHOR_ROOT, 5).is_none());
+    let error = tile.parse_and_verify_block(&child, false).err().unwrap();
+    let PrecheckError::ProposerLookaheadMismatch { expected: proposer, got: 0, .. } = error else {
+        panic!("expected the redrawn proposer, got {error:?}");
+    };
     assert_ne!(proposer, 0);
     let key = &keys[proposer as usize - 1];
     let advanced = tile.precomputed_epochs.find(ANCHOR_ROOT, 5).unwrap();
+    child[SIGNED_PQ_FIXED + 8..SIGNED_PQ_FIXED + 16].copy_from_slice(&proposer.to_le_bytes());
+    let root = SignedBlockLayout::Pq.block_root(&child);
+    let signing_root = bls::compute_signing_root(&root, &domain(bls::DOMAIN_BEACON_PROPOSER));
+    child[4..SIGNED_PQ_FIXED].copy_from_slice(&key.sign(&signing_root, 2));
+    let parsed = tile.parse_and_verify_block(&child, false).unwrap();
+    assert_eq!(parsed.parent_state_id, advanced);
+    assert_eq!(parsed.header.proposer_index, proposer);
+    child[4] ^= 1;
+    assert!(matches!(
+        tile.parse_and_verify_block(&child, false),
+        Err(PrecheckError::InvalidSignature { .. })
+    ));
+    assert_eq!(tile.proposer_on_head(start), Some(proposer));
     assert_eq!(tile.signing_state(parent, start + 1), advanced);
     assert_eq!(tile.state_at(parent, start), advanced);
     assert_eq!(tile.canonical_state_id(), parent);
