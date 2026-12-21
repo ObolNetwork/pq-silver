@@ -161,11 +161,15 @@ pub fn process_deposit_requests(view: &mut StateWriterView, data: &[u8]) {
         let amount = DepositRequestView::amount(d);
         let signature = *DepositRequestView::signature(d);
 
+        let registry_pubkey = scheme.compute_deposit_pubkey(&pubkey, &credentials.0);
         if scheme == KeyScheme::Xmss &&
-            !view.preregistrations.validators().admit_deposit(xmss_pubkey(&pubkey), |binding| {
-                binding.withdrawal_credentials == credentials.0 &&
-                    binding.vrf_root == signature[..VRF_NODE_SIZE]
-            })
+            !view.preregistrations.validators().admit_deposit(
+                xmss_pubkey(&registry_pubkey),
+                |binding| {
+                    binding.withdrawal_credentials == credentials.0 &&
+                        binding.vrf_root == signature[..VRF_NODE_SIZE]
+                },
+            )
         {
             continue;
         }
@@ -213,7 +217,7 @@ fn pending_validator_keys(pending: &PendingView) -> FxHashSet<XMSSPubkey> {
             let deposit = deposits.get(i);
             *xmss_pubkey(
                 &KeyScheme::Xmss
-                    .validator_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials.0),
+                    .compute_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials.0),
             )
         })
         .collect()

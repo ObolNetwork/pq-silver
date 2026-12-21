@@ -36,20 +36,9 @@ impl KeyScheme {
         self == Self::Xmss && pubkey[..XMSS_DEPOSIT_PREFIX_LEN] != XMSS_DEPOSIT_PREFIX
     }
 
-    /// Spec `compute_deposit_pubkey` for builders, in the registry's 48-byte
-    /// form.
-    pub fn deposit_pubkey(self, pubkey: &BLSPubkey) -> BLSPubkey {
-        if self.is_legacy(pubkey) {
-            xmss_pubkey_padded(&legacy_xmss_pubkey(pubkey))
-        } else {
-            *pubkey
-        }
-    }
-
-    /// Spec `compute_validator_deposit_pubkey`. Bind a pending legacy
-    /// deposit to its credentials so a different withdrawal address cannot
-    /// intercept it by depositing against the same BLS key first.
-    pub fn validator_deposit_pubkey(
+    /// Bind legacy deposits to their credentials so a different address cannot
+    /// intercept them by depositing against the same BLS key first.
+    pub fn compute_deposit_pubkey(
         self,
         pubkey: &BLSPubkey,
         withdrawal_credentials: &B256,

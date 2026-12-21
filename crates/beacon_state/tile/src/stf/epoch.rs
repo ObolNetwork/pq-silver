@@ -855,7 +855,7 @@ pub fn process_pending_deposits(
         }
 
         let registry_pubkey =
-            scheme.validator_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials.0);
+            scheme.compute_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials.0);
         let vi = view.validators.find_by_pubkey(&registry_pubkey);
         let is_exited = vi.is_some_and(|v| view.validators.exit_epoch(v as usize) != u64::MAX);
         let is_withdrawn =

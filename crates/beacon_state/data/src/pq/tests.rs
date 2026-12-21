@@ -30,7 +30,7 @@ fn requests_name_xmss_keys_by_their_key_suffix() {
 
 /// `keccak256(..) ‖ Bytes8()` from an independent Python Keccak.
 #[test]
-fn legacy_deposit_keys_are_domain_separated_and_validator_deposits_bind_credentials() {
+fn legacy_deposit_keys_are_domain_separated_and_deposits_bind_credentials() {
     let pk = legacy_key();
     let xmss =
         node("61bbbd1d135b03659ec259668deaae000b58fd9b2bc30145dfb0d0e8b504452c0000000000000000");
@@ -42,21 +42,16 @@ fn legacy_deposit_keys_are_domain_separated_and_validator_deposits_bind_credenti
 
     assert_eq!(legacy_xmss_pubkey(&pk), xmss);
     assert_eq!(legacy_vrf_root(&pk), vrf_root);
-    assert_eq!(KeyScheme::Xmss.deposit_pubkey(&pk), xmss_pubkey_padded(&xmss));
     assert_eq!(deposit_vrf_root(&pk, &[0x33; 96]), vrf_root);
     assert_eq!(
-        KeyScheme::Xmss.validator_deposit_pubkey(&pk, &credentials),
+        KeyScheme::Xmss.compute_deposit_pubkey(&pk, &credentials),
         xmss_pubkey_padded(&deposit)
     );
-    assert_ne!(
-        KeyScheme::Xmss.validator_deposit_pubkey(&pk, &[0; 32]),
-        xmss_pubkey_padded(&deposit)
-    );
-    assert_eq!(KeyScheme::Bls.validator_deposit_pubkey(&pk, &credentials), pk);
+    assert_ne!(KeyScheme::Xmss.compute_deposit_pubkey(&pk, &[0; 32]), xmss_pubkey_padded(&deposit));
+    assert_eq!(KeyScheme::Bls.compute_deposit_pubkey(&pk, &credentials), pk);
 
     let fresh = xmss_pubkey_padded(&[0x22; XMSS_PUBKEY_SIZE]);
-    assert_eq!(KeyScheme::Xmss.deposit_pubkey(&fresh), fresh);
-    assert_eq!(KeyScheme::Xmss.validator_deposit_pubkey(&fresh, &credentials), fresh);
+    assert_eq!(KeyScheme::Xmss.compute_deposit_pubkey(&fresh, &credentials), fresh);
     assert_eq!(deposit_vrf_root(&fresh, &[0x33; 96]), [0x33; VRF_NODE_SIZE]);
 }
 

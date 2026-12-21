@@ -89,7 +89,7 @@ pub fn process_builder_deposit_request(
 
     let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
     let scheme = view.builders.reader().scheme();
-    let registry_pubkey = scheme.deposit_pubkey(&pubkey);
+    let registry_pubkey = scheme.compute_deposit_pubkey(&pubkey, &credentials.0);
     if scheme == KeyScheme::Xmss &&
         !view
             .preregistrations
@@ -122,12 +122,12 @@ pub fn process_builder_deposit_request(
             }
         }
         Some(builder_index) => {
-            // An exited-and-swept builder re-enters the withdrawal sweep.
             let b = *view.builders.reader().get(builder_index).unwrap();
             if scheme.is_legacy(&pubkey) && b.execution_address != *credentials.execution_address()
             {
                 return;
             }
+            // An exited-and-swept builder re-enters the withdrawal sweep.
             if b.withdrawable_epoch != FAR_FUTURE_EPOCH && b.balance == 0 {
                 view.builders.set_withdrawable_epoch(
                     builder_index,
