@@ -592,9 +592,12 @@ mod tests {
     fn add_active(view: &mut StateWriterView, key: u8, balance: u64) {
         let credentials = Withdrawals::eth1(&[key; 20]);
         let index = match view.validators.reader().scheme() {
-            KeyScheme::Xmss => {
-                view.append_xmss_validator(&[key; XMSS_PUBKEY_SIZE], [0; 40], credentials)
-            }
+            KeyScheme::Xmss => view.append_xmss_validator(
+                xmss_pubkey_padded(&[key; XMSS_PUBKEY_SIZE]),
+                [0; 40],
+                [key; 20],
+                MIN_ACTIVATION_BALANCE,
+            ),
             KeyScheme::Bls => view.append_validator(
                 xmss_pubkey_padded(&[key; XMSS_PUBKEY_SIZE]),
                 PublicKey::default(),

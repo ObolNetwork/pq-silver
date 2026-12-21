@@ -312,6 +312,7 @@ fn apply_withdrawals(
 mod tests {
     use silver_beacon_state_data::{
         BeaconState, EFFECTIVE_BALANCE_INCREMENT, PendingPartialWithdrawal, Withdrawals,
+        pq::xmss_pubkey_padded,
     };
 
     use super::*;
@@ -329,7 +330,12 @@ mod tests {
                 let credentials =
                     if key == 4 { Withdrawals::default() } else { Withdrawals::eth1(&[key; 20]) };
                 let index = if pq {
-                    view.append_xmss_validator(&[key; 40], [0; 40], credentials)
+                    view.append_xmss_validator(
+                        xmss_pubkey_padded(&[key; 40]),
+                        [0; 40],
+                        *credentials.execution_address(),
+                        MIN_ACTIVATION_BALANCE,
+                    )
                 } else {
                     view.append_validator([key; 48], Default::default(), credentials)
                 };
