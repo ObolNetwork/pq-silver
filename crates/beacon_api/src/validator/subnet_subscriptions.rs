@@ -1,6 +1,10 @@
 use serde::Deserialize;
+use silver_beacon_state_data::{
+    EPOCHS_PER_SYNC_COMMITTEE_PERIOD, SLOTS_PER_EPOCH, SYNC_COMMITTEE_SIZE, SYNC_SUBCOMMITTEE_SIZE,
+};
 use silver_common::{
-    BeaconApiRequest, ForkName, SlotSubnets, SubnetsBySlot, compute_subnet_for_attestation,
+    BeaconApiRequest, ForkName, SYNC_COMMITTEE_SUBNETS, SlotSubnets, SubnetsBySlot,
+    compute_subnet_for_attestation,
     json_fields::uint64,
     ssz_view::{MAX_COMMITTEES_PER_SLOT, MAX_COMMITTEES_PER_SLOT_PQ},
 };
@@ -85,6 +89,51 @@ impl CommitteeSubscription {
             aggregating: if self.is_aggregator && format != ForkName::Pq { subnet } else { 0 },
         })
     }
+}
+
+pub(crate) fn post_sync_committee_subscriptions(
+    req: &Request<'_>,
+    ctx: &ApiCtx,
+    resp: &mut Response<'_>,
+) {
+    if ctx.wall_fork() == ForkName::Pq {
+        return resp.error(400, "sync committees are unavailable at Izar");
+    }
+    let wall_epoch = ctx.node_status.wall_slot / SLOTS_PER_EPOCH;
+    let period_start = wall_epoch - wall_epoch % EPOCHS_PER_SYNC_COMMITTEE_PERIOD;
+    let valid_until = wall_epoch + 1..=period_start + 2 * EPOCHS_PER_SYNC_COMMITTEE_PERIOD;
+
+    let mut until_epochs = [0; SYNC_COMMITTEE_SUBNETS];
+    let mut out_of_range = false;
+    let parsed = each_body_entry(req.body, |_, entry: SyncCommitteeSubscription| {
+        out_of_range |= !valid_until.contains(&entry.until_epoch);
+        for position in entry.sync_committee_indices {
+            if position < SYNC_COMMITTEE_SIZE as u64 {
+                let until = &mut until_epochs[position as usize / SYNC_SUBCOMMITTEE_SIZE];
+                *until = (*until).max(entry.until_epoch.min(ctx.spec.pq_fork_epoch));
+            }
+        }
+    });
+    if let Err(message) = parsed {
+        return resp.error(400, message);
+    }
+    if out_of_range {
+        return resp
+            .error(400, "until_epoch is not within the current or next sync committee period");
+    }
+    if until_epochs == [0; SYNC_COMMITTEE_SUBNETS] {
+        return resp.ok();
+    }
+    resp.ok();
+    resp.notify(BeaconApiRequest::SyncCommitteeSubscriptions { until_epochs });
+}
+
+#[derive(Deserialize)]
+struct SyncCommitteeSubscription {
+    #[serde(deserialize_with = "crate::http::ids::uint64_list")]
+    sync_committee_indices: Vec<u64>,
+    #[serde(deserialize_with = "uint64")]
+    until_epoch: u64,
 }
 
 #[cfg(test)]
@@ -188,6 +237,74 @@ mod tests {
         ] {
             let (outcome, response) = post(&body);
             assert_eq!(outcome, Outcome::Response(None));
+            assert_eq!(status_code(&response), "400", "{body}");
+        }
+    }
+    const SYNC_PATH: &str = "/eth/v1/validator/sync_committee_subscriptions";
+    fn post_to(path: &str, body: &str) -> (Outcome, Vec<u8>) {
+        dispatch(&anchor_ctx(), &posting(path, body))
+    }
+    fn sync_entry(indices: &str, until_epoch: &str) -> String {
+        format!(
+            "{{\"validator_index\":\"1\",\"sync_committee_indices\":[{indices}],\
+             \"until_epoch\":{until_epoch}}}"
+        )
+    }
+
+    #[test]
+    fn sync_subscriptions_keep_the_latest_epoch_per_subnet() {
+        let body = format!(
+            "[{},{},{}]",
+            sync_entry(&format!("\"0\",\"{}\"", 2 * SYNC_SUBCOMMITTEE_SIZE), "\"10\""),
+            sync_entry("\"5\"", "\"12\""),
+            sync_entry(&format!("\"{SYNC_COMMITTEE_SIZE}\""), "\"13\""),
+        );
+        let (outcome, response) = post_to(SYNC_PATH, &body);
+        assert_eq!(status_code(&response), "200");
+        assert_eq!(
+            outcome,
+            Outcome::Response(Some(BeaconApiRequest::SyncCommitteeSubscriptions {
+                until_epochs: [12, 0, 10, 0]
+            }))
+        );
+    }
+
+    #[test]
+    fn sync_subscriptions_naming_no_subnet_send_nothing() {
+        for body in ["[]".to_owned(), format!("[{}]", sync_entry("", "\"10\""))] {
+            let (outcome, response) = post_to(SYNC_PATH, &body);
+            assert_eq!(outcome, Outcome::Response(None), "{body}");
+            assert_eq!(status_code(&response), "200", "{body}");
+        }
+    }
+
+    #[test]
+    fn sync_subscriptions_past_or_beyond_the_next_period_are_a_400() {
+        let mut ctx = anchor_ctx();
+        let wall_epoch = EPOCHS_PER_SYNC_COMMITTEE_PERIOD + 7;
+        ctx.node_status.wall_slot = wall_epoch * SLOTS_PER_EPOCH;
+        let last_valid = 3 * EPOCHS_PER_SYNC_COMMITTEE_PERIOD;
+        for (until_epoch, status) in [
+            (wall_epoch, "400"),
+            (wall_epoch + 1, "200"),
+            (last_valid, "200"),
+            (last_valid + 1, "400"),
+        ] {
+            let body = format!("[{}]", sync_entry("\"0\"", &format!("\"{until_epoch}\"")));
+            let (_, response) = dispatch(&ctx, &posting(SYNC_PATH, &body));
+            assert_eq!(status_code(&response), status, "{until_epoch}");
+        }
+    }
+
+    #[test]
+    fn malformed_sync_subscriptions_are_a_400() {
+        for body in [
+            format!("[{}]", sync_entry("\"7.0\"", "\"10\"")),
+            format!("[{}]", sync_entry("\"7\"", "10")),
+            "{}".to_owned(),
+        ] {
+            let (outcome, response) = post_to(SYNC_PATH, &body);
+            assert_eq!(outcome, Outcome::Response(None), "{body}");
             assert_eq!(status_code(&response), "400", "{body}");
         }
     }

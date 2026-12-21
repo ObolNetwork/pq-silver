@@ -4,15 +4,16 @@ use silver_common::{
     ForkName, GossipTopic, compute_subnet_for_attestation,
     json_fields::{bytes, uint64},
     ssz_view::{
-        ATTESTATION_DATA_SIZE, AttesterSlashingPqView, IndexedAttestationPqView,
-        MAX_ATTESTING_INDICES, PROPOSER_SLASHING_PQ_SIZE, SINGLE_ATT_PQ_SIZE,
-        SingleAttestationPqView, XMSSSignature,
+        ATTESTATION_DATA_SIZE, AttesterSlashingPqView, AttesterSlashingView,
+        IndexedAttestationPqView, MAX_ATTESTING_INDICES, PROPOSER_SLASHING_SIZE,
+        SINGLE_ATT_PQ_SIZE, SINGLE_ATT_SIZE, SingleAttestationPqView, SingleAttestationView,
+        XMSS_SIGNATURE_SIZE,
     },
 };
 
 use crate::{
     ctx::ApiCtx,
-    entry_signatures::{SignatureCheck, xmss_signing_key},
+    entry_signatures::{SignatureCheck, signing_key, xmss_signing_key},
     http::{ids::uint64_list, response::Response, router::Request},
     submission::{
         MAX_SUBMISSION_ENTRIES, SubmittedEntry, post_single_submission, post_submission, submit,
@@ -22,43 +23,69 @@ use crate::{
 
 pub(crate) fn post_attestations(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
     silver_log::info!("attestation: received signed attestations");
-    if ctx.wall_fork() == ForkName::Pq &&
-        req.eth_consensus_version.is_some_and(|fork| fork != ForkName::Pq)
-    {
-        return resp.error(400, "Eth-Consensus-Version must name pq");
+    if !req.matches_wall_scheme(ctx) {
+        return resp.error(400, "Eth-Consensus-Version must match the active signature scheme");
+    }
+    if req.body_is_ssz() && req.names_active_bls_fork(ctx, ForkName::Fulu) {
+        return post_ssz_attestations(req.body, ctx, resp, |ssz: &[u8; SINGLE_ATT_SIZE]| {
+            SubmittedAttestation {
+                committee_index: SingleAttestationView::committee_index(ssz),
+                attester_index: SingleAttestationView::attester_index(ssz),
+                data: SingleAttestationView::data(ssz).into(),
+                signature: *SingleAttestationView::signature(ssz),
+            }
+        });
     }
     if req.body_is_ssz() && req.eth_consensus_version == Some(ForkName::Pq) {
-        let (entries, rest) = req.body.as_chunks::<SINGLE_ATT_PQ_SIZE>();
-        if entries.is_empty() || !rest.is_empty() || entries.len() > MAX_SUBMISSION_ENTRIES {
-            return resp.error(400, "invalid SingleAttestation list");
-        }
-        for (index, ssz) in entries.iter().enumerate() {
-            submit(ctx, resp, index, SubmittedAttestation {
+        return post_ssz_attestations(req.body, ctx, resp, |ssz: &[u8; SINGLE_ATT_PQ_SIZE]| {
+            SubmittedAttestation {
                 committee_index: SingleAttestationPqView::committee_index(ssz),
                 attester_index: SingleAttestationPqView::attester_index(ssz),
                 data: SingleAttestationPqView::data(ssz).into(),
                 signature: *SingleAttestationPqView::signature(ssz),
-            });
-        }
-        return resp.fail_forged();
+            }
+        });
     }
-    post_submission::<SubmittedAttestation>(req, ctx, resp);
+    if ctx.wall_fork() == ForkName::Pq {
+        post_submission::<SubmittedAttestation<XMSS_SIGNATURE_SIZE>>(req, ctx, resp);
+    } else {
+        post_submission::<SubmittedAttestation<96>>(req, ctx, resp);
+    }
+}
+
+fn post_ssz_attestations<const SIZE: usize, const N: usize>(
+    body: &[u8],
+    ctx: &ApiCtx,
+    resp: &mut Response<'_>,
+    decode: impl Fn(&[u8; SIZE]) -> SubmittedAttestation<N>,
+) {
+    let (entries, rest) = body.as_chunks::<SIZE>();
+    if entries.is_empty() || !rest.is_empty() || entries.len() > MAX_SUBMISSION_ENTRIES {
+        return resp.error(400, "invalid SingleAttestation list");
+    }
+    for (index, ssz) in entries.iter().enumerate() {
+        submit(ctx, resp, index, decode(ssz));
+    }
+    resp.fail_forged();
 }
 
 #[derive(Deserialize)]
-struct SubmittedAttestation {
+struct SubmittedAttestation<const N: usize> {
     #[serde(deserialize_with = "uint64")]
     committee_index: u64,
     #[serde(deserialize_with = "uint64")]
     attester_index: u64,
     data: AttestationData,
     #[serde(deserialize_with = "bytes")]
-    signature: XMSSSignature,
+    signature: [u8; N],
 }
 
-impl SubmittedEntry for SubmittedAttestation {
+impl<const N: usize> SubmittedEntry for SubmittedAttestation<N> {
     fn accept(&self, ctx: &ApiCtx) -> Result<impl IntoIterator<Item = GossipTopic>, &'static str> {
         let slot = self.data.slot;
+        if ctx.spec.is_pq_at_slot(slot) != (N == XMSS_SIGNATURE_SIZE) {
+            return Err("attestation signature scheme does not match its slot");
+        }
         let committees_per_slot = ctx
             .read_state(|view| ctx.shufflings.committees_per_slot(&view, slot / SLOTS_PER_EPOCH))
             .ok_or("no committee shuffling for the attestation's epoch")?;
@@ -76,21 +103,33 @@ impl SubmittedEntry for SubmittedAttestation {
 
     fn signature_check(&self, ctx: &ApiCtx) -> Result<Option<SignatureCheck>, &'static str> {
         let epoch = self.data.target.epoch;
+        let domain = ctx.domain(bls::DOMAIN_BEACON_ATTESTER, epoch);
+        let signing_root = bls::compute_signing_root(&self.data.hash_tree_root(), &domain);
+        if let Ok(signature) = self.signature.as_slice().try_into() {
+            let pubkey = ctx
+                .read_state(|view| {
+                    (!view.is_pq()).then(|| signing_key(&view, self.attester_index)).flatten()
+                })
+                .ok_or("attester_index names no BLS validator")?;
+            if !bls::verify_one(&pubkey, signature, &signing_root) {
+                return Err("invalid attestation signature");
+            }
+            return Ok(None);
+        }
         let pubkey = ctx
             .read_state(|view| xmss_signing_key(&view, self.attester_index))
             .ok_or("attester_index names no XMSS validator")?;
-        let domain = ctx.domain(bls::DOMAIN_BEACON_ATTESTER, epoch);
         Ok(Some(SignatureCheck {
             validator: self.attester_index,
             epoch,
             pubkey,
-            signing_root: bls::compute_signing_root(&self.data.hash_tree_root(), &domain),
-            signature: self.signature,
+            signing_root,
+            signature: self.signature.as_slice().try_into().expect("XMSS signature"),
         }))
     }
 
     fn ssz_len(&self) -> usize {
-        SINGLE_ATT_PQ_SIZE
+        16 + ATTESTATION_DATA_SIZE + N
     }
 
     fn encode(&self, ssz: &mut [u8]) {
@@ -103,23 +142,43 @@ impl SubmittedEntry for SubmittedAttestation {
 }
 
 pub(crate) fn post_proposer_slashing(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
-    if req.body_is_ssz() && ctx.wall_fork() == ForkName::Pq {
+    if !req.matches_wall_scheme(ctx) {
+        return resp.error(400, "Eth-Consensus-Version must match the active signature scheme");
+    }
+    if req.body_is_ssz() {
         let topic = GossipTopic::ProposerSlashing;
-        if let Err(reason) = topic.check_pq_signed_message(req.body) {
-            return resp.error(400, reason);
+        if ctx.wall_fork() == ForkName::Pq {
+            if let Err(reason) = topic.check_pq_signed_message(req.body) {
+                return resp.error(400, reason);
+            }
+        } else if req.body.len() != PROPOSER_SLASHING_SIZE {
+            return resp.error(400, "invalid ProposerSlashing");
         }
         resp.await_verdicts(0, [topic], req.body.len(), |out| out.copy_from_slice(req.body));
         return;
     }
-    post_single_submission::<SubmittedProposerSlashing>(req, ctx, resp);
+    if ctx.wall_fork() == ForkName::Pq {
+        post_single_submission::<SubmittedProposerSlashing>(req, ctx, resp);
+    } else {
+        post_single_submission::<SubmittedProposerSlashing<96>>(req, ctx, resp);
+    }
 }
 
 pub(crate) fn post_attester_slashing(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
     if req.names_active_bls_fork(ctx, ForkName::Fulu) {
+        if req.body_is_ssz() {
+            if !AttesterSlashingView::check_size(req.body) {
+                return resp.error(400, "invalid AttesterSlashing");
+            }
+            resp.await_verdicts(0, [GossipTopic::AttesterSlashing], req.body.len(), |out| {
+                out.copy_from_slice(req.body)
+            });
+            return;
+        }
         return post_single_submission::<BlsAttesterSlashing>(req, ctx, resp);
     }
     if req.eth_consensus_version != Some(ForkName::Pq) || ctx.wall_fork() != ForkName::Pq {
-        resp.error(400, "Eth-Consensus-Version must name pq");
+        resp.error(400, "Eth-Consensus-Version must name izar");
         return;
     }
     let Some(bytes) = super::pq_json::publication(req, resp, super::pq_json::attester_slashing)
@@ -145,16 +204,16 @@ pub(super) fn valid_slashing_indices(ssz: &[u8]) -> bool {
 }
 
 #[derive(Deserialize)]
-pub(super) struct SubmittedProposerSlashing {
-    signed_header_1: SubmittedSignedHeader,
-    signed_header_2: SubmittedSignedHeader,
+pub(super) struct SubmittedProposerSlashing<const N: usize = XMSS_SIGNATURE_SIZE> {
+    signed_header_1: SubmittedSignedHeader<N>,
+    signed_header_2: SubmittedSignedHeader<N>,
 }
 
 #[derive(Deserialize)]
-struct SubmittedSignedHeader {
+struct SubmittedSignedHeader<const N: usize> {
     message: SubmittedHeader,
     #[serde(deserialize_with = "bytes")]
-    signature: XMSSSignature,
+    signature: [u8; N],
 }
 
 #[derive(Deserialize)]
@@ -171,8 +230,8 @@ struct SubmittedHeader {
     body_root: [u8; 32],
 }
 
-impl SubmittedSignedHeader {
-    const SIZE: usize = PROPOSER_SLASHING_PQ_SIZE / 2;
+impl<const N: usize> SubmittedSignedHeader<N> {
+    const SIZE: usize = 112 + N;
 
     fn encode(&self, ssz: &mut [u8]) {
         let header = &self.message;
@@ -185,18 +244,18 @@ impl SubmittedSignedHeader {
     }
 }
 
-impl SubmittedEntry for SubmittedProposerSlashing {
+impl<const N: usize> SubmittedEntry for SubmittedProposerSlashing<N> {
     fn accept(&self, _: &ApiCtx) -> Result<impl IntoIterator<Item = GossipTopic>, &'static str> {
         Ok([GossipTopic::ProposerSlashing])
     }
 
     fn ssz_len(&self) -> usize {
-        PROPOSER_SLASHING_PQ_SIZE
+        2 * SubmittedSignedHeader::<N>::SIZE
     }
 
     fn encode(&self, ssz: &mut [u8]) {
         debug_assert_eq!(ssz.len(), self.ssz_len());
-        let (first, second) = ssz.split_at_mut(SubmittedSignedHeader::SIZE);
+        let (first, second) = ssz.split_at_mut(SubmittedSignedHeader::<N>::SIZE);
         self.signed_header_1.encode(first);
         self.signed_header_2.encode(second);
     }
@@ -263,13 +322,14 @@ impl SubmittedEntry for BlsAttesterSlashing {
 pub(crate) mod tests {
     use std::sync::LazyLock;
 
+    use silver_beacon_state_data::ShufflingId;
     use silver_common::{
         PoolChange, TCache, TCacheId, TCacheProducer,
         ssz_hash::hash_attestation_data,
         ssz_view::{
             BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView,
-            MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK, ProposerSlashingPqView,
-            SingleAttestationPqView, variable_list_items,
+            MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK, PROPOSER_SLASHING_PQ_SIZE,
+            ProposerSlashingPqView, SingleAttestationPqView, XMSSSignature, variable_list_items,
         },
     };
     use silver_httpcore::ParsedRequest;
@@ -279,7 +339,10 @@ pub(crate) mod tests {
         http::router::{Outcome, SSZ_MEDIA_TYPE},
         submission::{
             MAX_SUBMISSION_ENTRIES, SubmissionFailure,
-            tests::{PQ_ACTIVE, SLOT, ctx, posted_committees, pq_ctx, xmss_signature},
+            tests::{
+                PQ_ACTIVE, SLOT, ctx, posted_committees, pq_ctx, signing_state,
+                validator_signature, xmss_signature,
+            },
         },
         testing::{
             answer, body, dispatch, dispatch_into, json, posting, request, status_code, submissions,
@@ -347,6 +410,36 @@ pub(crate) mod tests {
         assert_eq!(status_code(response), "400");
         let parsed: serde_json::Value = serde_json::from_slice(body(response)).unwrap();
         parsed["failures"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn heze_attestations_use_bls_until_izar() {
+        let mut ctx = ctx();
+        ctx.spec.gloas_fork_epoch = 0;
+        ctx.spec.heze_fork_epoch = 1;
+        ctx.spec.pq_fork_epoch = 5;
+        let start = ctx.spec.pq_fork_epoch * SLOTS_PER_EPOCH;
+        let slot = start - 1;
+        let owner = signing_state(slot);
+        ctx.state = owner.reader();
+        let id = ctx.read_state(|view| ShufflingId::from_state(&view, 4).unwrap());
+        ctx.shufflings.record(id, &[0; 16]);
+        let mut bytes = [0; SINGLE_ATT_SIZE];
+        bytes[16..24].copy_from_slice(&slot.to_le_bytes());
+        bytes[104..112].copy_from_slice(&4u64.to_le_bytes());
+        let root = hash_attestation_data(SingleAttestationView::data(&bytes).as_bytes());
+        let signature = validator_signature(&ctx.spec, 0, bls::DOMAIN_BEACON_ATTESTER, 4, &root);
+        bytes[144..].copy_from_slice(&signature);
+        let req = ParsedRequest {
+            eth_consensus_version: Some("heze"),
+            content_type: Some(SSZ_MEDIA_TYPE),
+            body: &bytes,
+            ..posting("/eth/v2/beacon/pool/attestations", "")
+        };
+        ctx.node_status.wall_slot = start;
+        assert_eq!(status_code(&dispatch(&ctx, &req).1), "400");
+        ctx.node_status.wall_slot = slot;
+        assert!(matches!(dispatch(&ctx, &req).0, Outcome::AwaitingVerdicts(_)));
     }
 
     #[test]
@@ -539,7 +632,7 @@ pub(crate) mod tests {
 
     #[test]
     fn accepted_proposer_slashing_carries_its_topic_and_the_ssz() {
-        let ctx = ctx();
+        let ctx = pq_ctx();
         let mut submissions = submissions();
         let body = format!(
             "{{\"signed_header_1\":{},\"signed_header_2\":{}}}",

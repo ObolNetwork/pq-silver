@@ -451,18 +451,19 @@ fn pq_cutover_rotates_advertised_attnets_with_configured_subnets() {
     capture.observer.consume(|_: PeerControl, _| {});
     capture.controller.spec = Arc::new(SpecConfig {
         gloas_fork_epoch: 0,
-        pq_fork_epoch: 10,
+        heze_fork_epoch: 1,
+        pq_fork_epoch: 5,
         blob_schedule: vec![],
         ..SpecConfig::mainnet()
     });
     let configured = (1 << 16) | (1 << 15);
     capture.controller.set_attestation_subnet_assignment(node, 2, configured);
     let mut ticker = SlotTicker::new(0, &capture.controller.spec, Duration::from_secs(3));
-    ticker.set_current_slot(9 * SLOTS_PER_EPOCH);
+    ticker.set_current_slot(3 * SLOTS_PER_EPOCH);
     capture.controller.set_gossip_clock(ticker, &[0; 32]);
     let mut last = 0;
     for (epoch, format) in
-        [(9, ForkName::Gloas), (10, ForkName::Pq), (12, ForkName::Pq), (249, ForkName::Pq)]
+        [(3, ForkName::Heze), (5, ForkName::Pq), (7, ForkName::Pq), (249, ForkName::Pq)]
     {
         capture
             .controller
@@ -471,7 +472,24 @@ fn pq_cutover_rotates_advertised_attnets_with_configured_subnets() {
             .unwrap()
             .ticker
             .set_current_slot(epoch * SLOTS_PER_EPOCH);
+        let slot = epoch * SLOTS_PER_EPOCH;
+        capture.controller.sync_engine.on_local_status(slot, 0, [0; 32], slot);
         capture.crank();
+        let digest = |epoch| capture.controller.spec.fork_digest_at(epoch, &[0; 32]);
+        let current = capture.controller.gossip_handler.current_domain().unwrap();
+        assert_eq!(current, GossipDomain::new(digest(epoch), format));
+        let subscriptions = capture.controller.peer_manager.our_subscriptions().collect::<Vec<_>>();
+        assert_eq!(
+            subscriptions
+                .iter()
+                .filter_map(|&(topic, domain)| match topic {
+                    GossipTopic::BeaconAttestation(subnet) if domain == digest(5) => Some(subnet),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [0]
+        );
+        assert_eq!(subscriptions.iter().any(|&(_, domain)| domain == digest(1)), epoch < 7);
         let expected = u64::from_le_bytes(node.attestation_subnets(format, epoch, 2)) |
             configured & silver_common::attestation_subnet_mask(format);
         assert_eq!(

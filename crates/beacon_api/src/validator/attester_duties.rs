@@ -7,13 +7,13 @@ use crate::{
     ctx::ApiCtx,
     http::{response::Response, router::Request},
     validator::{
-        duties::{epoch_param, head_state_lags_boundary, requested_indices},
+        duties::{duty_epoch, head_state_lags_boundary, requested_indices},
         shufflings::Shuffling,
     },
 };
 
 pub(crate) fn post_attester_duties(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
-    let Some(epoch) = epoch_param(req, resp) else {
+    let Some(epoch) = duty_epoch(req, ctx, resp) else {
         return;
     };
     let Some(indices) = requested_indices(req, resp) else {
@@ -182,20 +182,27 @@ mod tests {
         answer(ctx, &posting(&format!("/eth/v1/validator/duties/attester/{epoch}"), body))
     }
 
-    fn orbit_genesis() -> (ApiCtx, BeaconStateOwner, StateId) {
-        let spec = SpecConfig { pq_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
+    fn orbit_at(fork_epoch: Epoch) -> (ApiCtx, BeaconStateOwner, StateId) {
+        let spec = SpecConfig {
+            pq_fork_epoch: fork_epoch,
+            heze_fork_epoch: 1,
+            gloas_fork_epoch: 0,
+            ..SpecConfig::mainnet()
+        };
         let epoch = EpochStateFinalized::from_state(EpochState {
             fork: Fork {
                 previous_version: PQ_FORK_VERSION,
                 current_version: PQ_FORK_VERSION,
-                epoch: 0,
+                epoch: fork_epoch,
             },
             proposer_lookahead: [3; PROPOSER_LOOKAHEAD_SIZE],
             ..Default::default()
         });
         let seeds: Vec<_> =
             (0..4).map(|_| ValSeed { activation_epoch: 0, ..Default::default() }).collect();
-        let mut state = BeaconState::for_test(epoch, &seeds, 0);
+        let slot = fork_epoch * SLOTS_PER_EPOCH;
+        let mut state = BeaconState::for_test(epoch, &seeds, slot);
+        state.block_roots = block_roots_ring(slot);
         let mut records = Vec::new();
         for index in 0..4 {
             records.push(0);
@@ -213,14 +220,14 @@ mod tests {
             FinalizedValidators::try_new_xmss(&records).unwrap(),
             HashFormat::Progressive,
         );
-        state.immutable.pq_fork_epoch = 0;
+        state.immutable.pq_fork_epoch = fork_epoch;
         let mut owner = BeaconStateOwner::new(state);
         let anchor = owner.roll_fresh();
         let mut fork = owner.apply_block_view(anchor);
         let mut epoch = fork.epoch.roll_fresh();
         for (number, core, orbit) in [(0, 1, 2), (1, 2, 0)] {
             epoch.pq_tail_mut().set(AttestingSet {
-                epoch: number,
+                epoch: fork_epoch + number,
                 core: vec![core],
                 orbit: vec![orbit],
                 orbit_candidate_count: 3,
@@ -230,7 +237,7 @@ mod tests {
         let head = fork.commit();
         owner.publish_state_id(head);
         let mut ctx = test_ctx(&spec, owner.reader());
-        for number in [0, 1] {
+        for number in [fork_epoch, fork_epoch + 1] {
             let id = ctx.read_state(|view| ShufflingId::from_state(&view, number).unwrap());
             // Include every validator to exercise the independent eligibility check.
             ctx.shufflings.record(id, &(0..4u32).flat_map(u32::to_le_bytes).collect::<Vec<_>>());
@@ -239,8 +246,45 @@ mod tests {
     }
 
     #[test]
+    fn head_validator_waits_for_the_advanced_registry() {
+        let (mut ctx, _owner, _) = orbit_at(5);
+        let start = ctx.spec.pq_fork_epoch * SLOTS_PER_EPOCH;
+        let (mut heze, _owner, _) = ctx_at(&ctx.spec, start - 1);
+        let req = request("GET", "/eth/v1/beacon/states/head/validators/1");
+        heze.node_status.wall_slot = start - 1;
+        assert_eq!(status_code(&answer(&heze, &req)), "200");
+        heze.node_status.wall_slot = start;
+        assert_eq!(status_code(&answer(&heze, &req)), "503");
+        ctx.node_status.wall_slot = start;
+        assert_eq!(status_code(&answer(&ctx, &req)), "200");
+    }
+
+    #[test]
+    fn izar_duties_open_at_the_wall_epoch() {
+        let (mut ctx, _owner, _) = orbit_at(5);
+        let start = ctx.spec.pq_fork_epoch * SLOTS_PER_EPOCH;
+        for (slot, expected) in [(start - 1, "400"), (start, "200")] {
+            ctx.node_status.wall_slot = slot;
+            for req in [
+                request("GET", "/eth/v1/validator/duties/proposer/5"),
+                request("GET", "/eth/v2/validator/duties/proposer/5"),
+                posting("/eth/v1/validator/duties/attester/5", r#"["1"]"#),
+                posting("/eth/v1/validator/duties/ptc/5", r#"["1"]"#),
+            ] {
+                let response = answer(&ctx, &req);
+                assert_eq!(
+                    status_code(&response),
+                    expected,
+                    "{}",
+                    String::from_utf8_lossy(&response)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn pq_orbit_duties_follow_the_epoch_and_branch_but_proposers_use_lookahead() {
-        let (mut ctx, mut owner, head) = orbit_genesis();
+        let (mut ctx, mut owner, head) = orbit_at(0);
         let requested = indices_body([0, 1, 2, 3, 4_294_967_297].into_iter());
         for (epoch, expected) in [("0", [1, 2]), ("1", [0, 2])] {
             let response = json(&post(&ctx, epoch, &requested));
@@ -277,7 +321,7 @@ mod tests {
 
     #[test]
     fn pq_orbit_genesis_looks_up_the_unpadded_key_and_reports_its_vrf_root() {
-        let (ctx, ..) = orbit_genesis();
+        let (ctx, ..) = orbit_at(0);
         let key = format!("0x{}", "02".repeat(40));
         let path = format!("/eth/v1/beacon/states/head/validators/{key}");
         let response = json(&answer(&ctx, &request("GET", &path)));

@@ -10,4 +10,6 @@ pub(crate) mod pools;
 mod pq_json;
 pub(crate) mod proposer_preferences;
 pub(crate) mod states;
+pub(crate) mod sync_committees;
+pub(crate) mod validator_pq_registrations;
 pub(crate) mod validators;

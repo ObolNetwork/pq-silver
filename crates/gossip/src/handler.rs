@@ -829,10 +829,10 @@ mod tests {
 
     #[test]
     fn pq_overlap_routes_each_topic_on_its_own_digest() {
-        let gloas = GossipDomain::new([1; 4], ForkName::Gloas);
+        let heze = GossipDomain::new([1; 4], ForkName::Heze);
         let pq = GossipDomain::new([2; 4], ForkName::Pq);
         let mut domains = ActiveDomains::default();
-        for (current, other) in [(gloas, pq), (pq, gloas)] {
+        for (current, other) in [(heze, pq), (pq, heze)] {
             domains.set(current, Some(other));
             for topic in [
                 GossipTopic::BeaconAttestation(1),
@@ -845,7 +845,7 @@ mod tests {
                 GossipTopic::VoluntaryExit,
                 GossipTopic::SyncCommittee(0),
             ] {
-                assert_eq!(domains.parse(&topic.to_wire("01010101")).unwrap(), (topic, gloas));
+                assert_eq!(domains.parse(&topic.to_wire("01010101")).unwrap(), (topic, heze));
                 let wire = topic.to_wire("02020202");
                 assert!(matches!(domains.parse(&wire), Err(Error::TopicNotInFork)));
                 assert!(matches!(domains.parse_subscription(&wire), Err(Error::TopicNotInFork)));
@@ -861,6 +861,7 @@ mod tests {
                 GossipTopic::ProposerPreferences,
                 GossipTopic::DataColumnSidecar(0),
             ] {
+                assert_eq!(domains.parse(&shared.to_wire("01010101")).unwrap(), (shared, heze));
                 let wire = shared.to_wire("02020202");
                 assert_eq!(domains.parse(&wire).unwrap(), (shared, pq));
                 assert_eq!(domains.parse_subscription(&wire).unwrap(), (shared, pq));

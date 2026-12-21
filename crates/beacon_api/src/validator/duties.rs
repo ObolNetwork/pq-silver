@@ -1,7 +1,10 @@
 use silver_beacon_state_data::{Epoch, SLOTS_PER_EPOCH, StateReadView};
 use silver_common::json_fields::parse_uint64;
 
-use crate::http::{ids::body_entries, response::Response, router::Request};
+use crate::{
+    ctx::ApiCtx,
+    http::{ids::body_entries, response::Response, router::Request},
+};
 
 pub(crate) fn epoch_param(req: &Request<'_>, resp: &mut Response<'_>) -> Option<Epoch> {
     let epoch = req.params.get("epoch").expect("{epoch} in the route pattern");
@@ -10,6 +13,25 @@ pub(crate) fn epoch_param(req: &Request<'_>, resp: &mut Response<'_>) -> Option<
         resp.error(400, "invalid epoch");
     }
     parsed
+}
+
+pub(crate) fn duty_epoch(
+    req: &Request<'_>,
+    ctx: &ApiCtx,
+    resp: &mut Response<'_>,
+) -> Option<Epoch> {
+    let epoch = epoch_param(req, resp)?;
+    if epoch == ctx.spec.pq_fork_epoch {
+        if ctx.node_status.wall_slot / SLOTS_PER_EPOCH < epoch {
+            resp.error(400, "Izar duties are unavailable until the fork epoch");
+            return None;
+        }
+        if !ctx.read_state(|view| view.is_pq()) {
+            resp.error(503, "the upgraded state is not published yet");
+            return None;
+        }
+    }
+    Some(epoch)
 }
 
 /// A validator client on the wall clock can ask for the next epoch's duties

@@ -69,7 +69,7 @@ impl BeaconStateTile {
     /// proposes is resolved first, so a slot with no one to pay is refused
     /// before the execution parent or the head state is read.
     pub(super) fn payload_basis(
-        &self,
+        &mut self,
         slot: Slot,
         fallback_fee_recipient: Option<ExecutionAddress>,
     ) -> Result<PayloadBasis, ProduceBlockFailure> {
@@ -171,13 +171,8 @@ impl BeaconStateTile {
         let withdrawals = match (context.fork.since_gloas(), context.full_parent) {
             (false, _) => get_expected_withdrawals(&fork.view).withdrawals,
             (true, true) => {
-                let layout = match context.fork {
-                    ForkName::Pq => RequestsLayout::for_fork(context.fork),
-                    _ => {
-                        let parent_slot = fork.view.slot.state().latest_execution_payload_bid.slot;
-                        requests_layout_at(&self.spec, parent_slot)
-                    }
-                };
+                let parent_slot = fork.view.slot.state().latest_execution_payload_bid.slot;
+                let layout = requests_layout_at(&self.spec, parent_slot);
                 let requests = self.payload_execution_requests.get(&head_root, layout);
                 withdrawals_after_parent_payload(&mut fork, &self.spec, requests, layout, slot)?
             }
@@ -292,6 +287,14 @@ fn withdrawals_after_parent_payload(
     }
     let parent_slot = parent.latest_block_header.slot;
     let epoch = fork.epoch.view_opt(fork.epoch_idx);
+    let child_layout = requests_layout_at(spec, slot);
+    let converted;
+    let requests = if layout != child_layout {
+        converted = child_layout.to_layout(requests);
+        &converted[..]
+    } else {
+        requests
+    };
     stf::apply_parent_execution_payload(&mut fork.view, &epoch, spec, requests, parent_slot);
     Ok(stf::get_expected_withdrawals_gloas(&fork.view).withdrawals)
 }

@@ -14,7 +14,7 @@ use crate::{
     submission::Submission,
     validator::{
         aggregate_attestation::AggregateRequest, execution_payload_envelope::EnvelopeRequest,
-        produce_block::ProduceBlockRequest,
+        produce_block::ProduceBlockRequest, sync_contribution::SyncCommitteeContributionRequest,
     },
 };
 
@@ -48,6 +48,8 @@ pub(crate) enum Outcome {
     Stream(ChannelSet),
     Download(DownloadBody),
     AwaitingBlock(BlockRequest),
+    AwaitingValidatorPqRegistrations(TCacheRead),
+    AwaitingContribution(SyncCommitteeContributionRequest),
     AwaitingAggregate(AggregateRequest),
     AwaitingProducedBlock(ProduceBlockRequest),
     AwaitingEnvelope(EnvelopeRequest),
@@ -79,6 +81,11 @@ pub(crate) struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
+    pub(crate) fn matches_wall_scheme(&self, ctx: &ApiCtx) -> bool {
+        self.eth_consensus_version
+            .is_none_or(|fork| (fork == ForkName::Pq) == (ctx.wall_fork() == ForkName::Pq))
+    }
+
     pub(crate) fn names_active_bls_fork(&self, ctx: &ApiCtx, first: ForkName) -> bool {
         let wall = ctx.wall_fork();
         wall <= ForkName::Heze &&

@@ -1,4 +1,4 @@
-use silver_chain_spec::SpecConfig;
+use silver_chain_spec::{ForkName, SpecConfig};
 use silver_common::{GossipDomain, GossipTopic, SLOTS_PER_EPOCH, ticker::SlotTicker};
 
 // Teku and Lodestar join the next fork's topics two epochs ahead.
@@ -34,16 +34,24 @@ impl DomainUpdate {
 }
 
 impl GossipSchedule {
-    fn gloas_topics(mut routable: impl Iterator<Item = GossipDomain>) -> Vec<GossipTopic> {
-        if !routable.any(|domain| domain.format().since_gloas()) {
+    fn scheduled_topics(routable: impl Iterator<Item = GossipDomain>) -> Vec<GossipTopic> {
+        let Some(format) = routable.map(|domain| domain.format()).max() else {
+            return Vec::new();
+        };
+        if !format.since_gloas() {
             return Vec::new();
         }
-        vec![
+        let mut topics = vec![
             GossipTopic::ExecutionPayloadBid,
             GossipTopic::ExecutionPayload,
             GossipTopic::PayloadAttestationMessage,
             GossipTopic::ProposerPreferences,
-        ]
+        ];
+        // Join even during catch-up, before long-lived subnets activate.
+        if format == ForkName::Pq {
+            topics.push(GossipTopic::BeaconAttestation(0));
+        }
+        topics
     }
 
     pub(super) fn new(
@@ -101,7 +109,7 @@ impl GossipSchedule {
             current: self.current,
             draining,
             upcoming,
-            topics: Self::gloas_topics(
+            topics: Self::scheduled_topics(
                 [Some(self.current), draining, upcoming].into_iter().flatten(),
             ),
             epoch,
@@ -114,7 +122,7 @@ impl GossipSchedule {
 mod tests {
     use std::time::Duration;
 
-    use silver_chain_spec::{BlobParameters, ForkName};
+    use silver_chain_spec::BlobParameters;
 
     use super::*;
 

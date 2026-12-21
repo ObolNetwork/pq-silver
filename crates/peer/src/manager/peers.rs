@@ -10,8 +10,8 @@ use std::{
 use flux_profiler::timed;
 use rand::seq::SliceRandom;
 use silver_common::{
-    ATTESTATION_SUBNETS, GossipDomain, GossipTopic, IpBytes, MAX_ROUTABLE_GOSSIP_DOMAINS, P2pSend,
-    PeerConnectionId, PeerControl, PeerId, RpcRequestOutbound, StreamProtocol,
+    GossipDomain, GossipTopic, IpBytes, MAX_ROUTABLE_GOSSIP_DOMAINS, P2pSend, PeerConnectionId,
+    PeerControl, PeerId, RpcRequestOutbound, StreamProtocol, attestation_subnet_count,
     column_util::columns_of, rpc_rate_limit::RpcRateLimit, ssz_view::MetadataView,
 };
 
@@ -43,6 +43,15 @@ const OPPORTUNISTIC_GRAFT_PEERS: usize = 2;
 impl PeerManager {
     pub(super) fn current_format(&self) -> silver_common::ForkName {
         self.active_gossip_domains[0].expect("current domain").format()
+    }
+
+    fn mesh_format(&self, digest: [u8; 4]) -> silver_common::ForkName {
+        self.active_gossip_domains
+            .iter()
+            .flatten()
+            .find(|domain| domain.digest() == digest)
+            .expect("mesh belongs to an active domain")
+            .format()
     }
 
     fn digests(
@@ -1211,7 +1220,7 @@ impl PeerManager {
     fn duty_attnets_short_of_subscribers(&self) -> u64 {
         let digest = self.current_digest();
         let d = self.params.d as usize;
-        (0..ATTESTATION_SUBNETS as u64)
+        (0..attestation_subnet_count(self.current_format()) as u64)
             .filter(|&subnet| self.duty_attnets >> subnet & 1 == 1)
             .filter(|&subnet| {
                 self.subscribers.of(digest, GossipTopic::BeaconAttestation(subnet)).len() < d
@@ -1349,6 +1358,7 @@ impl PeerManager {
         // set can never dominate the mesh the way blanket grace exemption
         // did.
         // Sort requires a buffer; the emit isn't what forces it.
+        let format = self.mesh_format(digest);
         let mut ranked: Vec<(PeerConnectionId, f64, PeerId, bool)> = self
             .mesh
             .get(&topic)
@@ -1366,13 +1376,7 @@ impl PeerManager {
                         }
                         Some((
                             *conn,
-                            scoring::selection_score(
-                                p,
-                                &topic,
-                                &self.params,
-                                now,
-                                self.current_format(),
-                            ),
+                            scoring::selection_score(p, &topic, &self.params, now, format),
                             p.peer_id,
                             p.local_dialler,
                         ))
@@ -1429,6 +1433,7 @@ impl PeerManager {
         // activation window score near zero structurally, so counting them
         // reads a freshly-built mesh as underperforming and re-grafts (then
         // prunes) before anyone has a chance to establish.
+        let format = self.mesh_format(digest);
         let activation = self.params.mesh_message_deliveries_activation_s;
         let mut local_scores = Vec::with_capacity(mesh_peers.len());
         let mut global_scores = Vec::with_capacity(mesh_peers.len());
@@ -1440,13 +1445,7 @@ impl PeerManager {
             if now.saturating_duration_since(since).as_secs_f64() < activation {
                 continue;
             }
-            local_scores.push(scoring::selection_score(
-                peer,
-                &topic,
-                &self.params,
-                now,
-                self.current_format(),
-            ));
+            local_scores.push(scoring::selection_score(peer, &topic, &self.params, now, format));
             global_scores.push(scoring::candidate_score(peer));
         }
         if local_scores.len() <= 1 {
@@ -1454,8 +1453,7 @@ impl PeerManager {
         }
 
         // Trigger on topic-local merit: is *this* mesh underperforming?
-        let saturation =
-            scoring::topic_local_saturation(&topic, &self.params, self.current_format());
+        let saturation = scoring::topic_local_saturation(&topic, &self.params, format);
         if median(&mut local_scores) >= self.params.opportunistic_graft_fraction * saturation {
             return;
         }
@@ -1656,6 +1654,7 @@ mod tests {
         let pq = GossipDomain::new([9; 4], ForkName::Pq);
         let heze = GossipDomain::new([8; 4], ForkName::Heze);
         mgr.set_active_gossip_domains(heze, Some(pq), &mut |c| cap.0.push(c));
+        assert_eq!(mgr.mesh_format(pq.digest()), ForkName::Pq);
         assert_eq!(MetadataView::syncnets(mgr.metadata()), 2);
         let requests = |cap: &Captured| {
             cap.0
@@ -1673,6 +1672,9 @@ mod tests {
 
         cap.0.clear();
         mgr.set_active_gossip_domains(pq, Some(heze), &mut |c| cap.0.push(c));
+        assert_eq!(mgr.mesh_format(heze.digest()), ForkName::Heze);
+        mgr.duty_attnets = 1 << 5;
+        assert_eq!(mgr.duty_attnets_short_of_subscribers(), 0);
         assert!(
             cap.0.iter().any(|c| matches!(c, PeerControl::UpdateEnrSyncnets { syncnets: None }))
         );

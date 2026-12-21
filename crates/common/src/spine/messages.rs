@@ -110,6 +110,11 @@ pub enum BeaconApiRequest {
         slot: u64,
         data_root: [u8; 32],
     },
+    /// Sorted little-endian validator indices in boundary_processing.
+    ValidatorPqRegistrations {
+        request_id: u64,
+        ids: TCacheRead,
+    },
     AggregateAttestation {
         request_id: u64,
         slot: u64,
@@ -250,6 +255,12 @@ pub enum BeaconApiResponse {
         /// A block's root, when Beacon State relayed it or already had it.
         block_root: Option<[u8; 32]>,
     },
+    /// Head root followed by (little-endian validator index, pq_data) pairs in
+    /// beacon_state.
+    ValidatorPqRegistrations {
+        request_id: u64,
+        records: Option<TCacheRead>,
+    },
     /// `ssz` points into the `beacon_state` tcache.
     AggregateAttestation {
         request_id: u64,
@@ -279,6 +290,7 @@ impl BeaconApiResponse {
     pub fn request_id(&self) -> u64 {
         match self {
             Self::LocalGossipResponse { request_id, .. } |
+            Self::ValidatorPqRegistrations { request_id, .. } |
             Self::AggregateAttestation { request_id, .. } |
             Self::SyncCommitteeContribution { request_id, .. } |
             Self::Block { request_id, .. } |

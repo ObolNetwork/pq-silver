@@ -845,6 +845,7 @@ impl Tile<SilverSpine> for Controller {
                 }
             }
             BeaconApiRequest::AttestationDataServed { .. } |
+            BeaconApiRequest::ValidatorPqRegistrations { .. } |
             BeaconApiRequest::AggregateAttestation { .. } |
             BeaconApiRequest::SyncCommitteeContribution { .. } |
             BeaconApiRequest::Block { .. } |

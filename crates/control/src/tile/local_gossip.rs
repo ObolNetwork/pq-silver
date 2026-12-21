@@ -268,6 +268,7 @@ pub(super) mod tests {
                 BeaconApiResponse::LocalGossipResponse { request_id, response, .. } => {
                     responses.push((request_id, response));
                 }
+                BeaconApiResponse::ValidatorPqRegistrations { .. } |
                 BeaconApiResponse::AggregateAttestation { .. } |
                 BeaconApiResponse::SyncCommitteeContribution { .. } |
                 BeaconApiResponse::Block { .. } => {}

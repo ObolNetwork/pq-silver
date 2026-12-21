@@ -24,6 +24,9 @@ use crate::{
 };
 
 pub(crate) fn post_block_v2(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
+    if !req.matches_wall_scheme(ctx) {
+        return resp.error(400, "Eth-Consensus-Version must match the active signature scheme");
+    }
     let Some(validation) = requested_validation(req) else {
         return resp.error(400, "invalid broadcast_validation");
     };
@@ -598,6 +601,34 @@ pub(crate) mod tests {
     pub(crate) fn gloas_block() -> Vec<u8> {
         let block = SynthBlock::gloas(SLOT + 1, SynthBid::new(&[])).into_bytes();
         signed_by_proposer(block, BodyFork::Gloas, &gloas_spec())
+    }
+
+    #[test]
+    fn heze_block_publication_closes_at_izar() {
+        let mut ctx = ctx();
+        ctx.spec.gloas_fork_epoch = 0;
+        ctx.spec.heze_fork_epoch = 1;
+        ctx.spec.pq_fork_epoch = 5;
+        let start = ctx.spec.pq_fork_epoch * SLOTS_PER_EPOCH;
+        let block = signed_by_proposer(
+            SynthBlock::heze(start - 1, SynthBid::new(&[])).into_bytes(),
+            BodyFork::Heze,
+            &ctx.spec,
+        );
+        let req = publishing(&block, "heze");
+        ctx.node_status.wall_slot = start - 1;
+        assert!(matches!(dispatch(&ctx, &req).0, Outcome::AwaitingVerdicts(_)));
+        ctx.node_status.wall_slot = start;
+        assert_eq!(status_code(&dispatch(&ctx, &req).1), "400");
+        let mut ctx = pq_ctx();
+        ctx.spec.heze_fork_epoch = 1;
+        ctx.spec.pq_fork_epoch = 5;
+        let block = pq_block();
+        let req = publishing(&block, "izar");
+        ctx.node_status.wall_slot = start - 1;
+        assert_eq!(status_code(&dispatch(&ctx, &req).1), "400");
+        ctx.node_status.wall_slot = start;
+        assert!(matches!(dispatch(&ctx, &req).0, Outcome::AwaitingVerdicts(_)));
     }
 
     #[test]
