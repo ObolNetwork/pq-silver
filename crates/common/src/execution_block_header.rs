@@ -154,7 +154,7 @@ mod tests {
     use super::{EMPTY_EXECUTION_REQUESTS_PQ, ExecutionBlockHeader};
     use crate::ssz_view::{
         BeaconBlockBodyFuluView, EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadView,
-        SignedBeaconBlockView, VOLUNTARY_EXIT_REQUEST_SIZE,
+        SET_SWEEP_THRESHOLD_REQUEST_SIZE, SignedBeaconBlockView, VOLUNTARY_EXIT_REQUEST_SIZE,
     };
 
     fn fulu_requests(requests: &[u8]) -> [&[u8]; 3] {
@@ -168,14 +168,24 @@ mod tests {
     }
 
     #[test]
-    fn pq_requests_include_voluntary_exits_with_type_nine() {
+    fn pq_requests_commit_to_exits_and_sweep_thresholds_in_type_order() {
         let mut requests = EMPTY_EXECUTION_REQUESTS_PQ.to_vec();
         let exit = [0x42; VOLUNTARY_EXIT_REQUEST_SIZE];
+        let threshold = [0x13; SET_SWEEP_THRESHOLD_REQUEST_SIZE];
+        let start = (requests.len() + exit.len()) as u32;
+        requests[10 * 4..].copy_from_slice(&start.to_le_bytes());
         requests.extend_from_slice(&exit);
+        requests.extend_from_slice(&threshold);
         let payload = [0; EXECUTION_PAYLOAD_FIXED_GLOAS];
         let header = ExecutionBlockHeader::gloas(&payload, &[0; 32], &requests).unwrap();
         let typed_exit_hash = Sha256::new().chain_update([9]).chain_update(exit).finalize();
-        assert_eq!(header.requests_hash, <[u8; 32]>::from(Sha256::digest(typed_exit_hash)));
+        let typed_threshold_hash =
+            Sha256::new().chain_update([10]).chain_update(threshold).finalize();
+        let expected = Sha256::new()
+            .chain_update(typed_exit_hash)
+            .chain_update(typed_threshold_hash)
+            .finalize();
+        assert_eq!(header.requests_hash, <[u8; 32]>::from(expected));
     }
 
     #[test]

@@ -748,7 +748,7 @@ fn parent_execution_payload(fork: &str) {
         let mut cfg = fork_cfg(fork);
         if fork == "pq" {
             // At the boundary a Heze parent commits to the shorter requests container.
-            cfg.pq_fork_epoch = config_u64(dir, "PQ_FORK_EPOCH").expect("PQ_FORK_EPOCH");
+            cfg.pq_fork_epoch = config_u64(dir, "IZAR_FORK_EPOCH").expect("IZAR_FORK_EPOCH");
         }
         // op is a BeaconBlock: the body offset sits at [80..84).
         if op.len() < 84 {
