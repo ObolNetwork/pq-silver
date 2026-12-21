@@ -13,6 +13,7 @@ use crate::{
         pools::{get_attester_slashings, get_proposer_slashings},
         proposer_preferences::get_proposer_preferences,
         states::{genesis, state_finality_checkpoints, state_fork, state_randao, state_root},
+        validator_pq_registrations::post_validator_pq_registrations,
         validators::{
             get_state_validator_balances, get_state_validators, post_state_validator_balances,
             post_state_validators, state_validator,
@@ -90,6 +91,11 @@ pub(crate) const ROUTES: &[(Method, &str, Handler)] = &[
         Method::Post,
         "/eth/v1/beacon/states/{state_id}/validator_balances",
         post_state_validator_balances,
+    ),
+    (
+        Method::Post,
+        "/eth/v1/beacon/states/{state_id}/validator_pq_registrations",
+        post_validator_pq_registrations,
     ),
     (Method::Get, "/eth/v1/beacon/states/{state_id}/validators", get_state_validators),
     (Method::Post, "/eth/v1/beacon/states/{state_id}/validators", post_state_validators),

@@ -614,3 +614,32 @@ fn envelope_for_an_unseen_block_parks_only_with_its_signature() {
 }
 
 mod attester_slashing;
+
+#[test]
+fn heze_registration_lookup_returns_only_requested_self_targets() {
+    use silver_beacon_state_data::ValidatorPqRegistration;
+    let spec = live_spec();
+    let slot = 3 * SLOTS_PER_EPOCH;
+    let version = spec.heze_fork_version;
+    let (mut tile, _gp, _rpc, _replay, mut boundary) =
+        make_tile_and_caches(slot, BeaconState::empty_test(0), spec);
+    seed_tile(&mut tile, VALIDATORS, slot);
+    let mut fork = tile.state.apply_block_view(tile.last_applied);
+    let mut epoch = fork.epoch.roll_fresh();
+    epoch.state_mut().fork.current_version = version;
+    fork.epoch_idx = Some(epoch.commit());
+    for registration in [
+        ValidatorPqRegistration::own(1, [7; 80], 32, slot),
+        ValidatorPqRegistration::consolidation(2, 1, slot),
+        ValidatorPqRegistration::own(3, [9; 80], 32, slot),
+    ] {
+        fork.view.pq_registrations.validators.register(registration);
+    }
+    tile.last_applied = fork.commit();
+    let ids = tcache_write(&mut boundary, &[1u64.to_le_bytes(), 2u64.to_le_bytes()].concat());
+    let records = tile.validator_pq_registrations(ids).unwrap();
+    let mut expected = ANCHOR_ROOT.to_vec();
+    expected.extend_from_slice(&1u64.to_le_bytes());
+    expected.extend_from_slice(&[7; 80]);
+    assert_eq!(tile.events_producer.read_buffer(records).unwrap(), expected);
+}

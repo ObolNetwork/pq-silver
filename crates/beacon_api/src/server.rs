@@ -113,6 +113,7 @@ struct Requests {
 
 enum Pending {
     Block { request_id: u64, kind: Kind },
+    ValidatorPqRegistrations { request_id: u64 },
     Aggregate { request_id: u64, request: AggregateRequest },
     ProducedBlock { request_id: u64, request: Box<ProduceBlockRequest> },
     Envelope { request_id: u64, request: EnvelopeRequest },
@@ -197,6 +198,10 @@ impl Pending {
                 emit(block.storage_request(first_id));
                 (Self::Block { request_id: first_id, kind: block.kind }, 1)
             }
+            Outcome::AwaitingValidatorPqRegistrations(ids) => {
+                emit(BeaconApiRequest::ValidatorPqRegistrations { request_id: first_id, ids });
+                (Self::ValidatorPqRegistrations { request_id: first_id }, 1)
+            }
             Outcome::AwaitingAggregate(request) => {
                 emit(request.state_request(first_id));
                 (Self::Aggregate { request_id: first_id, request }, 1)
@@ -261,6 +266,7 @@ impl Pending {
     fn awaits(&self, request_id: u64) -> bool {
         match self {
             Self::Block { request_id: awaited, .. } |
+            Self::ValidatorPqRegistrations { request_id: awaited } |
             Self::Aggregate { request_id: awaited, .. } |
             Self::ProducedBlock { request_id: awaited, .. } |
             Self::Envelope { request_id: awaited, .. } |
@@ -1252,6 +1258,13 @@ impl BeaconApi {
 
         let mut resp = Response::new(requests.http.write_buf_mut(), submissions);
         let settled = match (response, requests.pending.as_mut().expect("found awaiting above")) {
+            (
+                BeaconApiResponse::ValidatorPqRegistrations { records, .. },
+                Pending::ValidatorPqRegistrations { .. },
+            ) => {
+                crate::beacon::validator_pq_registrations::respond(ctx, &mut resp, records, reader);
+                true
+            }
             (BeaconApiResponse::Block { block, .. }, Pending::Block { kind, .. }) => {
                 kind.respond(&mut resp, block, reader, ctx);
                 true
@@ -3614,6 +3627,7 @@ mod tests {
             BeaconApiRequest::PublishPayloadEnvelope { request_id, .. } |
             BeaconApiRequest::LocalGossip { request_id, .. } |
             BeaconApiRequest::PublishBlock { request_id, .. } |
+            BeaconApiRequest::ValidatorPqRegistrations { request_id, .. } |
             BeaconApiRequest::AggregateAttestation { request_id, .. } |
             BeaconApiRequest::SyncCommitteeContribution { request_id, .. } |
             BeaconApiRequest::ProduceBlock { request_id, .. } |
@@ -4361,6 +4375,28 @@ mod tests {
         let reader = std::thread::spawn(move || read_to_eof(client));
         let response = serve(&mut server, reader, "404 response");
         assert!(response.starts_with(b"HTTP/1.1 404 Not Found\r\n"), "{response:?}");
+    }
+
+    #[test]
+    fn validator_registrations_wait_for_the_state_tile() {
+        let mut server = server_with(64, LONG_TIMEOUT);
+        server.api.ctx = crate::beacon::validator_pq_registrations::tests::at(3);
+        let client = connect(tcp_addr(&server));
+        post(&client, "/eth/v1/beacon/states/head/validator_pq_registrations", r#"{"ids":["1"]}"#);
+        let BeaconApiRequest::ValidatorPqRegistrations { request_id, .. } =
+            deferred_request(&mut server)
+        else {
+            panic!("expected registration lookup");
+        };
+        let root = server.api.ctx.read_state(|view| view.slot.state().latest_block_root);
+        let records = Some(server.state_bytes(&root));
+        server.answer(BeaconApiResponse::ValidatorPqRegistrations { request_id, records });
+        let reader = std::thread::spawn(move || read_to_eof(client));
+        let response = serve(&mut server, reader, "registration response");
+        assert_eq!(
+            body(&response),
+            br#"{"execution_optimistic":false,"finalized":true,"data":[]}"#
+        );
     }
 
     /// A pre-PQ aggregate over one committee.

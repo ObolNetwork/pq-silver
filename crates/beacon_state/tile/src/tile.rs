@@ -841,6 +841,30 @@ impl BeaconStateTile {
         producers.produce(BeaconApiResponse::SyncCommitteeContribution { request_id, ssz });
     }
 
+    // Finalization can free registration deltas, so only the owner reads them.
+    fn validator_pq_registrations(&mut self, ids: TCacheRead) -> Option<TCacheRead> {
+        let acquired = self.reader.acquire_in::<routes::BoundaryProcessing>(ids);
+        let (encoded, _) = acquired.buffer().ok()?;
+        let (ids, _) = encoded.as_chunks::<8>();
+        let view = self.state.read_view(self.last_applied);
+        if view.epoch.fork_name(view.imm) != silver_common::ForkName::Heze {
+            return None;
+        }
+        let mut records = view.slot.state().latest_block_root.to_vec();
+        for registration in view.pq_registrations.validators.iter() {
+            if registration.is_for_itself() &&
+                ids.binary_search_by_key(&registration.validator_index, |bytes| {
+                    u64::from_le_bytes(*bytes)
+                })
+                .is_ok()
+            {
+                records.extend_from_slice(&registration.validator_index.to_le_bytes());
+                records.extend_from_slice(&registration.pq_data);
+            }
+        }
+        self.events_producer.write_with(records.len(), |out| out.copy_from_slice(&records))
+    }
+
     fn record_proposer_preparations(
         &mut self,
         preparations: TCacheRead,
@@ -1165,6 +1189,11 @@ impl BeaconStateTile {
             }
             BeaconApiRequest::PublishBlock { ssz, hashed_body: Some(body), .. } => {
                 self.hold_submitted_body(ssz, body)
+            }
+            BeaconApiRequest::ValidatorPqRegistrations { request_id, ids } => {
+                let records = self.validator_pq_registrations(ids);
+                producers
+                    .produce(BeaconApiResponse::ValidatorPqRegistrations { request_id, records });
             }
             BeaconApiRequest::AttestationDataServed { .. } => {}
             BeaconApiRequest::AggregateAttestation {

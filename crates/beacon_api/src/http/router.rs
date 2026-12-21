@@ -48,6 +48,7 @@ pub(crate) enum Outcome {
     Stream(ChannelSet),
     Download(DownloadBody),
     AwaitingBlock(BlockRequest),
+    AwaitingValidatorPqRegistrations(TCacheRead),
     AwaitingAggregate(AggregateRequest),
     AwaitingProducedBlock(ProduceBlockRequest),
     AwaitingEnvelope(EnvelopeRequest),
