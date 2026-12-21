@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod izar;
+
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{
     BUILDER_INDEX_SELF_BUILD, Builder, EpochWriteView, Eth1Data, ExecutionPayloadBid,
