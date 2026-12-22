@@ -92,7 +92,7 @@ network_params:
 ethereum_genesis_generator_params:
   image: ethereum-genesis-generator:orb-devnet-1
   extra_env:
-    IZAR_FORK_VERSION: "0x09000000"
+    IZAR_FORK_VERSION: "0xa0000038"
     IZAR_FORK_EPOCH: "10"
 
 additional_services: []

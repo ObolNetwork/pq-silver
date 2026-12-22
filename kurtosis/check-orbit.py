@@ -50,7 +50,7 @@ def check_genesis(network, heze_state=None):
         require(str(config.get(key)) == str(expected), f"{key} must be {expected}")
 
     izar = config.get("IZAR_FORK_VERSION", 0)
-    require(int(str(izar), 0) == 0x09000000, "Wrong Izar fork version")
+    require(int(str(izar), 0) == 0xA0000038, "Wrong Izar fork version")
     raw = (network / "genesis.ssz").read_bytes()
     state = spec.BeaconState.decode_bytes(raw)
     require(state.encode_bytes() == raw, "Noncanonical Gloas genesis")
