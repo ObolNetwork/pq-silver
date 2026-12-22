@@ -12,7 +12,11 @@ use crate::{
 };
 
 pub(crate) fn post_proposer_preferences(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
-    if req.names_active_bls_fork(ctx, ForkName::Gloas) {
+    // A preference may name the fork of its slot, which can be up to an epoch
+    // ahead.
+    let names_bls_fork =
+        matches!(req.eth_consensus_version, Some(ForkName::Gloas | ForkName::Heze));
+    if names_bls_fork && ctx.wall_fork() <= ForkName::Heze {
         return post_submission::<SubmittedProposerPreferences<96>>(req, ctx, resp);
     }
     if req.eth_consensus_version != Some(ForkName::Pq) {
@@ -139,6 +143,22 @@ mod tests {
         for body in ["", "[]", "{}", &preferences(40)] {
             let response = dispatch(&ctx, &versioned(body, Some("izar"))).1;
             assert_eq!(status_code(&response), "400", "{body:?}");
+        }
+    }
+
+    #[test]
+    fn preferences_for_the_first_heze_epoch_are_taken_in_gloas() {
+        let mut ctx = ctx();
+        ctx.spec.gloas_fork_epoch = 0;
+        ctx.spec.heze_fork_epoch = 1;
+        ctx.spec.pq_fork_epoch = u64::MAX;
+        ctx.node_status.wall_slot = 9;
+        let body = format!("[{}]", preferences(40))
+            .replace(&"44".repeat(size_of::<XMSSSignature>()), &"44".repeat(96));
+        for version in ["gloas", "heze"] {
+            let posted = versioned(&body, Some(version));
+            let outcome = dispatch_into(&ctx, &posted, &mut submissions()).0;
+            assert!(matches!(outcome, Outcome::AwaitingVerdicts(_)), "{version}");
         }
     }
 
