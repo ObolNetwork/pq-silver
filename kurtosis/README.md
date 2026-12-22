@@ -100,8 +100,8 @@ This small network exercises the transition. It cannot fill the 7,168-validator 
 Use Kurtosis CLI and engine 1.22.2, Docker, Git, Go 1.26 with cgo, GNU sed and uv.
 Build Silver after the fork streams merge. Supply these local images before launching.
 
-- `geth:orb-devnet-1` must support Bogota and dequeue EIP-8483 requests at the addresses in the pinned generator.
-  The EL branch is undecided. Check the validator contract at `0x8874C93c00294137fc7f76089058d1cdf40A8483`
+- `ethpandaops/nethermind:hegota-devnet-1` and `ethpandaops/reth:hegota-devnet-1` support Bogota.
+  They dequeue EIP-8483 requests from the validator contract at `0x8874C93c00294137fc7f76089058d1cdf40A8483`
   and the builder contract at `0xB02e5E352e1aBbD14eBB6968110CAc90270b8483`.
 - `ethpandaops/prysm-beacon-chain:orb-devnet-1` and `ethpandaops/prysm-validator:orb-devnet-1` should match Prysm `073dc4b`.
   Keep the package's BLS wallets and give each VC the same account range for XMSS.
@@ -126,7 +126,7 @@ Never reuse the directory for another genesis. Preserve signing records on resta
 Keep `registrations.jsonl` even for proofs that were never submitted. Silver needs it with `--pq-registrations` when initializing leaf records.
 Regenerate the 0.25 keys and metadata for a new network. Never delete leaf records to migrate a signer.
 
-Start registration as soon as the first Prysm and Geth APIs are ready.
+Start registration as soon as the first Prysm and Nethermind APIs are ready.
 Use a second terminal if the package is still starting. Set `work` and `enclave` there too.
 
 ```bash
@@ -136,8 +136,8 @@ endpoint() {
   [[ "$url" == http* ]] || url="http://$url"
   printf '%s\n' "$url"
 }
-prysm=$(endpoint cl-1-prysm-geth http)
-el=$(endpoint el-1-geth-prysm rpc)
+prysm=$(endpoint cl-1-prysm-nethermind http)
+el=$(endpoint el-1-nethermind-prysm rpc)
 uv run --no-project --with eth-account==0.13.7 python kurtosis/orb-devnet-1/register.py \
   "$work/registrations.jsonl" "$el" "$prysm"
 ```
@@ -173,9 +173,19 @@ Repeat if a new head arrived during the snapshot. Check that telemetry changes f
 
 ```bash
 "$spec/.venv/bin/python" kurtosis/check-orbit.py "$network" "$prysm" \
-  "$(endpoint cl-2-lodestar-geth http)" "$(endpoint cl-3-silver-geth http)" \
-  "$(endpoint cl-4-silver-geth http)" --minimum-epoch 12
+  "$(endpoint cl-2-lodestar-reth http)" "$(endpoint cl-3-silver-nethermind http)" \
+  "$(endpoint cl-4-silver-reth http)" --minimum-epoch 12
 ```
+
+Known problems in the other clients at these images:
+
+- Lodestar rejects XMSS keys in its `validators` endpoint, so its Prysm VC stops signing at Izar.
+- Prysm can compute wrong payload committees at the upgrade and fork itself off.
+  `BeaconCommittee` looks up the committee cache by the bare seed and finds the Heze committees.
+
+To test `silver-vc`, stop one Prysm VC and run `silver-vc` on its accounts.
+Give each `silver-vc` its own `/dev/shm`, for example its own container.
+Two processes on one `/dev/shm` read each other's messages.
 
 ## Host process
 
