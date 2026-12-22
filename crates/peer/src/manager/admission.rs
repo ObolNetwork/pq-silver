@@ -27,8 +27,7 @@ impl PeerManager {
         now: Instant,
         emit: &mut impl FnMut(PeerControl),
     ) {
-        // A trusted peer's ENR is the configured one, stale after every fork digest
-        // change.
+        // A trusted peer's ENR is the configured one, which may lack `eth2` or QUIC.
         if self.database.by_peer_id(&peer_id).is_some_and(|record| record.is_trusted) {
             return;
         }
@@ -49,7 +48,9 @@ impl PeerManager {
         emit: &mut impl FnMut(PeerControl),
     ) {
         // 1. Fork-digest gate. Spec-conformant CL nodes always advertise `eth2`;
-        //    missing-or-mismatched is a drop (matches lighthouse).
+        //    missing-or-mismatched is a drop (matches lighthouse). A mismatch is no
+        //    ban: a record saved before a fork names the old digest, and a ban would
+        //    keep its refreshed version out.
         if let Some(my_digest) = self.our_fork_digest {
             match enr.eth2() {
                 Some(eth2) => {
@@ -60,11 +61,6 @@ impl PeerManager {
                             ours = hex::encode(my_digest),
                             ?enr,
                             "fork digest mismatch"
-                        );
-                        self.ban_disc_peer(
-                            PeerId::from_secp256k1_pubkey(&enr.public_key().serialize()),
-                            now,
-                            emit,
                         );
                         return;
                     }
@@ -815,31 +811,30 @@ mod tests {
     }
 
     #[test]
-    fn stale_fork_digest_bans_only_untrusted_peers() {
+    fn peer_saved_before_a_fork_is_dialled_once_its_enr_is_refreshed() {
         let now = Instant::now();
         let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        let stale_digest = Some([1u8; 16]);
-        let trusted =
-            test_enr_with(7, std::net::Ipv4Addr::new(10, 0, 0, 7), stale_digest, None, None);
-        let stranger =
-            test_enr_with(8, std::net::Ipv4Addr::new(10, 0, 0, 8), stale_digest, None, None);
-        mgr.database.add_trusted_peer(TrustedPeer { enr: trusted.clone(), dial_address: None });
+        let ip = std::net::Ipv4Addr::new(10, 0, 0, 8);
+        let saved = test_enr_with(8, ip, Some([1u8; 16]), None, None);
+        let refreshed = test_enr_with(8, ip, Some([0u8; 16]), None, None);
 
-        for enr in [trusted, stranger] {
-            mgr.handle_event(PeerEvent::DiscNodeFound { enr, reload: false }, now, &mut |c| {
-                cap.0.push(c)
-            });
-        }
+        mgr.handle_event(PeerEvent::DiscNodeFound { enr: saved, reload: true }, now, &mut |c| {
+            cap.0.push(c)
+        });
+        mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
+        assert!(cap.0.is_empty(), "a stale record neither bans nor dials: {:?}", cap.0);
 
-        let banned: Vec<_> = cap
-            .0
-            .iter()
-            .filter_map(|e| match e {
-                PeerControl::Ban { p2p } => Some(*p2p),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(banned, vec![peer_id(8)], "only the untrusted stale ENR is banned");
+        mgr.handle_event(
+            PeerEvent::DiscNodeFound { enr: refreshed, reload: false },
+            now,
+            &mut |c| cap.0.push(c),
+        );
+        mgr.redial_known_peers(now, &mut |c| cap.0.push(c));
+        assert!(
+            matches!(cap.0[..], [PeerControl::P2pDial { p2p, .. }] if p2p == peer_id(8)),
+            "{:?}",
+            cap.0
+        );
     }
 
     #[test]
