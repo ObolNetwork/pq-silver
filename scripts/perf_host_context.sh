@@ -68,6 +68,7 @@ collect() {
           done
         fi
         ;;
+      *) ;;
     esac
   done
 
@@ -100,8 +101,9 @@ collect() {
   done
 
   sec gcp_metadata_443
-  curl -sS -m 2 -k -H "Metadata-Flavor: Google" \
-    "https://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token" 2>&1
+  curl -sS -m 2 --resolve metadata.google.internal:443:169.254.169.254 \
+    -H "Metadata-Flavor: Google" \
+    "https://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token" 2>&1
   echo
 
   sec aws_metadata
