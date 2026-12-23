@@ -4153,6 +4153,29 @@ mod tests {
     }
 
     #[test]
+    fn pre_izar_blocks_and_envelopes_require_ssz() {
+        use silver_common::test_util::empty_signed_envelope;
+
+        for (path, bytes) in [
+            ("/eth/v2/beacon/blocks/10", SynthBlock::gloas(10, SynthBid::new(&[])).into_bytes()),
+            (
+                "/eth/v1/beacon/execution_payload_envelopes/10",
+                empty_signed_envelope(10, [0xab; 32]),
+            ),
+        ] {
+            let mut server = server_with(64, LONG_TIMEOUT);
+            server.api.ctx.spec.gloas_fork_epoch = 0;
+            let mut client = connect(tcp_addr(&server));
+            write!(client, "GET {path} HTTP/1.1\r\nHost: x\r\nAccept: application/json\r\nConnection: close\r\n\r\n").unwrap();
+            let id = request_id(&deferred_request(&mut server));
+            server.serve_block(id, 10, [0xab; 32], &bytes);
+            let reader = std::thread::spawn(move || read_to_eof(client));
+            let response = serve(&mut server, reader, "unsupported block encoding");
+            assert!(response.starts_with(b"HTTP/1.1 406 Not Acceptable"), "{path}");
+        }
+    }
+
+    #[test]
     fn block_is_answered_as_json_to_a_client_that_does_not_accept_ssz() {
         let mut server = server_with(64, LONG_TIMEOUT);
         let mut client = connect(tcp_addr(&server));

@@ -414,6 +414,13 @@ fn with_bytes(
     let ssz = reader.acquire_in::<routes::StorageDelivery>(ssz);
     match ssz.buffer() {
         Ok((bytes, _)) if kind.fits(bytes) => respond(resp, bytes),
+        Ok((bytes, _))
+            if (kind == Kind::Json && SignedBeaconBlockView::check_size(bytes)) ||
+                (kind == Kind::EnvelopeJson &&
+                    SignedExecutionPayloadEnvelopeView::check_canonical(bytes)) =>
+        {
+            resp.error(406, "only application/octet-stream is served before Izar");
+        }
         Ok(_) => {
             silver_log::error!(block.slot, ?kind, "stored bytes fit no layout for the request");
             resp.error(500, "stored object is malformed");
