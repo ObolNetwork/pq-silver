@@ -62,6 +62,10 @@ pub struct DoubleProposals {
 }
 
 impl DoubleProposals {
+    pub fn has_seen(&self, slot: Slot, proposer_index: u64) -> bool {
+        self.firsts.contains_key(&ProposalKey { slot, proposer_index })
+    }
+
     pub fn is_closed(
         &self,
         slot: Slot,

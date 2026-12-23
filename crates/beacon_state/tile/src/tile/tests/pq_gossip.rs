@@ -104,6 +104,21 @@ fn gossip_verdicts(adapter: &mut SpineAdapter<SilverSpine>) -> (usize, usize) {
 }
 
 #[test]
+fn preferences_for_the_izar_upgrade_epoch_are_ignored_even_after_the_first_block() {
+    let key = SecretKey::new(&[7; 32]);
+    let (mut tile, mut gossip, _spine, mut adapter) =
+        pq_tile(&key.public_key(), SLOTS_PER_EPOCH, SLOTS_PER_EPOCH);
+    Arc::make_mut(&mut tile.spec).pq_fork_epoch = 1;
+    adapter.consume(|_: PeerEvent, _| {});
+    let mut signed = [0u8; SIGNED_PROPOSER_PREFERENCES_PQ_SIZE];
+    signed[..32].copy_from_slice(&ANCHOR_ROOT);
+    signed[32..40].copy_from_slice(&(SLOTS_PER_EPOCH + 1).to_le_bytes());
+    let msg = pq_gossip_msg(&tile, &mut gossip, &signed, GossipTopic::ProposerPreferences);
+    tile.on_gossip(msg, &mut adapter.producers);
+    assert_eq!(gossip_verdicts(&mut adapter), (0, 0));
+}
+
+#[test]
 fn preferences_are_accepted_only_with_valid_signatures() {
     let key = SecretKey::new(&[7; 32]);
     let pubkey = key.public_key();
@@ -446,7 +461,7 @@ fn first_izar_block_precheck_and_orphan_share_the_parent_upgrade() {
     let range = child.subslice_range(parent_field).unwrap();
     child[range].copy_from_slice(&ANCHOR_ROOT);
     assert!(tile.precomputed_epochs.find(ANCHOR_ROOT, 5).is_none());
-    let error = tile.parse_and_verify_block(&child, false).err().unwrap();
+    let error = tile.parse_and_verify_block(&child, BlockSource::Rpc, false).err().unwrap();
     let PrecheckError::ProposerLookaheadMismatch { expected: proposer, got: 0, .. } = error else {
         panic!("expected the redrawn proposer, got {error:?}");
     };
@@ -457,12 +472,12 @@ fn first_izar_block_precheck_and_orphan_share_the_parent_upgrade() {
     let root = SignedBlockLayout::Pq.block_root(&child);
     let signing_root = bls::compute_signing_root(&root, &domain(bls::DOMAIN_BEACON_PROPOSER));
     child[4..SIGNED_PQ_FIXED].copy_from_slice(&key.sign(&signing_root, 2));
-    let parsed = tile.parse_and_verify_block(&child, false).unwrap();
+    let parsed = tile.parse_and_verify_block(&child, BlockSource::Rpc, false).unwrap();
     assert_eq!(parsed.parent_state_id, advanced);
     assert_eq!(parsed.header.proposer_index, proposer);
     child[4] ^= 1;
     assert!(matches!(
-        tile.parse_and_verify_block(&child, false),
+        tile.parse_and_verify_block(&child, BlockSource::Rpc, false),
         Err(PrecheckError::InvalidSignature { .. })
     ));
     assert_eq!(tile.proposer_on_head(start), Some(proposer));
@@ -480,11 +495,11 @@ fn first_izar_block_precheck_and_orphan_share_the_parent_upgrade() {
     let root = SignedBlockLayout::Pq.block_root(&block);
     let signing_root = bls::compute_signing_root(&root, &domain(bls::DOMAIN_BEACON_PROPOSER));
     block[4..SIGNED_PQ_FIXED].copy_from_slice(&key.sign(&signing_root, 1));
-    let error = tile.parse_and_verify_block(&block, false).err().unwrap();
+    let error = tile.parse_and_verify_block(&block, BlockSource::Rpc, false).err().unwrap();
     assert!(matches!(error, PrecheckError::ParentMissing { scheduled: true, .. }), "{error:?}");
     block[4] ^= 1;
     assert!(matches!(
-        tile.parse_and_verify_block(&block, false),
+        tile.parse_and_verify_block(&block, BlockSource::Rpc, false),
         Err(PrecheckError::InvalidSignature { .. })
     ));
 }

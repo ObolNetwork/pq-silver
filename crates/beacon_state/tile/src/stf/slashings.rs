@@ -453,16 +453,11 @@ pub(crate) fn indices_name_unseen(
     unseen
 }
 
-/// Gossip-side `AttesterSlashing` validator (single slashing, not the
-/// block-body list form).
-/// On success, `equivocating_out` is filled with the in-range intersection of
-/// the two attestations' indices (the validators to mark equivocating in fork
-/// choice). Its contents are meaningless when this returns `false`.
 #[timed]
-pub fn validate_attester_slashing_for_gossip(
+pub fn validate_attester_slashing(
     view: &StateReadView,
     slashing: &[u8],
-    equivocating_out: &mut Vec<u32>,
+    gossip_offenders: Option<&mut Vec<u32>>,
     sig_batch: &mut SigBatch,
 ) -> bool {
     let (fork_epoch, prev_ver, cur_ver) = view.epoch.fork_descriptor();
@@ -479,27 +474,25 @@ pub fn validate_attester_slashing_for_gossip(
     if i1.len() / 8 > MAX_ATTESTING_INDICES || i2.len() / 8 > MAX_ATTESTING_INDICES {
         return false;
     }
-    if !indices_sorted_unique(i1) || !indices_sorted_unique(i2) {
+    if i1.is_empty() || i2.is_empty() || !indices_sorted_unique(i1) || !indices_sorted_unique(i2) {
         return false;
     }
 
-    let current_epoch = view.slot.current_epoch();
     let count = view.validators.count();
-    let validators = view.validators;
-    equivocating_out.clear();
-    let mut any_slashable = false;
-    for_each_sorted_intersection(index_values(i1), index_values(i2), |vi| {
-        let vi32 = vi as u32;
-        if vi < count {
-            equivocating_out.push(vi32);
-            if validators.is_slashable(vi, current_epoch) {
-                any_slashable = true;
+    if let Some(offenders) = gossip_offenders {
+        let current_epoch = view.slot.current_epoch();
+        offenders.clear();
+        let mut any_slashable = false;
+        for_each_sorted_intersection(index_values(i1), index_values(i2), |vi| {
+            if vi < count {
+                offenders.push(vi as u32);
+                any_slashable |= view.validators.is_slashable(vi, current_epoch);
             }
+            false
+        });
+        if !any_slashable {
+            return false;
         }
-        false
-    });
-    if !any_slashable {
-        return false;
     }
 
     sig_batch.clear();

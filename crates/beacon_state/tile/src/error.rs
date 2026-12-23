@@ -48,6 +48,8 @@ pub enum PrecheckError {
     PreFinalized { block_slot: Slot, finalized_slot: Slot },
     #[error("block body is not canonical SSZ: block_slot={block_slot} body_len={body_len}")]
     NonCanonicalBody { block_slot: Slot, body_len: usize },
+    #[error("attester slashings disabled at slot {block_slot}")]
+    AttesterSlashingsDisabled { block_slot: Slot },
     #[error("block body over its limits: block_slot={block_slot}: {kind}")]
     BodyOverLimits { block_slot: Slot, kind: BlockBodyError },
     #[error("block past-slot precheck failed: block_slot={block_slot} parent_slot={parent_slot}")]
@@ -122,6 +124,9 @@ impl PrecheckError {
                 Feedback::reject("block signature scheme not its fork's")
             }
             Self::NonCanonicalBody { .. } => Feedback::reject("block body not canonical"),
+            Self::AttesterSlashingsDisabled { .. } => {
+                Feedback::reject("attester slashings disabled")
+            }
             Self::BodyOverLimits { .. } => Feedback::reject("block body over limits"),
             Self::ParentMissing { parent_root, block_root, scheduled, .. } => {
                 Feedback::RequestParent { parent_root, block_root, scheduled }

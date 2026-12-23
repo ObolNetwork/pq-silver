@@ -448,6 +448,26 @@ fn pq_proofs_are_ranked_and_listed_like_bls_ones() {
 }
 
 #[test]
+fn only_fulu_selects_bls_attester_proofs() {
+    let mut chain = Chain::new(&[32, 32]);
+    let mut pool = SlashingPool::default();
+    let head = chain.view(chain.base);
+    let proof = attester_proof([&[0], &[0]], [EPOCH - 1; 2]);
+    pool.insert_attester_slashing(&proof, &[0], &head, &mut handoff());
+    pool.insert_proposer_slashing(&proposer_proof_at(1, EPOCH - 1), &head, &mut handoff());
+    assert_eq!(selected(&pool, &head).attester_slashing(), Some(proof.as_slice()));
+    let versions =
+        [head.imm.gloas_fork_version, head.imm.heze_fork_version, head.imm.pq_fork_version];
+    for current_version in versions {
+        let id = chain.with_fork(Fork { previous_version: [0; 4], current_version, epoch: EPOCH });
+        let view = chain.view(id);
+        let selection = selected(&pool, &view);
+        assert!(selection.attester_slashings().is_empty());
+        assert_eq!(selection.offenders(), if view.is_pq() { &[][..] } else { &[1][..] });
+    }
+}
+
+#[test]
 fn pre_upgrade_proposer_proofs_do_not_enter_a_pq_block() {
     let mut chain = Chain::new(&[32]);
     let before =

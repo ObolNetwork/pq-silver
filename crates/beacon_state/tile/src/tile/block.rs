@@ -15,7 +15,7 @@ use silver_common::{
     measurement::{self, AttemptTrace, StageOwner, StageResult, Verification, VerificationResult},
     routes::{BlockPin, BlockRead, EnvelopePin, PayloadCaches, StorageDelivery},
     ssz_hash::{BlockFork, HashedBody},
-    ssz_view::{self, SignedBeaconBlockPqView, SignedBeaconBlockView},
+    ssz_view::{self, SignedBeaconBlockPqView, SignedBeaconBlockView, variable_list_items},
     typed::Read,
 };
 
@@ -555,9 +555,10 @@ impl BeaconStateTile {
     pub(super) fn parse_and_verify_block(
         &mut self,
         data: &[u8],
+        source: BlockSource,
         pre_verified: bool,
     ) -> Result<ParsedBlock, PrecheckError> {
-        let parsed = match self.precheck_block(data) {
+        let parsed = match self.precheck_block(data, source) {
             Ok(p) => p,
             Err(err) => {
                 let err = self.check_parking_proposer(data, err);
@@ -871,11 +872,14 @@ impl BeaconStateTile {
                 self.ticker.is_before_payload_attestation_due(current_slot),
         });
 
-        // Block-included attester slashings: mark the slashed validators
-        // equivocating (spec `on_attester_slashing`), removing any live LMD
-        // weight on the next recompute.
-        for &idx in &votes.slashed {
-            self.fork_choice.mark_equivocating(idx as usize);
+        if !votes.slashed.is_empty() {
+            let body = BodyOffsets::new(parsed.layout.body(block_data), parsed.fork.body_fork())
+                .expect("validated block body");
+            for proof in
+                variable_list_items(body.attester_slashings().expect("validated slashings"))
+            {
+                self.on_attester_slashing(proof, Some(new_id));
+            }
         }
         self.stf_scratch.votes.recycle(votes);
 
@@ -964,7 +968,11 @@ impl BeaconStateTile {
         Ok(offsets)
     }
 
-    fn precheck_block(&mut self, data: &[u8]) -> Result<ParsedBlock, PrecheckError> {
+    fn precheck_block(
+        &mut self,
+        data: &[u8],
+        source: BlockSource,
+    ) -> Result<ParsedBlock, PrecheckError> {
         let layout = self.block_layout(data)?;
 
         let block_slot = layout.slot(data);
@@ -975,6 +983,16 @@ impl BeaconStateTile {
 
         let body = layout.body(data);
         let offsets = self.decode_body(layout, data)?;
+        if matches!(offsets.fork(), BodyFork::Gloas | BodyFork::Heze) &&
+            offsets.attester_slashings().is_some_and(|s| !s.is_empty())
+        {
+            if source == BlockSource::Gossip &&
+                self.detection.proposals.has_seen(block_slot, proposer_index)
+            {
+                return Err(PrecheckError::SecondProposal { slot: block_slot, proposer_index });
+            }
+            return Err(PrecheckError::AttesterSlashingsDisabled { block_slot });
+        }
         let is_gloas = offsets.fork().since_gloas();
         let HashedBody { root: body_root, fork } =
             self.built_body_hash(block_slot, body).unwrap_or_else(|| HashedBody::of(&offsets));
@@ -1256,4 +1274,72 @@ impl BeaconStateTile {
 
 fn forkchoice_hashes(fcu: &EngineFcuReq) -> [B256; 3] {
     [fcu.head_block_hash, fcu.safe_block_hash, fcu.finalized_block_hash]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use silver_common::{
+        ssz_view::{BeaconBlockBodyFuluView, BeaconBlockBodyHezeView},
+        test_util::{SynthBid, SynthBlock},
+    };
+    use silver_slashing::SignedHeader;
+
+    use super::*;
+    use crate::{test_signing, tile::tests::make_tile_at_wall_slot};
+
+    #[test]
+    fn attester_slashings_rejected_before_time_and_parent_checks() {
+        let mut tile = make_tile_at_wall_slot(1);
+        let spec = Arc::make_mut(&mut tile.spec);
+        spec.gloas_fork_epoch = 1;
+        spec.heze_fork_epoch = 2;
+        let proof =
+            test_signing::sign_attester_slashing_double_vote(0, 0, 0, 0, &Default::default());
+        let list = [&4u32.to_le_bytes()[..], &proof].concat();
+
+        for (block, offsets) in [
+            (
+                SynthBlock::gloas(SLOTS_PER_EPOCH, SynthBid::new(&[])),
+                &BeaconBlockBodyFuluView::VARIABLE_OFFSETS[..],
+            ),
+            (
+                SynthBlock::heze(2 * SLOTS_PER_EPOCH, SynthBid::new(&[])),
+                &BeaconBlockBodyHezeView::VARIABLE_OFFSETS[..],
+            ),
+        ] {
+            assert!(matches!(
+                tile.precheck_block(block.bytes(), BlockSource::Gossip),
+                Err(PrecheckError::FutureSlot { .. })
+            ));
+            let header = SignedHeader::of_block(block.bytes(), &[0; 32]);
+            let start = block.bytes().len() - block.body().len();
+            let mut bytes = block.into_bytes();
+            let body = &mut bytes[start..];
+            let read =
+                |body: &[u8], at| u32::from_le_bytes(body[at..at + 4].try_into().unwrap()) as usize;
+            let at = start + read(body, offsets[1]);
+            for &offset in &offsets[2..] {
+                let shifted = (read(body, offset) + list.len()) as u32;
+                body[offset..offset + 4].copy_from_slice(&shifted.to_le_bytes());
+            }
+            bytes.splice(at..at, list.iter().copied());
+            for source in [BlockSource::Gossip, BlockSource::Rpc] {
+                assert!(matches!(
+                    tile.admit_block(&bytes, source, false),
+                    Err(PrecheckError::AttesterSlashingsDisabled { .. })
+                ));
+            }
+            tile.detection.proposals.observe(header, false);
+            assert!(matches!(
+                tile.admit_block(&bytes, BlockSource::Gossip, false),
+                Err(PrecheckError::SecondProposal { .. })
+            ));
+            assert!(matches!(
+                tile.admit_block(&bytes, BlockSource::Rpc, false),
+                Err(PrecheckError::AttesterSlashingsDisabled { .. })
+            ));
+        }
+    }
 }

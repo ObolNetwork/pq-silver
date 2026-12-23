@@ -3452,6 +3452,29 @@ fn as_accept_pools_the_proof() {
 }
 
 #[test]
+fn attester_slashing_must_match_the_justified_signing_domain_to_remove_weight() {
+    let mut tile = make_tile();
+    seed_tile_with_keys(&mut tile, 4, 0);
+    let root = tile.head_block_root();
+    vote_all_for(&mut tile, root);
+    let mut fork = tile.state.apply_block_view(tile.last_applied);
+    let mut epoch = fork.epoch.roll_fresh();
+    epoch.state_mut().fork.current_version = [1; 4];
+    fork.epoch_idx = Some(epoch.commit());
+    let different_domain = fork.commit();
+    let proof =
+        test_signing::sign_attester_slashing_double_vote(0, 0, 0, 0, &seed_immutable(&tile));
+    tile.on_attester_slashing(&proof, Some(different_domain));
+    assert_eq!(voted_weight(&mut tile, root), 4 * MAX_EFFECTIVE_BALANCE);
+    let mut invalid = proof.clone();
+    invalid[140] ^= 1;
+    tile.on_attester_slashing(&invalid, None);
+    assert_eq!(voted_weight(&mut tile, root), 4 * MAX_EFFECTIVE_BALANCE);
+    tile.on_attester_slashing(&proof, None);
+    assert_eq!(voted_weight(&mut tile, root), 3 * MAX_EFFECTIVE_BALANCE);
+}
+
+#[test]
 fn as_ignored_is_not_pooled() {
     let mut tile = make_tile();
     seed_tile_with_keys(&mut tile, 4, 0);
@@ -6318,7 +6341,7 @@ fn el_invalid_staged_block_is_remembered_as_rejected() {
 
     forks.tile.ticker.set_since_genesis_ms(4 * 12_000);
     let child = empty_block_at(4, 0, S_ROOT);
-    let Err(err) = forks.tile.parse_and_verify_block(&child, false) else {
+    let Err(err) = forks.tile.parse_and_verify_block(&child, BlockSource::Rpc, false) else {
         panic!("a child of the rejected block is not parked");
     };
     assert!(matches!(err, PrecheckError::ParentRejected {
@@ -6353,7 +6376,7 @@ fn child_of_transition_failed_block_is_rejected() {
 
     forks.tile.ticker.set_since_genesis_ms(4 * 12_000);
     let child = empty_block_at(4, 0, X_ROOT);
-    let Err(err) = forks.tile.parse_and_verify_block(&child, false) else {
+    let Err(err) = forks.tile.parse_and_verify_block(&child, BlockSource::Rpc, false) else {
         panic!("a child of the rejected block is not parked");
     };
     assert!(matches!(err, PrecheckError::ParentRejected {

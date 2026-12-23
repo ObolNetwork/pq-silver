@@ -6,6 +6,7 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use silver_chain_spec::SpecConfig;
+use silver_preset::SLOTS_PER_EPOCH;
 
 use crate::Nanos;
 
@@ -242,6 +243,11 @@ impl SlotTicker {
         self.millis_since_genesis().saturating_add(disparity_ms) < slot.saturating_mul(self.slot_ms)
     }
 
+    pub fn is_future_epoch(&self, epoch: u64) -> bool {
+        self.duration_since_genesis(self.elapsed() + MAXIMUM_GOSSIP_CLOCK_DISPARITY)
+            .is_none_or(|since| since.as_millis() as u64 / self.slot_ms / SLOTS_PER_EPOCH < epoch)
+    }
+
     /// Spec `is_past_slot`: `slot` started more than `disparity` ago.
     pub fn is_past_slot(&self, slot: Slot, disparity: Duration) -> bool {
         let disparity_ms = u64::try_from(disparity.as_millis()).unwrap_or(u64::MAX);
@@ -434,6 +440,7 @@ mod tests {
         assert_eq!((t.current_slot(), t.millis_since_genesis()), (0, 0));
         assert!(t.is_before_attesting_interval(false));
         assert!(t.is_future_slot(1, MAXIMUM_GOSSIP_CLOCK_DISPARITY));
+        assert!(t.is_future_epoch(0));
         let (slot, start) = t.current_slot_start();
         let until_genesis = start.duration_since(Instant::now());
         assert!(slot == 0 && (29..=30).contains(&until_genesis.as_secs()), "{until_genesis:?}");

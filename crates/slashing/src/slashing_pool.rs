@@ -208,6 +208,7 @@ impl SlashingPool {
     /// Proposer slashings apply first. An attester slashing must still slash
     /// someone afterward, or the block is invalid.
     pub fn select(&self, pre_state: &StateReadView, into: &mut Selection) {
+        let since_gloas = pre_state.since_gloas();
         let pre_state = ForkFacts::of(pre_state);
         into.clear();
 
@@ -242,6 +243,10 @@ impl SlashingPool {
 
         if pre_state.pq {
             return self.select_pq_attesters(pre_state, into);
+        }
+
+        if since_gloas {
+            return;
         }
 
         let attester_slashing = self

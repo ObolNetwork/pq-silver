@@ -33,7 +33,7 @@ impl BeaconStateTile {
                 return Err(PrecheckError::SecondProposal { slot, proposer_index });
             }
         }
-        let parsed = self.parse_and_verify_block(data, pre_verified)?;
+        let parsed = self.parse_and_verify_block(data, source, pre_verified)?;
         let (slot, proposer_index) = (parsed.header.slot, parsed.header.proposer_index);
         let header = if parsed.layout == SignedBlockLayout::Pq {
             SignedHeader::of_pq_block(data, &parsed.header.body_root)
@@ -101,7 +101,9 @@ impl BeaconStateTile {
             }
         }
 
-        let slashable_attester = |index| slashable(&head, attesters, index);
+        let enabled = self.ticker.is_future_epoch(self.spec.gloas_fork_epoch) ||
+            !self.ticker.is_future_epoch(self.spec.pq_fork_epoch);
+        let slashable_attester = |index| enabled && slashable(&head, attesters, index);
         let verifiable =
             |epoch| self.spec.fork_version_at(epoch) == head.epoch.fork_version_at(epoch);
         if let Some(proof) =

@@ -56,7 +56,7 @@ pub use operations::{
 pub use slashings::{
     attester_slashing_names_unseen, collect_sigs_attester_slashings,
     collect_sigs_proposer_slashings, process_attester_slashings, process_proposer_slashings,
-    validate_attester_slashing_for_gossip, verify_indexed_attestation_pq,
+    validate_attester_slashing, verify_indexed_attestation_pq,
     verify_proposer_slashing_signatures_pq,
 };
 pub(crate) use slashings::{

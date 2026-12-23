@@ -9,6 +9,7 @@ use silver_beacon_state_data::{
 use silver_common::{
     BeaconStateEvent, PayloadValidationStatus, hex32,
     ssz_view::{
+        AttesterSlashingPqView, AttesterSlashingView, IndexedAttestationPqView,
         PAYLOAD_ATTESTATION_DATA_SIZE, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
         PAYLOAD_ATTESTATION_SIZE, PayloadAttestationDataView as PayloadAttestationData,
         PayloadAttestationMessagePqView,
@@ -46,6 +47,102 @@ impl BeaconStateTile {
         } else {
             sid
         }
+    }
+
+    fn slashing_state(&mut self, pq: bool) -> StateId {
+        let mut checkpoint = self.fork_choice.justified_checkpoint;
+        if pq {
+            checkpoint.epoch = checkpoint.epoch.max(self.spec.pq_fork_epoch);
+        }
+        self.checkpoint_state_id(checkpoint)
+    }
+
+    #[cfg(feature = "ef_tests")]
+    pub fn apply_attester_slashing(&mut self, data: &[u8]) {
+        self.on_attester_slashing(data, None);
+        self.recompute_head(|_| {});
+    }
+
+    pub(super) fn on_attester_slashing(&mut self, data: &[u8], verified: Option<StateId>) {
+        let pq = verified.map_or_else(
+            || self.spec.is_pq_at(self.fork_choice.current_epoch()),
+            |id| self.state.read_view(id).is_pq(),
+        );
+        let id = self.slashing_state(pq);
+        let justified = self.state.read_view(id);
+        let verified = verified.map(|id| self.state.read_view(id));
+        let sides = if pq {
+            if !AttesterSlashingPqView::check_canonical(data) {
+                return;
+            }
+            let a = AttesterSlashingPqView::attestation_1(data);
+            let b = AttesterSlashingPqView::attestation_2(data);
+            if verified.is_none() &&
+                (!stf::is_slashable_attestation_data(
+                    IndexedAttestationPqView::data(a).as_bytes(),
+                    IndexedAttestationPqView::data(b).as_bytes(),
+                ) || [a, b].into_iter().any(|side| {
+                    stf::verify_indexed_attestation_pq(
+                        justified.imm,
+                        &justified.epoch,
+                        &justified.validators,
+                        side,
+                    )
+                    .is_err()
+                }))
+            {
+                return;
+            }
+            [a, b].map(|side| {
+                (
+                    IndexedAttestationPqView::data(side).target_epoch(),
+                    IndexedAttestationPqView::attesting_indices(side),
+                )
+            })
+        } else {
+            if !AttesterSlashingView::check_size(data) ||
+                (verified.is_none() &&
+                    !stf::validate_attester_slashing(
+                        &justified,
+                        data,
+                        None,
+                        &mut self.sig_batch,
+                    ))
+            {
+                return;
+            }
+            [
+                (
+                    AttesterSlashingView::att1_target_epoch(data),
+                    AttesterSlashingView::att1_attesting_indices(data),
+                ),
+                (
+                    AttesterSlashingView::att2_target_epoch(data),
+                    AttesterSlashingView::att2_attesting_indices(data),
+                ),
+            ]
+        };
+        let indices =
+            |side: usize| sides[side].1.as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes);
+        // Reuse a verified proof only if both domains and all signing keys match,
+        // including signers outside the intersection.
+        if let Some(view) = verified {
+            for (side, (epoch, _)) in sides.into_iter().enumerate() {
+                if view.epoch.fork_version_at(epoch) != justified.epoch.fork_version_at(epoch) ||
+                    indices(side).any(|vi| {
+                        let vi = vi as usize;
+                        vi >= justified.validators.count() ||
+                            view.validators.pubkey(vi) != justified.validators.pubkey(vi)
+                    })
+                {
+                    return;
+                }
+            }
+        }
+        stf::for_each_sorted_intersection(indices(0), indices(1), |vi| {
+            self.fork_choice.mark_equivocating(vi);
+            false
+        });
     }
 
     fn checkpoint_core<'a>(&self, cp: Checkpoint, view: &StateReadView<'a>) -> Option<&'a [u32]> {
@@ -559,6 +656,8 @@ mod tests {
         assert_eq!(tile.slot_state_at(cached).slot, SLOTS_PER_EPOCH);
         assert_eq!(tile.fork_choice.justified.total_weight(), 2 * 32 * ETH);
         assert_eq!(tile.checkpoint_state_id(Checkpoint { epoch: 1, ..cp }), cached);
+        assert_eq!(tile.slashing_state(false), anchor);
+        assert_eq!(tile.slashing_state(true), cached);
     }
 
     #[test]

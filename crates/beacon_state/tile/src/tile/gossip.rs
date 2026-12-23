@@ -1658,9 +1658,6 @@ impl BeaconStateTile {
         if self.spec.is_pq_at_slot(proposal_slot) != matches!(signed, SignedPreferences::Xmss(_)) {
             return Feedback::reject("preferences signature scheme does not match the slot's fork");
         }
-        if format == ForkName::Pq && !self.state.read_view(self.canonical_state_id()).is_pq() {
-            return Feedback::Ignore;
-        }
         let dependent_root = *Prefs::dependent_root(prefs);
 
         let seen = self.seen_proposer_preferences.contains(proposal_slot, &dependent_root);
@@ -1670,7 +1667,9 @@ impl BeaconStateTile {
             return Feedback::AlreadySeen;
         }
         let proposal_epoch = proposal_slot / SLOTS_PER_EPOCH;
-        if !self.spec.gloas_active_at(proposal_epoch) {
+        if !self.spec.gloas_active_at(proposal_epoch) ||
+            (proposal_epoch != 0 && proposal_epoch == self.spec.pq_fork_epoch)
+        {
             return Feedback::Ignore;
         }
         if self.ticker.is_past_slot(proposal_slot, MAXIMUM_GOSSIP_CLOCK_DISPARITY) {
@@ -2841,6 +2840,9 @@ impl BeaconStateTile {
     }
 
     pub(super) fn handle_attester_slashing(&mut self, data: &[u8]) -> Feedback {
+        if !self.ticker.is_future_epoch(self.spec.gloas_fork_epoch) {
+            return Feedback::Ignore;
+        }
         if !AttesterSlashingView::check_size(data) {
             return Feedback::reject("attester slashing size");
         }
@@ -2862,10 +2864,10 @@ impl BeaconStateTile {
                 None => Feedback::reject("attester slashing invalid"),
                 Some(false) => Feedback::Ignore,
                 Some(true) => {
-                    let valid = stf::validate_attester_slashing_for_gossip(
+                    let valid = stf::validate_attester_slashing(
                         &view,
                         data,
-                        slashed,
+                        Some(slashed),
                         &mut self.sig_batch,
                     );
                     if valid {
@@ -2889,6 +2891,9 @@ impl BeaconStateTile {
             AttesterSlashingPqView as Slashing, IndexedAttestationPqView as Indexed,
         };
 
+        if self.ticker.is_future_epoch(self.spec.pq_fork_epoch) {
+            return Feedback::Ignore;
+        }
         let first = Slashing::attestation_1(data);
         let second = Slashing::attestation_2(data);
         // The spec takes a set intersection here, even for unsorted inputs.
@@ -2906,7 +2911,8 @@ impl BeaconStateTile {
         ) {
             return Feedback::reject("attester slashing data does not conflict");
         }
-        let canon_id = self.signing_state(self.canonical_state_id(), self.ticker.current_slot());
+        let canon_id = self
+            .signing_state(self.canonical_state_id(), self.spec.pq_fork_epoch * SLOTS_PER_EPOCH);
         let view = self.state.read_view(canon_id);
         if !view.is_pq() {
             return Feedback::Ignore;
@@ -2951,7 +2957,6 @@ impl BeaconStateTile {
     fn accept_attester_slashing(&mut self, canon_id: StateId, data: &[u8]) {
         let offenders = &self.stf_scratch.active;
         for &idx in offenders {
-            self.fork_choice.mark_equivocating(idx as usize);
             self.seen_attester_slashed.mark(idx as usize);
         }
         let view = self.state.read_view(canon_id);
@@ -2962,6 +2967,7 @@ impl BeaconStateTile {
             &mut self.events_producer,
         );
         silver_log::info!(offenders = offenders.len(), ?admission, "attester slashing pooled");
+        self.on_attester_slashing(data, Some(canon_id));
     }
 
     #[timed]
@@ -3049,6 +3055,11 @@ impl BeaconStateTile {
             SingleAttestationPqView as Attestation,
         };
 
+        if topic == GossipTopic::AttesterSlashing &&
+            self.ticker.is_future_epoch(self.spec.pq_fork_epoch)
+        {
+            return Err(Feedback::Ignore);
+        }
         if let Err(reason) = topic.check_pq_signed_message(bytes) {
             return Err(Feedback::reject(reason));
         }
@@ -3727,4 +3738,38 @@ fn envelope_signature_digest(ssz: &[u8]) -> Option<B256> {
         .into_iter()
         .find_map(|layout| layout.envelope_signature(ssz))
         .map(merkle::sha256)
+}
+
+#[cfg(test)]
+mod slashing_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::tile::tests::make_tile_at_wall_slot;
+
+    #[test]
+    fn attester_slashing_gossip_uses_the_clock_disparity_at_both_forks() {
+        let mut tile = make_tile_at_wall_slot(1);
+        let spec = Arc::make_mut(&mut tile.spec);
+        spec.gloas_fork_epoch = 1;
+        spec.heze_fork_epoch = 2;
+        spec.pq_fork_epoch = 3;
+        let epoch_ms = SLOTS_PER_EPOCH * 12_000;
+        tile.ticker.set_since_genesis_ms(epoch_ms - 501);
+        assert!(matches!(tile.handle_attester_slashing(&[]), Feedback::Reject { .. }));
+        for ms in [epoch_ms - 500, 2 * epoch_ms, 3 * epoch_ms - 501] {
+            tile.ticker.set_since_genesis_ms(ms);
+            assert_eq!(tile.handle_attester_slashing(&[]), Feedback::Ignore);
+            assert_eq!(
+                tile.precheck_pq_gossip(GossipTopic::AttesterSlashing, &[]),
+                Err(Feedback::Ignore)
+            );
+        }
+        tile.ticker.set_since_genesis_ms(3 * epoch_ms - 500);
+        assert!(matches!(
+            tile.precheck_pq_gossip(GossipTopic::AttesterSlashing, &[]),
+            Err(Feedback::Reject { .. })
+        ));
+        assert_eq!(tile.handle_attester_slashing(&[]), Feedback::Ignore);
+    }
 }
