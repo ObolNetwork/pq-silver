@@ -63,6 +63,7 @@ fn accepted_consolidation(
     let target_index = view.validators.find_by_pubkey(pq_data.last_chunk()?)?;
     let accepted = u64::from(target_index) != validator_index &&
         sweep_threshold == 0 &&
+        view.validators.exit_epoch(target_index as usize) == FAR_FUTURE_EPOCH &&
         is_active(&view.validators.reader(), target_index, view.slot.reader().current_epoch()) &&
         view.pq_registrations
             .validators
@@ -221,7 +222,7 @@ mod tests {
         );
 
         initiate_validator_exit(&SpecConfig::mainnet(), &mut view, 0, 0);
-        assert_eq!(registered(&view), [(4, 13, 0), (3, 10, 0)], "the last takes the exited slot");
+        assert_eq!(registered(&view), [(0, 12, 7), (3, 10, 0), (4, 13, 0)]);
     }
 
     #[test]
@@ -316,16 +317,18 @@ mod tests {
 
         apply(&mut view, validator_request(ADDRESS, 6, 15, 0));
         initiate_validator_exit(&SpecConfig::mainnet(), &mut view, 5, 0);
-        let registered =
-            [consolidation(0, 4), own(3, 13), consolidation(1, 0), own(4, 14), own(2, 10)];
+        let registered = [
+            consolidation(0, 4),
+            own(3, 13),
+            consolidation(1, 0),
+            own(4, 14),
+            own(2, 10),
+            own(5, 15),
+        ];
         assert_eq!(apply(&mut view, consolidation_request(3, 6, 0)), registered, "exiting target");
 
         initiate_validator_exit(&SpecConfig::mainnet(), &mut view, 1, 0);
-        assert_eq!(
-            apply(&mut view, Vec::new()),
-            [consolidation(0, 4), own(3, 13), own(2, 10), own(4, 14)],
-            "an exiting source loses its consolidation"
-        );
+        assert_eq!(apply(&mut view, Vec::new()), registered);
     }
 
     #[test]
@@ -365,6 +368,6 @@ mod tests {
         assert_eq!(view.pq_registrations.builders.get(&[1; 48]).unwrap().slot, 1);
         let exit = [&ADDRESS[..], &[1; 48]].concat();
         process_builder_exit_request(&mut view, &SpecConfig::mainnet(), 1, &exit);
-        assert_eq!(registered(&view), [(3, 11)]);
+        assert_eq!(registered(&view), [(1, 12), (3, 11)]);
     }
 }

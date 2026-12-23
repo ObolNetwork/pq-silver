@@ -5,14 +5,9 @@ use rustc_hash::FxHashMap;
 use super::record::{PqRegistration, XmssPubkey};
 use crate::{DecomposeError, types::B256};
 
-/// The finalized registration list, kept as slots. The live slots are always
-/// the first `live`, in SSZ list order, so a slot index is a list position.
-/// The slots past them hold stale registrations, overwritten by the next
-/// registrations, so slots only grow to the list's peak length.
 pub(crate) struct Registry<R: PqRegistration> {
     slots: Vec<R>,
     leaves: Vec<B256>,
-    live: usize,
     slot_of_key: FxHashMap<R::Key, u32>,
     slot_of_xmss_pubkey: FxHashMap<XmssPubkey, u32>,
 }
@@ -22,7 +17,6 @@ impl<R: PqRegistration> Default for Registry<R> {
         Self {
             slots: Vec::new(),
             leaves: Vec::new(),
-            live: 0,
             slot_of_key: FxHashMap::default(),
             slot_of_xmss_pubkey: FxHashMap::default(),
         }
@@ -42,17 +36,16 @@ impl<R: PqRegistration> Registry<R> {
         for registration in bytes.chunks_exact(R::SSZ_SIZE).map(R::read_ssz) {
             registry.push(registration);
         }
-        registry.live = registry.slots.len();
         registry.index_from(0);
         Ok(registry)
     }
 
     pub(crate) fn ssz_len(&self) -> usize {
-        self.live * R::SSZ_SIZE
+        self.slots.len() * R::SSZ_SIZE
     }
 
     pub(crate) fn write_ssz<W: Write>(&self, w: &mut W) -> io::Result<()> {
-        self.slots[..self.live].iter().try_for_each(|registration| registration.write_ssz(w))
+        self.slots.iter().try_for_each(|registration| registration.write_ssz(w))
     }
 
     /// Returns `true` on the last chunk.
@@ -63,20 +56,15 @@ impl<R: PqRegistration> Registry<R> {
         w: &mut W,
     ) -> io::Result<bool> {
         let slots_per_chunk = (chunk_bytes / R::SSZ_SIZE).max(1);
-        let start = (chunk * slots_per_chunk).min(self.live);
-        let end = (start + slots_per_chunk).min(self.live);
+        let start = (chunk * slots_per_chunk).min(self.slots.len());
+        let end = (start + slots_per_chunk).min(self.slots.len());
         self.slots[start..end].iter().try_for_each(|r| r.write_ssz(w))?;
-        Ok(end == self.live)
+        Ok(end == self.slots.len())
     }
 
     #[inline]
     pub(super) fn slot_count(&self) -> usize {
         self.slots.len()
-    }
-
-    #[inline]
-    pub(super) fn live(&self) -> usize {
-        self.live
     }
 
     #[inline]
@@ -104,16 +92,14 @@ impl<R: PqRegistration> Registry<R> {
         self.leaves.push(registration.leaf());
     }
 
-    /// Indexes only live values: an edit past `live` holds a stale one.
-    pub(super) fn promote(&mut self, appended: &[R], edits: &[(u32, R)], live: usize) {
+    pub(super) fn promote(&mut self, appended: &[R], edits: &[(u32, R)]) {
+        let old_count = self.slots.len();
         for &registration in appended {
             self.push(registration);
         }
         for &(slot, registration) in edits {
             let old = self.slots[slot as usize];
-            if self.slot_of_key.get(&old.key()) == Some(&slot) {
-                self.slot_of_key.remove(&old.key());
-            }
+            debug_assert!(old.key() == registration.key());
             if let Some(pubkey) = old.xmss_pubkey() &&
                 self.slot_of_xmss_pubkey.get(pubkey) == Some(&slot)
             {
@@ -123,17 +109,14 @@ impl<R: PqRegistration> Registry<R> {
             self.leaves[slot as usize] = registration.leaf();
         }
 
-        let old_live = self.live;
-        self.live = live;
-        let kept_live = old_live.min(live) as u32;
-        for &(slot, registration) in edits.iter().take_while(|(slot, _)| *slot < kept_live) {
+        for &(slot, registration) in edits.iter().take_while(|(slot, _)| *slot < old_count as u32) {
             self.index(slot, &registration);
         }
-        self.index_from(old_live);
+        self.index_from(old_count);
     }
 
     fn index_from(&mut self, from: usize) {
-        for slot in from..self.live {
+        for slot in from..self.slots.len() {
             let registration = self.slots[slot];
             self.index(slot as u32, &registration);
         }

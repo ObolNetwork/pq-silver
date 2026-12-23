@@ -367,9 +367,6 @@ fn process_consolidation_request(
         source_index: source_idx as u64,
         target_index: target_idx as u64,
     });
-    if !cfg.is_pq_at(current_epoch) {
-        view.pq_registrations.validators.remove(&(source_idx as u64));
-    }
 }
 
 /// Spec `process_voluntary_exit_request`: the system contract verified each
@@ -669,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn consolidation_clears_registrations_only_before_pq() {
+    fn consolidation_keeps_registrations() {
         let mut cfg = SpecConfig::reference();
         cfg.gloas_fork_epoch = 0;
         cfg.heze_fork_epoch = 0;
@@ -702,10 +699,7 @@ mod tests {
             view.pq_registrations.validators.register(registration);
             process_consolidation_requests(&mut view, &cfg, &request);
             assert_eq!(view.pending.consolidations.reader().len(), 1);
-            assert_eq!(
-                view.pq_registrations.validators.reader().iter().next(),
-                pq.then_some(registration)
-            );
+            assert_eq!(view.pq_registrations.validators.reader().iter().next(), Some(registration));
         }
     }
 

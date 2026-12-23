@@ -375,13 +375,18 @@ fn duties_preserve_only_the_heze_prefix_and_exclude_exited_validators() {
 }
 
 #[test]
-fn target_losing_its_registration_leaves_the_source_untouched() {
+fn target_overwriting_its_registration_after_finality_leaves_the_source_untouched() {
     let upgrade = plan(2, |view| {
         register(view, 0, 64);
         view.pq_registrations
             .validators
             .register(ValidatorPqRegistration::consolidation(1, 0, FINALIZED));
-        view.pq_registrations.validators.remove(&0);
+        view.pq_registrations.validators.register(ValidatorPqRegistration::own(
+            0,
+            [8; 80],
+            64,
+            FINALIZED + 1,
+        ));
     });
     assert_eq!(upgrade.validators[1].balance, MIN_ACTIVATION_BALANCE);
     assert_eq!(upgrade.validators[1].exit_epoch, CURRENT);
