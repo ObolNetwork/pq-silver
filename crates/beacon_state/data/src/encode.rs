@@ -43,9 +43,9 @@ pub(crate) const GLOAS_VAR_LEN_SECTIONS: usize = 15;
 /// Number of checkpoint sections for Gloas: the fixed part + the 15 var bodies.
 pub const GLOAS_CHECKPOINT_SECTIONS: usize = 1 + GLOAS_VAR_LEN_SECTIONS;
 
-pub(crate) const PQ_VAR_LEN_SECTIONS: usize = GLOAS_VAR_LEN_SECTIONS + 3;
+pub(crate) const MAX_VAR_LEN_SECTIONS: usize = GLOAS_VAR_LEN_SECTIONS + 2;
 
-pub const PQ_CHECKPOINT_SECTIONS: usize = GLOAS_CHECKPOINT_SECTIONS + 2;
+pub const PQ_CHECKPOINT_SECTIONS: usize = GLOAS_CHECKPOINT_SECTIONS;
 
 const BUILDER_PENDING_WITHDRAWAL_SSZ: usize = 36;
 const WITHDRAWAL_SSZ: usize = 44;
@@ -71,8 +71,6 @@ pub(crate) enum Section {
     PayloadExpectedWithdrawals,
     ValidatorPqRegistrations,
     BuilderPqRegistrations,
-    ValidatorPreregistrations,
-    BuilderPreregistrations,
     PqTail,
 }
 
@@ -119,8 +117,6 @@ impl Section {
             sections[i] = Self::HEZE[i];
             i += 1;
         }
-        sections[i] = Section::ValidatorPreregistrations;
-        sections[i + 1] = Section::BuilderPreregistrations;
         sections
     };
 
@@ -209,8 +205,7 @@ impl BeaconState {
         ]
     }
 
-    /// Offsets 15 and 16 address different lists on Heze and PQ.
-    pub(crate) fn var_len_section_lens_gloas(&self) -> [usize; PQ_VAR_LEN_SECTIONS] {
+    pub(crate) fn var_len_section_lens_gloas(&self) -> [usize; MAX_VAR_LEN_SECTIONS] {
         let validators = self.validators.finalized();
         let n = validators.validator_count();
         let dep = self.pending.deposits.with_finalized_locked(|q| q.len());
@@ -221,15 +216,12 @@ impl BeaconState {
         let layout = self.finalized_layout();
         let eth1_votes = self.eth1.finalized().len() * ETH1_DATA_SSZ;
         debug_assert!(layout.has_eth1() || eth1_votes == 0);
-        let [validator_len, builder_len] = match layout {
+        let tail = match layout {
             StateLayout::Heze => [
                 self.pq_registrations.validators.with_finalized_locked(|r| r.ssz_len()),
                 self.pq_registrations.builders.with_finalized_locked(|r| r.ssz_len()),
             ],
-            StateLayout::Pq => {
-                let preregistrations = self.preregistrations.finalized();
-                [preregistrations.validators.ssz_len(), preregistrations.builders.ssz_len()]
-            }
+            StateLayout::Pq => [self.epoch.finalized().pq_tail.variable_len(), 0],
             StateLayout::Fulu | StateLayout::Gloas => [0; 2],
         };
         let sl = self.slot_states.finalized().state();
@@ -249,13 +241,8 @@ impl BeaconState {
             bpw * BUILDER_PENDING_WITHDRAWAL_SSZ,
             sl.latest_execution_payload_bid.ssz_len(),
             sl.payload_expected_withdrawals.len() * WITHDRAWAL_SSZ,
-            validator_len,
-            builder_len,
-            if layout == StateLayout::Pq {
-                self.epoch.finalized().pq_tail.variable_len()
-            } else {
-                0
-            },
+            tail[0],
+            tail[1],
         ]
     }
 
@@ -268,9 +255,9 @@ impl BeaconState {
     }
 
     fn offsets_from_lens_gloas(
-        lens: &[usize; PQ_VAR_LEN_SECTIONS],
+        lens: &[usize; MAX_VAR_LEN_SECTIONS],
         layout: StateLayout,
-    ) -> [u32; PQ_VAR_LEN_SECTIONS] {
+    ) -> [u32; MAX_VAR_LEN_SECTIONS] {
         Self::offsets_with_base(lens, fixed_part_len(layout))
     }
 
@@ -305,9 +292,9 @@ impl BeaconState {
     }
 
     /// Variable-body offsets for the streaming checkpoint cursor, widened to
-    /// the PQ array. Earlier forks use a prefix.
-    pub(crate) fn checkpoint_offsets(&self) -> [u32; PQ_VAR_LEN_SECTIONS] {
-        let mut out = [0u32; PQ_VAR_LEN_SECTIONS];
+    /// the largest array. Earlier forks use a prefix.
+    pub(crate) fn checkpoint_offsets(&self) -> [u32; MAX_VAR_LEN_SECTIONS] {
+        let mut out = [0u32; MAX_VAR_LEN_SECTIONS];
         let layout = self.finalized_layout();
         if layout != StateLayout::Fulu {
             out = Self::offsets_from_lens_gloas(&self.var_len_section_lens_gloas(), layout);
@@ -404,13 +391,7 @@ impl BeaconState {
             Section::BuilderPqRegistrations => {
                 self.pq_registrations.builders.with_finalized_locked(|r| r.write_ssz(w))
             }
-            Section::ValidatorPreregistrations => {
-                self.preregistrations.finalized().validators.write_ssz(w)
-            }
             Section::PqTail => self.epoch.finalized().pq_tail.write_variable(w),
-            Section::BuilderPreregistrations => {
-                self.preregistrations.finalized().builders.write_ssz(w)
-            }
         }
     }
 
@@ -619,12 +600,12 @@ impl BeaconState {
                 w_u64(w, *v)?;
             }
         }
-        if matches!(layout, StateLayout::Heze | StateLayout::Pq) {
+        if layout == StateLayout::Heze {
             w_u32(w, offs[15])?;
             w_u32(w, offs[16])?;
         }
         if layout == StateLayout::Pq {
-            epoch_base.pq_tail.write_fixed(w, offs[17])?;
+            epoch_base.pq_tail.write_fixed(w, offs[15])?;
         }
         Ok(())
     }

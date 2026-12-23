@@ -12,8 +12,6 @@ use crate::{
     ssz_hash_pq::ExecutionRequestsPqView,
 };
 
-pub const MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: usize = 64;
-pub const MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: usize = 4;
 pub const MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD: usize = 16;
 pub const MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: usize = 16;
 
@@ -341,44 +339,6 @@ impl SignedProposerPreferencesPqView {
     #[inline]
     pub fn signature(buf: &[u8; SIGNED_PROPOSER_PREFERENCES_PQ_SIZE]) -> &XMSSSignature {
         fixed(buf, PROPOSER_PREFERENCES_SIZE)
-    }
-}
-
-pub const VALIDATOR_PREREGISTRATION_REQUEST_SIZE: usize = XMSS_PUBKEY_SIZE + 32 + VRF_NODE_SIZE;
-
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-#[repr(C)]
-pub struct ValidatorPreregistrationRequestView;
-
-impl ValidatorPreregistrationRequestView {
-    #[inline]
-    pub fn pubkey(buf: &[u8; VALIDATOR_PREREGISTRATION_REQUEST_SIZE]) -> &XMSSPubkey {
-        fixed(buf, 0)
-    }
-    #[inline]
-    pub fn withdrawal_credentials(buf: &[u8; VALIDATOR_PREREGISTRATION_REQUEST_SIZE]) -> &[u8; 32] {
-        fixed(buf, XMSS_PUBKEY_SIZE)
-    }
-    #[inline]
-    pub fn vrf_root(buf: &[u8; VALIDATOR_PREREGISTRATION_REQUEST_SIZE]) -> &VRFNode {
-        fixed(buf, XMSS_PUBKEY_SIZE + 32)
-    }
-}
-
-pub const BUILDER_PREREGISTRATION_REQUEST_SIZE: usize = XMSS_PUBKEY_SIZE + 32;
-
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-#[repr(C)]
-pub struct BuilderPreregistrationRequestView;
-
-impl BuilderPreregistrationRequestView {
-    #[inline]
-    pub fn pubkey(buf: &[u8; BUILDER_PREREGISTRATION_REQUEST_SIZE]) -> &XMSSPubkey {
-        fixed(buf, 0)
-    }
-    #[inline]
-    pub fn withdrawal_credentials(buf: &[u8; BUILDER_PREREGISTRATION_REQUEST_SIZE]) -> &[u8; 32] {
-        fixed(buf, XMSS_PUBKEY_SIZE)
     }
 }
 

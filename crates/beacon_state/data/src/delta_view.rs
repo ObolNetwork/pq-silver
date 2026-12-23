@@ -6,10 +6,9 @@ use silver_ssz::ssz_view::VRFNode;
 use crate::{
     BalancesWriteView, BlockRoots, BuildersWriteView, Current, EpochId, EpochView, Eth1View,
     Eth1WriteView, InactivityWriteView, LongtailId, LongtailView, ParticipationWriteView,
-    PendingView, PendingWriteView, PqRegistrationsView, PqRegistrationsWriteView,
-    PreregistrationsView, PreregistrationsWriteView, Previous, RandaoMixesWriteView,
-    RootsWriteView, SlashingsWriteView, SlotStateWriteView, StateReadView, StateRoots,
-    ValidatorsWriteView, Withdrawals,
+    PendingView, PendingWriteView, PqRegistrationsView, PqRegistrationsWriteView, Previous,
+    RandaoMixesWriteView, RootsWriteView, SlashingsWriteView, SlotStateWriteView, StateReadView,
+    StateRoots, ValidatorsWriteView, Withdrawals,
     types::{BLSPubkey, ExecutionAddress, Immutable, StateId},
 };
 
@@ -22,7 +21,6 @@ pub struct StateView<'a> {
     pub longtail: LongtailView<'a>,
     pub pending: PendingView<'a>,
     pub pq_registrations: PqRegistrationsView<'a>,
-    pub preregistrations: PreregistrationsView<'a>,
 }
 
 impl<'a> Deref for StateView<'a> {
@@ -54,7 +52,6 @@ pub struct StateWriterView<'a> {
     pub validators: ValidatorsWriteView<'a>,
     pub builders: BuildersWriteView<'a>,
     pub pq_registrations: PqRegistrationsWriteView<'a>,
-    pub preregistrations: PreregistrationsWriteView<'a>,
 }
 
 impl<'a> StateWriterView<'a> {
@@ -129,7 +126,6 @@ impl<'a> StateWriterView<'a> {
             builders_idx: self.builders.commit(),
             validator_pq_registrations_idx: self.pq_registrations.validators.commit(),
             builder_pq_registrations_idx: self.pq_registrations.builders.commit(),
-            preregistrations_idx: self.preregistrations.commit(),
         }
     }
 
@@ -165,7 +161,6 @@ impl<'a> StateWriterView<'a> {
             longtail,
             pending: self.pending.reader(),
             pq_registrations: self.pq_registrations.hashed_reader(),
-            preregistrations: self.preregistrations.hashed_reader(),
         }
     }
 }

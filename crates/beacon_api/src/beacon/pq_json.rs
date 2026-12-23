@@ -342,12 +342,6 @@ fixed_list!(ValidatorRegistrations {
 fixed_list!(BuilderRegistrations {
     source_address: Bytes<20>, builder_pubkey: Bytes<48>, pq_data: Bytes<XMSS_PUBKEY_SIZE>,
 });
-fixed_list!(ValidatorPreregistrations {
-    pubkey: Bytes<XMSS_PUBKEY_SIZE>, withdrawal_credentials: Bytes<32>, vrf_root: Bytes<VRF_NODE_SIZE>,
-});
-fixed_list!(BuilderPreregistrations {
-    pubkey: Bytes<XMSS_PUBKEY_SIZE>, withdrawal_credentials: Bytes<32>,
-});
 fixed_list!(SweepThresholds {
     source_address: Bytes<20>, validator_pubkey: Bytes<XMSS_PUBKEY_SIZE>, threshold: Number,
 });
@@ -363,8 +357,6 @@ struct ExecutionRequests {
     builder_exits: BuilderExits,
     validator_pq_registrations: ValidatorRegistrations,
     builder_pq_registrations: BuilderRegistrations,
-    validator_preregistrations: ValidatorPreregistrations,
-    builder_preregistrations: BuilderPreregistrations,
     voluntary_exits: VoluntaryExits,
     sweep_thresholds: SweepThresholds,
 }
@@ -379,8 +371,6 @@ impl ExecutionRequests {
             &self.builder_exits.0,
             &self.validator_pq_registrations.0,
             &self.builder_pq_registrations.0,
-            &self.validator_preregistrations.0,
-            &self.builder_preregistrations.0,
             &self.voluntary_exits.0,
             &self.sweep_thresholds.0,
         ];

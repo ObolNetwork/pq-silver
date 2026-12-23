@@ -173,14 +173,14 @@ mod tests {
         let exit = [0x42; VOLUNTARY_EXIT_REQUEST_SIZE];
         let threshold = [0x13; SET_SWEEP_THRESHOLD_REQUEST_SIZE];
         let start = (requests.len() + exit.len()) as u32;
-        requests[10 * 4..].copy_from_slice(&start.to_le_bytes());
+        requests[8 * 4..].copy_from_slice(&start.to_le_bytes());
         requests.extend_from_slice(&exit);
         requests.extend_from_slice(&threshold);
         let payload = [0; EXECUTION_PAYLOAD_FIXED_GLOAS];
         let header = ExecutionBlockHeader::gloas(&payload, &[0; 32], &requests).unwrap();
-        let typed_exit_hash = Sha256::new().chain_update([9]).chain_update(exit).finalize();
+        let typed_exit_hash = Sha256::new().chain_update([7]).chain_update(exit).finalize();
         let typed_threshold_hash =
-            Sha256::new().chain_update([10]).chain_update(threshold).finalize();
+            Sha256::new().chain_update([8]).chain_update(threshold).finalize();
         let expected = Sha256::new()
             .chain_update(typed_exit_hash)
             .chain_update(typed_threshold_hash)

@@ -31,7 +31,6 @@ fn test_state_id() -> StateId {
         builders_idx: Default::default(),
         validator_pq_registrations_idx: Default::default(),
         builder_pq_registrations_idx: Default::default(),
-        preregistrations_idx: Default::default(),
     }
 }
 

@@ -34,11 +34,6 @@ pub use pq_registrations::{
     PqRegistrationsView, PqRegistrationsWriteView, PqRegistryView, PqRegistryWriteView,
     ValidatorPqRegistration, ValidatorPqRegistrationsId, XmssPubkey,
 };
-pub use preregistrations::{
-    BuilderPreregistration, FinalizedList, ListView, ListWriter, Preregistration, Preregistrations,
-    PreregistrationsGroup, PreregistrationsId, PreregistrationsView, PreregistrationsWriteView,
-    ValidatorPreregistration,
-};
 pub use silver_chain_spec::{BlobParameters, ForkName, ScheduledGasLimit, SpecConfig};
 pub use silver_preset::pq_variant::{
     MAX_ATTESTATION_SIGNATURES_PER_BLOCK, MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
@@ -82,7 +77,6 @@ mod pending;
 pub mod pq;
 mod pq_registrations;
 pub mod pq_variant;
-mod preregistrations;
 mod reanchor;
 pub mod ring;
 mod slot_state;
@@ -136,8 +130,6 @@ pub struct BeaconState {
     pub builders: BuildersGroup,
     /// Heze EIP-8483 registration lists — own rings, rolled every slot.
     pub pq_registrations: PqRegistrationsGroup,
-    /// Empty before PQ.
-    pub preregistrations: PreregistrationsGroup,
 }
 
 impl BeaconState {
@@ -177,7 +169,6 @@ impl BeaconState {
             validators: self.validators.roll_fresh(),
             builders: self.builders.roll_fresh(),
             pq_registrations: self.pq_registrations.roll_fresh(),
-            preregistrations: self.preregistrations.roll_fresh(),
         };
         (view, &mut self.epoch, &mut self.longtail)
     }
@@ -212,7 +203,6 @@ impl BeaconState {
                 parent.validator_pq_registrations_idx,
                 parent.builder_pq_registrations_idx,
             ),
-            preregistrations: self.preregistrations.roll_from(parent.preregistrations_idx),
         };
         (view, &mut self.epoch, &mut self.longtail)
     }
@@ -229,7 +219,6 @@ impl BeaconState {
                 state_id.validator_pq_registrations_idx,
                 state_id.builder_pq_registrations_idx,
             ),
-            preregistrations: self.preregistrations.view(state_id.preregistrations_idx),
         }
     }
 
@@ -311,7 +300,6 @@ impl BeaconState {
             longtail: LongtailGroup::new(LongtailState::default()),
             builders: BuildersGroup::new(FinalizedBuilders::default()),
             pq_registrations: PqRegistrationsGroup::default(),
-            preregistrations: PreregistrationsGroup::new(Preregistrations::default()),
         }
     }
 

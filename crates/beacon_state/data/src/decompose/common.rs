@@ -6,10 +6,10 @@ use crate::{
     BalancesGroup, BeaconState, BlockRootsGroup, BuildersGroup, CurrentParticipationGroup,
     EPOCHS_PER_HISTORICAL_VECTOR, EPOCHS_PER_SLASHINGS_VECTOR, EpochGroup, EpochStateFinalized,
     Eth1Group, Eth1Votes, FinalizedBuilders, FinalizedValidators, ForkName, InactivityScoresGroup,
-    LongtailGroup, LongtailState, PendingGroup, PqRegistrationsGroup, Preregistrations,
-    PreregistrationsGroup, PreviousParticipationGroup, QueueItem, RandaoMixesGroup,
-    SLOTS_PER_HISTORICAL_ROOT, SlashingsGroup, SlotStateFinalized, SlotStateGroup, SpecConfig,
-    StateRootsGroup, TreeLenMismatch, ValidatorsDecodeError, ValidatorsGroup,
+    LongtailGroup, LongtailState, PendingGroup, PqRegistrationsGroup, PreviousParticipationGroup,
+    QueueItem, RandaoMixesGroup, SLOTS_PER_HISTORICAL_ROOT, SlashingsGroup, SlotStateFinalized,
+    SlotStateGroup, SpecConfig, StateRootsGroup, TreeLenMismatch, ValidatorsDecodeError,
+    ValidatorsGroup,
     gloas::BuilderPendingWithdrawal,
     merkle,
     pq::KeyScheme,
@@ -274,7 +274,6 @@ impl BeaconState {
         slot: SlotStateFinalized,
         builders: FinalizedBuilders,
         pq_registrations: PqRegistrationsGroup,
-        preregistrations: Preregistrations,
         cfg: &SpecConfig,
     ) -> Result<Self, DecomposeError> {
         let mut immutable = Immutable::default();
@@ -372,7 +371,6 @@ impl BeaconState {
             longtail,
             builders: BuildersGroup::new(builders),
             pq_registrations,
-            preregistrations: PreregistrationsGroup::new(preregistrations),
         };
         debug_assert_eq!(state.is_finalized_post_gloas(), is_gloas);
         Ok(state)

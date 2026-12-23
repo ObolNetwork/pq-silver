@@ -112,12 +112,12 @@ impl RequestsLayout {
     pub(crate) fn to_layout(self, requests: &[u8]) -> Box<[u8]> {
         match self {
             Self::Pq if BlsRequestsLayout::of(requests) == Some(BlsRequestsLayout::Heze) => {
-                let mut out = Vec::with_capacity(requests.len() + 16);
+                let mut out = Vec::with_capacity(requests.len() + 8);
                 for offset in requests[..28].as_chunks::<4>().0 {
-                    out.extend_from_slice(&(u32::from_le_bytes(*offset) + 16).to_le_bytes());
+                    out.extend_from_slice(&(u32::from_le_bytes(*offset) + 8).to_le_bytes());
                 }
                 out.extend_from_slice(
-                    [(requests.len() as u32 + 16).to_le_bytes(); 4].as_flattened(),
+                    [(requests.len() as u32 + 8).to_le_bytes(); 2].as_flattened(),
                 );
                 out.extend_from_slice(&requests[28..]);
                 out.into()
@@ -171,10 +171,10 @@ impl RequestsLayout {
         }
     }
 
-    pub(crate) fn sections(self, requests: &[u8]) -> [&[u8]; 11] {
+    pub(crate) fn sections(self, requests: &[u8]) -> [&[u8]; 9] {
         match self {
             Self::Gloas | Self::Heze => {
-                let mut sections: [&[u8]; 11] = [&[]; 11];
+                let mut sections: [&[u8]; 9] = [&[]; 9];
                 sections[..7].copy_from_slice(&ExecutionRequestsView::sections(requests));
                 sections
             }
@@ -222,8 +222,6 @@ pub(crate) fn apply_parent_execution_payload(
         builder_exits,
         validator_registrations,
         builder_registrations,
-        validator_requests,
-        builder_requests,
         voluntary_exits,
         sweep_thresholds,
     ] = layout.sections(requests);

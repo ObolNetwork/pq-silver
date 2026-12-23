@@ -76,10 +76,6 @@ impl BeaconState {
             |s| &mut s.builder_pq_registrations_idx,
             |w, ids| self.pq_registrations.builders.finalize(w, ids),
         );
-        survivors.rebase(
-            |s| &mut s.preregistrations_idx,
-            |w, ids| self.preregistrations.finalize(w, ids),
-        );
 
         survivors.rebase_lazy(|s| &mut s.epoch_idx, |w, ids| self.epoch.finalize(w, ids));
         survivors.rebase_lazy(|s| &mut s.longtail_idx, |w, ids| self.longtail.finalize(w, ids));

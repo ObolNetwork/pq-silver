@@ -178,9 +178,9 @@ impl Clone for StateTail {
 }
 
 impl StateTail {
-    pub const WIDTH: usize = 52;
+    pub const WIDTH: usize = 50;
     pub const GAPS: &'static [usize] = &[8, 9, 10, 22, 23, 28, 46, 47];
-    pub const ROOT_COUNT: usize = Self::WIDTH - Self::GAPS.len() - 42;
+    pub const ROOT_COUNT: usize = Self::WIDTH - Self::GAPS.len() - 40;
     pub(crate) const FIXED_SIZE: usize = OFFSET + 8;
 
     pub fn get(&self, epoch: Epoch) -> Option<&AttestingSet> {

@@ -6530,7 +6530,6 @@ fn finalize_promotes_every_tier_into_checkpoint_encode() {
             builders_idx: a.builders_idx,
             validator_pq_registrations_idx: a.validator_pq_registrations_idx,
             builder_pq_registrations_idx: a.builder_pq_registrations_idx,
-            preregistrations_idx: a.preregistrations_idx,
         }
     };
 

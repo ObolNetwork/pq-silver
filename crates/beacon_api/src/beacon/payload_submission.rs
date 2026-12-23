@@ -152,8 +152,8 @@ mod tests {
         assert_eq!(sections[5].len(), 2 * 150);
         assert_eq!(sections[5][150..170], [4; 20]);
         assert_eq!(sections[6].len(), 108);
-        assert_eq!(sections[9], [10; 40]);
-        assert_eq!(sections[10][60..], 42_000_000_000u64.to_le_bytes());
+        assert_eq!(sections[7], [10; 40]);
+        assert_eq!(sections[8][60..], 42_000_000_000u64.to_le_bytes());
         assert_eq!(signed_json(&bytes), signed);
         for (field, old_width) in
             [("validator_pq_registrations", 72), ("builder_pq_registrations", 36)]

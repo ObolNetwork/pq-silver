@@ -146,7 +146,7 @@ fn read_expected_withdrawals(
     ssz: &[u8],
     off: &GloasOffsets,
 ) -> Result<PayloadWithdrawals, DecomposeError> {
-    let end = off.validator_pq_registrations.min(off.validator_preregistrations);
+    let end = off.validator_pq_registrations.min(off.tail);
     let body = &ssz[off.payload_expected_withdrawals..end];
     let count = checked_count(
         body.len(),

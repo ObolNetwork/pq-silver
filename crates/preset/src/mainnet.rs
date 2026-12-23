@@ -34,5 +34,3 @@ pub const PTC_SIZE: usize = 512;
 pub const MAX_BUILDERS_PER_WITHDRAWALS_SWEEP: u64 = 16384;
 
 // eip8205
-pub const PREREGISTRATIONS_LIMIT: usize = 1 << 19;
-pub const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 1 << 13;

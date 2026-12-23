@@ -13,26 +13,22 @@ use crate::{
         request_lists::{RequestList, RequestLists},
     },
     ssz_view::{
-        BUILDER_PREREGISTRATION_REQUEST_SIZE, BuilderDepositRequestView, BuilderExitRequestView,
-        BuilderPqRegistrationRequestView, BuilderPreregistrationRequestView,
+        BuilderDepositRequestView, BuilderExitRequestView, BuilderPqRegistrationRequestView,
         ConsolidationRequestView, DepositRequestView, MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
         MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD, MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
-        MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD, MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD,
-        MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,
+        MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD, MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,
         MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
-        MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
         MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD,
         SET_SWEEP_THRESHOLD_REQUEST_SIZE, SetSweepThresholdRequestView,
-        VALIDATOR_PREREGISTRATION_REQUEST_SIZE, VOLUNTARY_EXIT_REQUEST_SIZE,
-        ValidatorPqRegistrationRequestView, ValidatorPreregistrationRequestView,
-        VoluntaryExitRequestView, WithdrawalRequestView,
+        VOLUNTARY_EXIT_REQUEST_SIZE, ValidatorPqRegistrationRequestView, VoluntaryExitRequestView,
+        WithdrawalRequestView,
     },
 };
 
-/// SSZ `ExecutionRequests()`: eleven offsets, each to the end of the fixed
+/// SSZ `ExecutionRequests()`: nine offsets, each to the end of the fixed
 /// part.
-pub const EMPTY_EXECUTION_REQUESTS_PQ: [u8; 44] = {
-    let mut ssz = [0; 44];
+pub const EMPTY_EXECUTION_REQUESTS_PQ: [u8; 36] = {
+    let mut ssz = [0; 36];
     let mut at = 0;
     while at < ssz.len() {
         ssz[at] = ssz.len() as u8;
@@ -47,12 +43,12 @@ pub static EMPTY_EXECUTION_REQUESTS_PQ_ROOT: LazyLock<B256> =
 pub struct ExecutionRequestsPqView;
 
 impl ProgressiveContainer for ExecutionRequestsPqView {
-    const ACTIVE_FIELDS: B256 = active_fields(11, &[]);
+    const ACTIVE_FIELDS: B256 = active_fields(9, &[]);
 }
 
 impl ExecutionRequestsPqView {
     /// Deposits are unbounded per consensus-specs #5436.
-    const LISTS: RequestLists<11> = RequestLists([
+    const LISTS: RequestLists<9> = RequestLists([
         RequestList::of::<DepositRequestView>("deposit", usize::MAX),
         RequestList::of::<WithdrawalRequestView>("withdrawal", MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD),
         RequestList::of::<ConsolidationRequestView>(
@@ -75,14 +71,6 @@ impl ExecutionRequestsPqView {
             "builder_pq_registration",
             MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
         ),
-        RequestList::of::<ValidatorPreregistrationRequestView>(
-            "validator_preregistration",
-            MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
-        ),
-        RequestList::of::<BuilderPreregistrationRequestView>(
-            "builder_preregistration",
-            MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
-        ),
         RequestList::of::<VoluntaryExitRequestView>(
             "voluntary_exit",
             MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
@@ -93,7 +81,7 @@ impl ExecutionRequestsPqView {
         ),
     ]);
 
-    pub fn sections(data: &[u8]) -> [&[u8]; 11] {
+    pub fn sections(data: &[u8]) -> [&[u8]; 9] {
         Self::LISTS.sections(data)
     }
 
@@ -114,33 +102,6 @@ impl ExecutionRequestsPqView {
     #[timed]
     pub fn hash_tree_root(data: &[u8]) -> B256 {
         Self::root_of_active_fields(&Self::LISTS.roots(data))
-    }
-}
-
-impl FixedContainer for ValidatorPreregistrationRequestView {
-    const SSZ_SIZE: usize = VALIDATOR_PREREGISTRATION_REQUEST_SIZE;
-
-    #[timed]
-    fn hash_tree_root(bytes: &[u8]) -> B256 {
-        let request = bytes.try_into().unwrap();
-        merkleize(&[
-            hash_fixed_bytes(Self::pubkey(request)),
-            *Self::withdrawal_credentials(request),
-            hash_fixed_bytes(Self::vrf_root(request)),
-        ])
-    }
-}
-
-impl FixedContainer for BuilderPreregistrationRequestView {
-    const SSZ_SIZE: usize = BUILDER_PREREGISTRATION_REQUEST_SIZE;
-
-    #[timed]
-    fn hash_tree_root(bytes: &[u8]) -> B256 {
-        let request = bytes.try_into().unwrap();
-        merkleize(&[
-            hash_fixed_bytes(Self::pubkey(request)),
-            *Self::withdrawal_credentials(request),
-        ])
     }
 }
 

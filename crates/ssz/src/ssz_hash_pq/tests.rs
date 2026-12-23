@@ -1,16 +1,11 @@
 use super::ExecutionRequestsPqView;
 use crate::{
-    merkle::{
-        B256, FixedContainer, ZERO_HASH, hash_concat, hash_fixed_bytes, merkleize_padded,
-        mix_in_length,
-    },
+    merkle::{B256, FixedContainer, ZERO_HASH, hash_concat, merkleize_padded, mix_in_length},
     progressive::active_fields,
     ssz_hash_gloas::{ExecutionRequestsView, RequestCountOutOfBounds},
     ssz_view::{
-        BUILDER_PQ_REGISTRATION_REQUEST_SIZE, BUILDER_PREREGISTRATION_REQUEST_SIZE,
-        VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, VALIDATOR_PREREGISTRATION_REQUEST_SIZE,
+        BUILDER_PQ_REGISTRATION_REQUEST_SIZE, VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
         VOLUNTARY_EXIT_REQUEST_SIZE, VoluntaryExitRequestView, WITHDRAWAL_REQUEST_SIZE,
-        XMSS_PUBKEY_SIZE,
     },
 };
 
@@ -61,51 +56,36 @@ fn active_fields_clear_gaps() {
 }
 
 #[test]
-fn execution_requests_include_registrations() {
+fn execution_requests_include_voluntary_exits() {
     let exit_requests = pattern(2 * VOLUNTARY_EXIT_REQUEST_SIZE, 15);
-    let validator_preregistrations = pattern(VALIDATOR_PREREGISTRATION_REQUEST_SIZE, 16);
-    let mut lists: [Vec<u8>; 11] = Default::default();
-    lists[7] = validator_preregistrations.clone();
-    lists[9] = exit_requests.clone();
+    let mut lists: [Vec<u8>; 9] = Default::default();
+    lists[7] = exit_requests.clone();
     let requests = execution_requests(lists);
 
     assert!(ExecutionRequestsPqView::check_canonical(&requests));
     assert_eq!(ExecutionRequestsPqView::check_counts(&requests), Ok(()));
-    assert_eq!(ExecutionRequestsPqView::sections(&requests)[9], exit_requests);
+    assert_eq!(ExecutionRequestsPqView::sections(&requests)[7], exit_requests);
 
     let empty_list = mix_in_length(&ZERO_HASH, 0);
     let exit_roots: Vec<B256> = exit_requests
         .chunks(VOLUNTARY_EXIT_REQUEST_SIZE)
         .map(VoluntaryExitRequestView::hash_tree_root)
         .collect();
-    let (pubkey, rest) = validator_preregistrations.split_at(XMSS_PUBKEY_SIZE);
-    let (credentials, root) = rest.split_first_chunk().unwrap();
-    let vp_root =
-        merkleize_padded(&[hash_fixed_bytes(pubkey), *credentials, hash_fixed_bytes(root)], 4);
-    let expected = progressive_container_ref(11, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], &[
+    let expected = progressive_container_ref(9, &[0, 1, 2, 3, 4, 5, 6, 7, 8], &[
         empty_list,
         empty_list,
         empty_list,
         empty_list,
         empty_list,
         empty_list,
-        empty_list,
-        mix_in_length(&merkleize_progressive_ref(&[vp_root], 1), 1),
         empty_list,
         mix_in_length(&merkleize_progressive_ref(&exit_roots, 1), 2),
         empty_list,
     ]);
     assert_eq!(ExecutionRequestsPqView::hash_tree_root(&requests), expected);
 
-    let mut lists: [Vec<u8>; 11] = Default::default();
-    lists[8] = pattern(5 * BUILDER_PREREGISTRATION_REQUEST_SIZE, 17);
-    assert_eq!(
-        ExecutionRequestsPqView::check_counts(&execution_requests(lists)),
-        Err(RequestCountOutOfBounds { kind: "builder_preregistration", count: 5, max: 4 }),
-    );
-
-    let mut lists: [Vec<u8>; 11] = Default::default();
-    lists[9] = pattern(VOLUNTARY_EXIT_REQUEST_SIZE + 1, 18);
+    let mut lists: [Vec<u8>; 9] = Default::default();
+    lists[7] = pattern(VOLUNTARY_EXIT_REQUEST_SIZE + 1, 18);
     assert!(!ExecutionRequestsPqView::check_canonical(&execution_requests(lists)));
 }
 
@@ -122,10 +102,10 @@ fn heze_and_pq_share_registration_widths() {
         (6, BUILDER_PQ_REGISTRATION_REQUEST_SIZE, "builder_pq_registration"),
     ] {
         assert!(ExecutionRequestsView::check_canonical(&requests::<7>(i, size)));
-        assert!(ExecutionRequestsPqView::check_canonical(&requests::<11>(i, size)));
-        assert_eq!(ExecutionRequestsPqView::check_counts(&requests::<11>(i, 1024 * size)), Ok(()));
+        assert!(ExecutionRequestsPqView::check_canonical(&requests::<9>(i, size)));
+        assert_eq!(ExecutionRequestsPqView::check_counts(&requests::<9>(i, 1024 * size)), Ok(()));
         assert_eq!(
-            ExecutionRequestsPqView::check_counts(&requests::<11>(i, 1025 * size)),
+            ExecutionRequestsPqView::check_counts(&requests::<9>(i, 1025 * size)),
             Err(RequestCountOutOfBounds { kind, count: 1025, max: 1024 })
         );
     }
@@ -133,10 +113,10 @@ fn heze_and_pq_share_registration_widths() {
 
 #[test]
 fn pre_fork_root_matches_heze_when_registrations_are_empty() {
-    let mut lists: [Vec<u8>; 11] = Default::default();
+    let mut lists: [Vec<u8>; 9] = Default::default();
     lists[1] = pattern(WITHDRAWAL_REQUEST_SIZE, 11);
     let heze = execution_requests::<7>(std::array::from_fn(|i| lists[i].clone()));
-    lists[9] = pattern(VOLUNTARY_EXIT_REQUEST_SIZE, 12);
+    lists[7] = pattern(VOLUNTARY_EXIT_REQUEST_SIZE, 12);
     let pq = execution_requests(lists);
     assert_eq!(
         ExecutionRequestsPqView::compute_pre_fork_execution_requests_root(&pq),

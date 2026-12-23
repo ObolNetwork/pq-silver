@@ -4,9 +4,8 @@ use flux_profiler::timed;
 pub use silver_preset::{
     EPOCHS_PER_ETH1_VOTING_PERIOD, EPOCHS_PER_HISTORICAL_VECTOR, EPOCHS_PER_SLASHINGS_VECTOR,
     EPOCHS_PER_SYNC_COMMITTEE_PERIOD, MAX_WITHDRAWALS_PER_PAYLOAD, PENDING_CONSOLIDATIONS_LIMIT,
-    PENDING_PARTIAL_WITHDRAWALS_LIMIT, PREREGISTRATION_EXPIRY_EPOCHS, PREREGISTRATIONS_LIMIT,
-    PTC_SIZE, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE,
-    TARGET_COMMITTEE_SIZE,
+    PENDING_PARTIAL_WITHDRAWALS_LIMIT, PTC_SIZE, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT,
+    SYNC_COMMITTEE_SIZE, TARGET_COMMITTEE_SIZE,
 };
 use silver_ssz::ssz_view::MAX_COMMITTEES_PER_SLOT;
 pub use silver_ssz::ssz_view::{SYNC_COMMITTEE_SUBNETS, SYNC_SUBCOMMITTEE_SIZE};
@@ -15,8 +14,8 @@ pub use silver_state_hashing::HashFormat;
 use crate::{
     BalancesId, BlockRootsId, BuilderPqRegistrationsId, BuildersId, CommitteeCount,
     CurrentParticipationId, DecomposeError, EpochId, Eth1Id, ForkName, InactivityId, LongtailId,
-    PayloadWithdrawals, PendingId, PreregistrationsId, PreviousParticipationId, RandaoMixesId,
-    SlashingsId, SlotStateId, StateRootsId, ValidatorPqRegistrationsId, ValidatorsId,
+    PayloadWithdrawals, PendingId, PreviousParticipationId, RandaoMixesId, SlashingsId,
+    SlotStateId, StateRootsId, ValidatorPqRegistrationsId, ValidatorsId,
     decompose::common::{b256, u32_le, u64_le},
     gloas::{
         BUILDER_PENDING_PAYMENTS_LEN, BuilderPendingPayment, EXECUTION_PAYLOAD_AVAILABILITY_BYTES,
@@ -112,8 +111,6 @@ pub struct StateId {
     /// Both empty until the Heze fork.
     pub validator_pq_registrations_idx: ValidatorPqRegistrationsId,
     pub builder_pq_registrations_idx: BuilderPqRegistrationsId,
-    /// Empty until the PQ fork.
-    pub preregistrations_idx: PreregistrationsId,
 }
 
 // size: ~5.5 KB of plain data — the vote list lives in its own tier

@@ -103,8 +103,6 @@ impl IzarUpgrade {
         pending.consolidations.append(&mut self.consolidations);
         pending.builder_withdrawals.append(&mut self.additional_withdrawals);
         view.slot.state_mut().builder_pending_payments = self.payments;
-        view.preregistrations.validators().retain(|_| false);
-        view.preregistrations.builders().retain(|_| false);
     }
 
     fn compute(cfg: &SpecConfig, view: &StateWriterView, epoch: &EpochView) -> Self {

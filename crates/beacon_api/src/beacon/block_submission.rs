@@ -259,7 +259,7 @@ pub(crate) mod tests {
         ssz_view::{
             BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_FIXED, COMMITTEE_BITS_SIZE,
             EXECUTION_PAYLOAD_HEADER_FIXED, MAX_ATTESTATION_SIGNATURES_PER_BLOCK, SIGNED_PQ_FIXED,
-            VRF_NODE_SIZE, VRF_TREE_DEPTH, XMSS_PUBKEY_SIZE,
+            VRF_NODE_SIZE, VRF_TREE_DEPTH,
         },
         test_util::{SynthBid, SynthBlock},
     };
@@ -350,11 +350,6 @@ pub(crate) mod tests {
             "source_address": format!("0x{}", "44".repeat(20)),
             "builder_pubkey": format!("0x{}", "55".repeat(48)),
             "pq_data": format!("0x{}", "66".repeat(40)),
-        }]);
-        body["parent_execution_requests"]["validator_preregistrations"] = serde_json::json!([{
-            "pubkey": format!("0x{}", "ab".repeat(XMSS_PUBKEY_SIZE)),
-            "withdrawal_credentials": format!("0x{}", "55".repeat(32)),
-            "vrf_root": format!("0x{}", "ef".repeat(VRF_NODE_SIZE)),
         }]);
         let mut ssz = pq_json::block(signed.to_string().as_bytes()).unwrap();
         GossipTopic::BeaconBlock.check_pq_signed_message(&ssz).unwrap();

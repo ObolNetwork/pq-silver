@@ -15,18 +15,18 @@ use silver_common::{
         AttestationPqView, AttestationView, AttesterSlashingPqView, BEACON_BLOCK_FIXED,
         BEACON_BLOCK_HEADER_SIZE, BYTES_PER_BLOB, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF,
         BeaconBlockBodyPqView, BeaconBlockHeaderView, BuilderDepositRequestView,
-        BuilderExitRequestView, BuilderPqRegistrationRequestView,
-        BuilderPreregistrationRequestView, ConsolidationRequestView, DepositRequestView,
-        EXECUTION_PAYLOAD_ENVELOPE_MIN, ExecutionPayloadBidView, ExecutionPayloadEnvelopeView,
-        ExecutionPayloadView, IndexedAttestationPqView, IndexedAttestationView,
-        PAYLOAD_ATTESTATION_DATA_SIZE, PROPOSER_SLASHING_PQ_SIZE, PayloadAttestationDataView,
-        ProposerPreferencesView, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE,
-        SYNC_COMMITTEE_CONTRIBUTION_SIZE, SetSweepThresholdRequestView, SignedBeaconBlockPqView,
-        SignedExecutionPayloadBidPqView, SignedExecutionPayloadEnvelopePqView,
-        SignedProposerPreferencesPqView, SingleAttestationPqView, SyncCommitteeContributionView,
-        VRF_NODE_SIZE, ValidatorPqRegistrationRequestView, ValidatorPreregistrationRequestView,
-        VoluntaryExitRequestView, WITHDRAWAL_SIZE, WithdrawalRequestView, WithdrawalView,
-        XMSS_SIGNATURE_SIZE, XMSSSignature, variable_list_items,
+        BuilderExitRequestView, BuilderPqRegistrationRequestView, ConsolidationRequestView,
+        DepositRequestView, EXECUTION_PAYLOAD_ENVELOPE_MIN, ExecutionPayloadBidView,
+        ExecutionPayloadEnvelopeView, ExecutionPayloadView, IndexedAttestationPqView,
+        IndexedAttestationView, PAYLOAD_ATTESTATION_DATA_SIZE, PROPOSER_SLASHING_PQ_SIZE,
+        PayloadAttestationDataView, ProposerPreferencesView, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
+        SINGLE_ATT_PQ_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE, SetSweepThresholdRequestView,
+        SignedBeaconBlockPqView, SignedExecutionPayloadBidPqView,
+        SignedExecutionPayloadEnvelopePqView, SignedProposerPreferencesPqView,
+        SingleAttestationPqView, SyncCommitteeContributionView, VRF_NODE_SIZE,
+        ValidatorPqRegistrationRequestView, VoluntaryExitRequestView, WITHDRAWAL_SIZE,
+        WithdrawalRequestView, WithdrawalView, XMSS_SIGNATURE_SIZE, XMSSSignature,
+        variable_list_items,
     },
 };
 
@@ -1048,8 +1048,6 @@ impl Json<'_> {
             builder_exits,
             validator_registrations,
             builder_registrations,
-            validator_preregistrations,
-            builder_preregistrations,
             voluntary_exits,
             sweep_thresholds,
         ] = ExecutionRequestsPqView::sections(ssz);
@@ -1121,23 +1119,6 @@ impl Json<'_> {
                 BuilderPqRegistrationRequestView::builder_pubkey(request),
             );
             json.field_hex("pq_data", BuilderPqRegistrationRequestView::pq_data(request));
-        });
-        self.key("validator_preregistrations");
-        self.objects(validator_preregistrations, |json, request| {
-            json.field_hex("pubkey", ValidatorPreregistrationRequestView::pubkey(request));
-            json.field_hex(
-                "withdrawal_credentials",
-                ValidatorPreregistrationRequestView::withdrawal_credentials(request),
-            );
-            json.field_hex("vrf_root", ValidatorPreregistrationRequestView::vrf_root(request));
-        });
-        self.key("builder_preregistrations");
-        self.objects(builder_preregistrations, |json, request| {
-            json.field_hex("pubkey", BuilderPreregistrationRequestView::pubkey(request));
-            json.field_hex(
-                "withdrawal_credentials",
-                BuilderPreregistrationRequestView::withdrawal_credentials(request),
-            );
         });
         self.key("voluntary_exits");
         self.objects(voluntary_exits, |json, request| {
@@ -1775,7 +1756,7 @@ mod tests {
         assert_eq!(payload["slot_number"], "9");
         assert_eq!(payload["base_fee_per_gas"], "0");
         assert_eq!(keys(payload).len(), 19);
-        assert_eq!(keys(&envelope["execution_requests"]).len(), 11);
+        assert_eq!(keys(&envelope["execution_requests"]).len(), 9);
         assert_eq!(envelope["beacon_block_root"], format!("0x{}", "03".repeat(32)));
         assert_eq!(data["kzg_proofs"].as_array().unwrap().len(), 128);
         assert_eq!(data["blobs"][0], format!("0x{}", "55".repeat(BYTES_PER_BLOB)));
