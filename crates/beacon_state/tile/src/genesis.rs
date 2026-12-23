@@ -2,7 +2,7 @@
 use std::io;
 
 use silver_beacon_state_data::{
-    B256, BeaconState, ForkWriter, PTC_SIZE_PQ, SLOTS_PER_EPOCH, SlotState, SpecConfig,
+    B256, BeaconState, ForkWriter, PTC_SIZE_IZAR, SLOTS_PER_EPOCH, SlotState, SpecConfig,
     hash_tree_root_block_header, pq_variant::StateTail,
 };
 use silver_common::{
@@ -51,12 +51,12 @@ pub fn validate_pq_genesis(state: &mut BeaconState, spec: &SpecConfig) -> io::Re
     // initialize_ptc_window starts with a full zero previous epoch.
     let expected = stf::build_ptc_window(&fork.view, Some(epoch.pq_tail()));
     let supplied = epoch.ptc_window();
-    if supplied.committee_size() != PTC_SIZE_PQ ||
+    if supplied.committee_size() != PTC_SIZE_IZAR ||
         supplied
             .committees()
             .iter()
             .zip(expected.iter())
-            .any(|(a, b)| a[..PTC_SIZE_PQ] != b[..PTC_SIZE_PQ])
+            .any(|(a, b)| a[..PTC_SIZE_IZAR] != b[..PTC_SIZE_IZAR])
     {
         return Err(io::Error::other("PQ genesis PTC window mismatch"));
     }

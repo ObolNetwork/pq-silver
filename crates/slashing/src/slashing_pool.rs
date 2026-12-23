@@ -8,7 +8,7 @@ use silver_common::{BeaconStateEvent, PoolChange, TCacheProducer, TCacheRead, TP
 use silver_log::warn;
 use silver_ssz::ssz_view::{
     AttesterSlashingPqView, AttesterSlashingView, BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView,
-    IndexedAttestationPqView, MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_ATTESTER_SLASHINGS_PQ,
+    IndexedAttestationPqView, MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_ATTESTER_SLASHINGS_IZAR,
     MAX_PROPOSER_SLASHINGS, PROPOSER_SLASHING_PQ_SIZE, PROPOSER_SLASHING_SIZE,
 };
 
@@ -18,11 +18,11 @@ const PROPOSER_SLASHINGS_CAPACITY: usize = 128;
 // Attester proofs can occupy about 2.5 MiB each, including offender indices.
 const ATTESTER_SLASHINGS_CAPACITY: usize = 16;
 // Two blocks of singleton proofs, or at most 36 MiB of mainnet PQ proofs.
-const PQ_ATTESTER_SLASHINGS_CAPACITY: usize = 2 * MAX_ATTESTER_SLASHINGS_PQ;
+const PQ_ATTESTER_SLASHINGS_CAPACITY: usize = 2 * MAX_ATTESTER_SLASHINGS_IZAR;
 
 const _: () = assert!(MAX_ATTESTER_SLASHINGS_ELECTRA == 1);
 // Even one proof per selected signer fits both presets.
-const _: () = assert!(MAX_SHARED <= MAX_ATTESTER_SLASHINGS_PQ);
+const _: () = assert!(MAX_SHARED <= MAX_ATTESTER_SLASHINGS_IZAR);
 
 /// Accepts proofs already verified on `head`; does not verify signatures or
 /// slashing conditions. Ranks proofs by the effective balance they can slash.

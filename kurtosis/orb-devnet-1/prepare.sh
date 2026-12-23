@@ -21,7 +21,8 @@ sed -i 's/, host_ip=PUBLIC_HOST_IP//g' ethereum-package/src/shared_utils/shared_
 
 # Keep the package on its BLS wallet path. Only Izar schedules the transition.
 cd ethereum-genesis-generator
-sed -i '/^PQ_FORK_/d' config-example/cl/config.yaml
+sed -i -e '/^PQ_FORK_/d' -e 's/^ATTESTATION_SUBNET_COUNT_PQ:/ATTESTATION_SUBNET_COUNT_IZAR:/' \
+    -e 's/^SUBNETS_PER_NODE_PQ:/SUBNETS_PER_NODE_IZAR:/' config-example/cl/config.yaml
 sed '2i ENV GOTOOLCHAIN=auto' Dockerfile | docker build -f - \
     --build-arg ETH_BEACON_GENESIS_VERSION=5d4b510316cf72059f3db02b74b133c6be985a7a \
     -t ethereum-genesis-generator:orb-devnet-1 . >&2

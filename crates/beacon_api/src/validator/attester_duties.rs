@@ -112,7 +112,7 @@ mod tests {
         BeaconBlockHeader, BeaconState, BeaconStateOwner, EpochState, EpochStateFinalized,
         FinalizedValidators, Fork, HashFormat, PROPOSER_LOOKAHEAD_SIZE, SlotState,
         SlotStateFinalized, SlotStateGroup, SpecConfig, StateId, ValSeed, ValidatorsGroup,
-        committee_range, committees_per_slot, pq::PQ_FORK_VERSION, pq_variant::AttestingSet,
+        committee_range, committees_per_slot, pq::IZAR_FORK_VERSION, pq_variant::AttestingSet,
     };
     use silver_common::{
         SyncUpdate,
@@ -191,8 +191,8 @@ mod tests {
         };
         let epoch = EpochStateFinalized::from_state(EpochState {
             fork: Fork {
-                previous_version: PQ_FORK_VERSION,
-                current_version: PQ_FORK_VERSION,
+                previous_version: IZAR_FORK_VERSION,
+                current_version: IZAR_FORK_VERSION,
                 epoch: fork_epoch,
             },
             proposer_lookahead: [3; PROPOSER_LOOKAHEAD_SIZE],

@@ -3,7 +3,7 @@ use silver_ssz::ssz_view::{
     VRF_NODE_SIZE, VRFNode, VRFProof, XMSS_DEPOSIT_PREFIX, XMSS_DEPOSIT_PREFIX_LEN, XMSSPubkey,
 };
 
-pub use crate::pq_variant::{MIN_ATTESTATION_INCLUSION_DELAY_PQ, PQ_FORK_VERSION};
+pub use crate::pq_variant::{IZAR_FORK_VERSION, MIN_ATTESTATION_INCLUSION_DELAY_PQ};
 use crate::{
     BeaconState, BuildersGroup, EpochState, EpochStateFinalized, FinalizedBuilders,
     FinalizedValidators, Fork, HashFormat, Slot, ValidatorsGroup,
@@ -119,12 +119,12 @@ impl BeaconState {
     #[doc(hidden)]
     pub fn empty_pq_test(slot: Slot) -> Self {
         let epoch = EpochStateFinalized::from_state(EpochState {
-            fork: Fork { current_version: PQ_FORK_VERSION, ..Default::default() },
+            fork: Fork { current_version: IZAR_FORK_VERSION, ..Default::default() },
             ..Default::default()
         });
         let mut state = Self::for_test(epoch, &[], slot);
         state.immutable.pq_fork_epoch = 0;
-        state.immutable.pq_fork_version = PQ_FORK_VERSION;
+        state.immutable.pq_fork_version = IZAR_FORK_VERSION;
         state.validators = ValidatorsGroup::new(
             FinalizedValidators::try_new_xmss(&[]).unwrap(),
             HashFormat::Progressive,

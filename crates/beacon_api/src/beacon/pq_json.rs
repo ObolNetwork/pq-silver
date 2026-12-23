@@ -15,8 +15,8 @@ use silver_common::{
         ATTESTATION_DATA_SIZE, ATTESTATION_PQ_FIXED, BEACON_BLOCK_FIXED, BYTES_PER_BLOB,
         BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF, COMMITTEE_BITS_SIZE,
         EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_FIXED_GLOAS,
-        INDEXED_ATTESTATION_PQ_FIXED, MAX_ATTESTATION_SIGNATURES_PER_BLOCK, MAX_ATTESTATIONS_PQ,
-        MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK, MAX_ATTESTER_SLASHINGS_PQ,
+        INDEXED_ATTESTATION_PQ_FIXED, MAX_ATTESTATION_SIGNATURES_PER_BLOCK, MAX_ATTESTATIONS_IZAR,
+        MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK, MAX_ATTESTER_SLASHINGS_IZAR,
         MAX_ATTESTING_INDICES_PQ, MAX_BLOB_COMMITMENTS_PER_BLOCK, MAX_EXTRA_DATA_BYTES,
         MAX_PAYLOAD_SIZE, MAX_PROPOSER_SLASHINGS, MAX_TRANSACTIONS_PER_PAYLOAD, NUMBER_OF_COLUMNS,
         SIGNED_PQ_FIXED, VRF_NODE_SIZE, VRF_PROOF_SIZE, VRF_TREE_DEPTH, XMSS_PUBKEY_SIZE,
@@ -185,9 +185,9 @@ struct Body {
     graffiti: Bytes<32>,
     #[serde(deserialize_with = "list::<MAX_PROPOSER_SLASHINGS, _, _>")]
     proposer_slashings: Vec<SubmittedProposerSlashing>,
-    #[serde(deserialize_with = "list::<MAX_ATTESTER_SLASHINGS_PQ, _, _>")]
+    #[serde(deserialize_with = "list::<MAX_ATTESTER_SLASHINGS_IZAR, _, _>")]
     attester_slashings: Vec<AttesterSlashing>,
-    #[serde(deserialize_with = "list::<MAX_ATTESTATIONS_PQ, _, _>")]
+    #[serde(deserialize_with = "list::<MAX_ATTESTATIONS_IZAR, _, _>")]
     attestations: Vec<Attestation>,
     signed_execution_payload_bid: Signed<Bid>,
     parent_execution_requests: ExecutionRequests,

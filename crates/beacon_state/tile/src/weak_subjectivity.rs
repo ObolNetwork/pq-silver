@@ -125,7 +125,7 @@ fn ws_period_gloas_impl(cfg: &SpecConfig, total_active_balance: u64, core: Optio
 mod tests {
     use silver_beacon_state_data::{
         BeaconState, EpochStateFinalized, SpecConfig, ValSeed,
-        pq_variant::{AttestingSet, PQ_FORK_VERSION},
+        pq_variant::{AttestingSet, IZAR_FORK_VERSION},
     };
 
     use super::*;
@@ -173,7 +173,7 @@ mod tests {
             BeaconState::for_test(EpochStateFinalized::default(), &seeds, SLOTS_PER_EPOCH);
         let mut fork = state.fresh_fork_writer();
         let mut epoch = fork.epoch.roll_inheriting(None);
-        epoch.state_mut().fork.current_version = PQ_FORK_VERSION;
+        epoch.state_mut().fork.current_version = IZAR_FORK_VERSION;
         epoch.pq_tail_mut().set(AttestingSet {
             epoch: 1,
             core: (0..32).collect(),

@@ -1,5 +1,5 @@
 use silver_beacon_state_data::{
-    Epoch, EpochView, EpochWriteView, MIN_SEED_LOOKAHEAD, PTC_SIZE, PTC_SIZE_PQ, RandaoMixesView,
+    Epoch, EpochView, EpochWriteView, MIN_SEED_LOOKAHEAD, PTC_SIZE, PTC_SIZE_IZAR, RandaoMixesView,
     SLOTS_PER_EPOCH, StateWriterView, ValidatorsView, bls::DOMAIN_PTC_ATTESTER,
     gloas::PtcCommittee, pq::KeyScheme,
 };
@@ -58,7 +58,7 @@ pub(crate) fn compute_ptc(
         return committee;
     }
 
-    let width = if validators.scheme() == KeyScheme::Xmss { PTC_SIZE_PQ } else { PTC_SIZE };
+    let width = if validators.scheme() == KeyScheme::Xmss { PTC_SIZE_IZAR } else { PTC_SIZE };
     balance_weighted_select(
         validators,
         &indices,

@@ -1,7 +1,7 @@
 pub mod pq_variant;
 use pq_variant::PqConfig;
 use serde::{Deserialize, Deserializer, Serialize};
-use silver_preset::{PRESET_BASE, SLOTS_PER_EPOCH, pq_variant::MINIMAL_PQ_FORK_VERSION};
+use silver_preset::{PRESET_BASE, SLOTS_PER_EPOCH, pq_variant::MINIMAL_IZAR_FORK_VERSION};
 use silver_ssz::{
     body_offsets::BodyFork,
     merkle::{B256, sha256},
@@ -1005,7 +1005,7 @@ impl SpecConfig {
             gloas_fork_epoch: unscheduled(),
             heze_fork_version: fork_version(0x08),
             heze_fork_epoch: unscheduled(),
-            pq_fork_version: MINIMAL_PQ_FORK_VERSION,
+            pq_fork_version: MINIMAL_IZAR_FORK_VERSION,
             pq_fork_epoch: unscheduled(),
             blob_schedule: Vec::new(),
             deposit_chain_id: 5,

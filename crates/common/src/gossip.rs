@@ -178,11 +178,11 @@ impl GossipTopic {
 }
 
 pub const ATTESTATION_SUBNETS: usize = 64;
-pub use silver_preset::pq_variant::ATTESTATION_SUBNETS_PQ;
+pub use silver_preset::pq_variant::ATTESTATION_SUBNET_COUNT_IZAR;
 
 pub const fn attestation_subnet_count(format: ForkName) -> usize {
     match format {
-        ForkName::Pq => ATTESTATION_SUBNETS_PQ,
+        ForkName::Pq => ATTESTATION_SUBNET_COUNT_IZAR,
         _ => ATTESTATION_SUBNETS,
     }
 }

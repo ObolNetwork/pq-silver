@@ -42,8 +42,8 @@ def check_genesis(network, heze_state=None):
         "GLOAS_FORK_EPOCH": 0,
         "HEZE_FORK_EPOCH": 1,
         "IZAR_FORK_EPOCH": 10,
-        "ATTESTATION_SUBNET_COUNT_PQ": 1,
-        "SUBNETS_PER_NODE_PQ": 1,
+        "ATTESTATION_SUBNET_COUNT_IZAR": 1,
+        "SUBNETS_PER_NODE_IZAR": 1,
         "CORE_SIZE": 7168,
         "ORBIT_SIZE": 1024,
     }.items():

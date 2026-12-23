@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use silver_common::{SLOTS_PER_EPOCH, ssz_view::VRFProof};
-use silver_preset::{PTC_SIZE, pq_variant::PTC_SIZE_PQ};
+use silver_preset::{PTC_SIZE, pq_variant::PTC_SIZE_IZAR};
 
 pub use crate::pq_variant::AttesterDuty;
 use crate::{
@@ -300,7 +300,7 @@ impl DutySchedule {
             let width = if entry.epoch.is_some_and(|epoch| epoch < self.pq_epoch) {
                 PTC_SIZE
             } else {
-                PTC_SIZE_PQ
+                PTC_SIZE_IZAR
             };
             let max = width * SLOTS_PER_EPOCH as usize;
             let dependent_root = duties.for_each(max, |duty| {

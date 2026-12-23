@@ -401,11 +401,11 @@ fn duties_preserve_only_the_heze_prefix_and_exclude_exited_validators() {
     assert!(duties.proposers.iter().all(|i| (1..=SLOTS_PER_EPOCH).contains(i)));
     for (offset, row) in duties.window.iter().enumerate() {
         if offset < SLOTS_PER_EPOCH as usize {
-            assert_eq!(row[..PTC_SIZE_PQ], [99; PTC_SIZE_PQ]);
+            assert_eq!(row[..PTC_SIZE_IZAR], [99; PTC_SIZE_IZAR]);
         } else {
-            assert!(row[..PTC_SIZE_PQ].iter().all(|i| (1..=SLOTS_PER_EPOCH).contains(i)));
+            assert!(row[..PTC_SIZE_IZAR].iter().all(|i| (1..=SLOTS_PER_EPOCH).contains(i)));
         }
-        assert!(row[PTC_SIZE_PQ..].iter().all(|&i| i == 0));
+        assert!(row[PTC_SIZE_IZAR..].iter().all(|&i| i == 0));
     }
 }
 
@@ -472,7 +472,7 @@ fn izar_survives_finalization_and_checkpoint_reload() {
     let mut epoch = fork.epoch.roll_fresh();
     upgrade_to_izar(&cfg, &mut fork.view, &mut epoch);
     fork.epoch_idx = Some(epoch.commit());
-    assert_eq!(fork.epoch_view().ptc_window().committee_size(), PTC_SIZE_PQ);
+    assert_eq!(fork.epoch_view().ptc_window().committee_size(), PTC_SIZE_IZAR);
     assert_eq!(fork.view.validators.exit_epoch(0), CURRENT);
     assert_eq!(fork.view.validators.effective_balance(1), 64 * ETH);
     assert_eq!(fork.view.balances.get(0), 0);

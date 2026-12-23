@@ -2,7 +2,7 @@ use silver_beacon_state_data::{
     Checkpoint, EpochState, EpochStateFinalized, Fork, MAX_ATTESTATION_SIGNATURES_PER_BLOCK,
     MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK, ShufflingId, TIMELY_HEAD_FLAG, TIMELY_TARGET_FLAG,
     ValSeed,
-    pq::{PQ_FORK_VERSION, xmss_pubkey_padded},
+    pq::{IZAR_FORK_VERSION, xmss_pubkey_padded},
     pq_variant::{AttestingSet, test_signing::SecretKey},
     xmss::SignatureCheck,
 };
@@ -41,7 +41,7 @@ fn state(
         .collect();
     let mut state = TestState::new(
         EpochStateFinalized::from_state(EpochState {
-            fork: Fork { current_version: PQ_FORK_VERSION, ..Fork::default() },
+            fork: Fork { current_version: IZAR_FORK_VERSION, ..Fork::default() },
             finalized_checkpoint: Checkpoint { epoch: 1, root: [0; 32] },
             ..Default::default()
         }),
@@ -75,7 +75,7 @@ fn data(slot: Slot, head: u8) -> [u8; ATTESTATION_DATA_SIZE] {
 }
 
 fn signing_root(root: &B256) -> B256 {
-    let domain = bls::compute_domain(bls::DOMAIN_BEACON_ATTESTER, PQ_FORK_VERSION, &[0; 32]);
+    let domain = bls::compute_domain(bls::DOMAIN_BEACON_ATTESTER, IZAR_FORK_VERSION, &[0; 32]);
     bls::compute_signing_root(root, &domain)
 }
 
@@ -310,12 +310,12 @@ fn group_limit_does_not_limit_candidates_before_ranking() {
     let shuffled: Vec<_> = (0..32 * START as u32).collect();
     let state = state(&shuffled, KEY, &[], &[]);
     let mut pool = AttestationPool::new();
-    for index in 0..=MAX_ATTESTATIONS_PQ {
+    for index in 0..=MAX_ATTESTATIONS_IZAR {
         add(&mut pool.pq, &data(START, index as u8), index / 16, index as u32);
     }
-    add(&mut pool.pq, &data(START, MAX_ATTESTATIONS_PQ as u8), 1, 17);
+    add(&mut pool.pq, &data(START, MAX_ATTESTATIONS_IZAR as u8), 1, 17);
     let out = pack(&pool, &state, &shuffled, START + 1, 0);
-    assert_eq!(variable_list_items(&out).count(), MAX_ATTESTATIONS_PQ);
+    assert_eq!(variable_list_items(&out).count(), MAX_ATTESTATIONS_IZAR);
     let first = variable_list_items(&out).next().unwrap();
     assert_eq!(Attestation::signature_count(first), 2);
     assert_eq!(bitvector_word(Attestation::committee_bits(first)), 0b10);

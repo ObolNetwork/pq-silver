@@ -215,10 +215,10 @@ impl BeaconBlockBodyPqView {
         )?;
         OperationKind::AttesterSlashings.check_count(
             variable_list_len(Self::attester_slashings(body)),
-            MAX_ATTESTER_SLASHINGS_PQ,
+            MAX_ATTESTER_SLASHINGS_IZAR,
         )?;
         OperationKind::Attestations
-            .check_count(variable_list_len(Self::attestations(body)), MAX_ATTESTATIONS_PQ)?;
+            .check_count(variable_list_len(Self::attestations(body)), MAX_ATTESTATIONS_IZAR)?;
         let positions = Self::check_signature_counts(body)?;
         ExecutionRequestsPqView::check_counts(Self::parent_execution_requests(body))?;
         Ok(positions)

@@ -2,7 +2,7 @@ use hex::FromHex;
 use silver_beacon_state_data::{
     BeaconState, BodyFork, EpochState, EpochStateFinalized, ExecutionPayloadBid,
     FinalizedValidators, Fork, ForkWriter, HashFormat, ValidatorsGroup,
-    pq::{PQ_FORK_VERSION, xmss_pubkey_padded},
+    pq::{IZAR_FORK_VERSION, xmss_pubkey_padded},
 };
 use silver_ssz::{
     block_body::BeaconBlockBodyPq,
@@ -21,7 +21,11 @@ const PARENT_SLOT: Slot = SLOTS_PER_EPOCH - 1;
 
 fn state(pq_fork_epoch: u64) -> BeaconState {
     let epoch = EpochStateFinalized::from_state(EpochState {
-        fork: Fork { current_version: PQ_FORK_VERSION, epoch: pq_fork_epoch, ..Default::default() },
+        fork: Fork {
+            current_version: IZAR_FORK_VERSION,
+            epoch: pq_fork_epoch,
+            ..Default::default()
+        },
         ..Default::default()
     });
     let mut state = BeaconState::for_test(epoch, &[], PARENT_SLOT + 1);

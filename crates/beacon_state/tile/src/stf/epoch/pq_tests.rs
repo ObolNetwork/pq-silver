@@ -1,6 +1,6 @@
 use silver_beacon_state_data::{
     EpochState, EpochStateFinalized, Fork, ValSeed, Withdrawals,
-    pq_variant::{AttestingSet, PQ_FORK_VERSION},
+    pq_variant::{AttestingSet, IZAR_FORK_VERSION},
 };
 
 use super::*;
@@ -29,7 +29,7 @@ fn state(at: Epoch, balances: &[u64]) -> TestState {
         })
         .collect::<Vec<_>>();
     let epoch = EpochStateFinalized::from_state(EpochState {
-        fork: Fork { current_version: PQ_FORK_VERSION, ..Default::default() },
+        fork: Fork { current_version: IZAR_FORK_VERSION, ..Default::default() },
         finalized_checkpoint: Checkpoint { epoch: at, ..Default::default() },
         ..Default::default()
     });
@@ -114,12 +114,12 @@ fn previous_duties_and_flag_rounding_match_across_sweep_pieces() {
 #[test]
 fn empty_orbit_and_pre_pq_full_participation_use_their_own_weights() {
     let cfg = SpecConfig::reference();
-    for (version, source_and_head) in [(PQ_FORK_VERSION, 15), ([0; 4], 14)] {
+    for (version, source_and_head) in [(IZAR_FORK_VERSION, 15), ([0; 4], 14)] {
         let mut st = state(2, &[32; 2]);
         let (mut view, group, _) = st.view();
         let mut epoch = group.roll_fresh();
         epoch.state_mut().fork.current_version = version;
-        if version == PQ_FORK_VERSION {
+        if version == IZAR_FORK_VERSION {
             epoch.pq_tail_mut().set(set(1, &[1, 0], &[], 0));
         }
         for i in 0..2 {

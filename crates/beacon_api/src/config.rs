@@ -145,8 +145,8 @@ const CONSTANTS: &[(&str, u64)] = &[
     ("TIMELY_HEAD_FLAG_INDEX", 2),
     ("TIMELY_SOURCE_WEIGHT", 14),
     ("TIMELY_TARGET_WEIGHT", 26),
-    ("TIMELY_SOURCE_WEIGHT_PQ", 15),
-    ("TIMELY_HEAD_WEIGHT_PQ", 15),
+    ("TIMELY_SOURCE_WEIGHT_IZAR", 15),
+    ("TIMELY_HEAD_WEIGHT_IZAR", 15),
     ("TIMELY_HEAD_WEIGHT", 14),
     ("SYNC_REWARD_WEIGHT", 2),
     ("PROPOSER_WEIGHT", 8),
@@ -579,24 +579,23 @@ mod tests {
         }
     }
 
-    /// consensus-specs/pq-orbit at eda0e51e.
     #[test]
-    fn pq_keys_match_the_pq_spec_branch() {
+    fn izar_keys_match_v1_7_2() {
         let minimal = silver_preset::PRESET_BASE == "minimal";
         let spec = spec_map(&SpecConfig::mainnet());
-        for retired in [
-            "MAX_COMMITTEES_PER_SLOT_PQ",
-            "MIN_ATTESTATION_INCLUSION_DELAY_PQ",
-            "MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ",
-        ] {
-            assert!(!spec.contains_key(retired), "{retired}");
+        for name in spec.keys() {
+            assert!(!name.ends_with("_PQ") && !name.starts_with("PQ_FORK_"), "{name}");
         }
         for (name, value) in [
             ("CORE_SIZE", "7168"),
             ("ORBIT_SIZE", "1024"),
-            ("ATTESTATION_SUBNET_COUNT_PQ", "1"),
-            ("SUBNETS_PER_NODE_PQ", "1"),
-            ("PTC_SIZE_PQ", if minimal { "8" } else { "32" }),
+            ("ATTESTATION_SUBNET_COUNT_IZAR", "1"),
+            ("SUBNETS_PER_NODE_IZAR", "1"),
+            ("MAX_ATTESTATIONS_IZAR", "16"),
+            ("MAX_ATTESTER_SLASHINGS_IZAR", if minimal { "32" } else { "64" }),
+            ("TIMELY_SOURCE_WEIGHT_IZAR", "15"),
+            ("TIMELY_HEAD_WEIGHT_IZAR", "15"),
+            ("PTC_SIZE_IZAR", if minimal { "8" } else { "32" }),
             ("DOMAIN_ORBIT", "0x12000000"),
             ("MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK", if minimal { "16" } else { "128" }),
             ("MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK", if minimal { "64" } else { "128" }),

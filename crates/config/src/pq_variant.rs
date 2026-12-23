@@ -1,5 +1,5 @@
 use silver_common::Error;
-use silver_preset::pq_variant::{ATTESTATION_SUBNETS_PQ, ATTESTING_SET_LIMIT};
+use silver_preset::pq_variant::{ATTESTATION_SUBNET_COUNT_IZAR, ATTESTING_SET_LIMIT};
 
 use crate::ChainConfig;
 
@@ -14,9 +14,9 @@ impl ChainConfig {
                 self.spec.network_name(),
             )));
         }
-        if pq.subnet_count != ATTESTATION_SUBNETS_PQ as u64 || pq.subnets_per_node != 1 {
+        if pq.subnet_count != ATTESTATION_SUBNET_COUNT_IZAR as u64 || pq.subnets_per_node != 1 {
             return Err(Error::ConfigError(format!(
-                "{} requires ATTESTATION_SUBNET_COUNT_PQ and SUBNETS_PER_NODE_PQ to be 1",
+                "{} requires ATTESTATION_SUBNET_COUNT_IZAR and SUBNETS_PER_NODE_IZAR to be 1",
                 self.spec.network_name(),
             )));
         }

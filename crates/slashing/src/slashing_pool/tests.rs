@@ -474,7 +474,7 @@ fn pre_upgrade_proposer_proofs_do_not_enter_a_pq_block() {
         chain.with_fork(Fork { previous_version: [1; 4], current_version: [2; 4], epoch: 0 });
     let after = chain.with_fork(Fork {
         previous_version: [2; 4],
-        current_version: silver_beacon_state_data::pq::PQ_FORK_VERSION,
+        current_version: silver_beacon_state_data::pq::IZAR_FORK_VERSION,
         epoch: EPOCH,
     });
     let mut pool = SlashingPool::default();
@@ -514,7 +514,7 @@ fn pq_chain(eth: &[u64]) -> Chain {
     let mut chain = Chain::new(eth);
     chain.base = chain.with_fork(Fork {
         previous_version: [1; 4],
-        current_version: silver_beacon_state_data::pq::PQ_FORK_VERSION,
+        current_version: silver_beacon_state_data::pq::IZAR_FORK_VERSION,
         epoch: 0,
     });
     chain
@@ -591,7 +591,7 @@ fn pq_selection_fills_signature_budget_with_highest_balances_and_packs_remainder
     assert!(chosen.offenders().iter().copied().eq((1..=MAX_SHARED).rev()));
     assert!(AttesterSlashingPqView::check_list(chosen.attester_slashings()));
     let items: Vec<_> = variable_list_items(chosen.attester_slashings()).collect();
-    assert_eq!(items.len(), MAX_ATTESTER_SLASHINGS_PQ);
+    assert_eq!(items.len(), MAX_ATTESTER_SLASHINGS_IZAR);
     for (item, vi) in items.iter().zip(1..=count) {
         assert_eq!(*item, pq_proof(&[vi], &[vi]));
     }

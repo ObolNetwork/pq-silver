@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
-use silver_preset::pq_variant::{ATTESTATION_SUBNETS_PQ, PQ_FORK_VERSION};
+use silver_preset::pq_variant::{ATTESTATION_SUBNET_COUNT_IZAR, IZAR_FORK_VERSION};
 
 pub(crate) const fn fork_version() -> [u8; 4] {
-    PQ_FORK_VERSION
+    IZAR_FORK_VERSION
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -11,9 +11,9 @@ pub struct PqConfig {
     pub core_size: u64,
     pub orbit_size: u64,
     pub unregistered_validator_withdrawability_delay: u64,
-    #[serde(rename = "ATTESTATION_SUBNET_COUNT_PQ")]
+    #[serde(rename = "ATTESTATION_SUBNET_COUNT_IZAR")]
     pub subnet_count: u64,
-    #[serde(rename = "SUBNETS_PER_NODE_PQ")]
+    #[serde(rename = "SUBNETS_PER_NODE_IZAR")]
     pub subnets_per_node: u64,
 }
 
@@ -23,7 +23,7 @@ impl Default for PqConfig {
             core_size: 7168,
             orbit_size: 1024,
             unregistered_validator_withdrawability_delay: 16_384,
-            subnet_count: ATTESTATION_SUBNETS_PQ as u64,
+            subnet_count: ATTESTATION_SUBNET_COUNT_IZAR as u64,
             subnets_per_node: 1,
         }
     }
@@ -41,14 +41,16 @@ mod tests {
         let custom: SpecConfig = toml::from_str(
             r#"CORE_SIZE = 52
                ORBIT_SIZE = 12
+               ATTESTATION_SUBNET_COUNT_IZAR = 7
+               SUBNETS_PER_NODE_IZAR = 3
                IZAR_FORK_VERSION = "0x90000069"
                IZAR_FORK_EPOCH = 0"#,
         )
         .unwrap();
         assert_eq!((custom.pq.core_size, custom.pq.orbit_size), (52, 12));
         assert_eq!(custom.pq_fork_version, [0x90, 0, 0, 0x69]);
-        assert_eq!(custom.pq.subnet_count, 1);
-        assert_eq!(custom.pq.subnets_per_node, 1);
+        assert_eq!(custom.pq.subnet_count, 7);
+        assert_eq!(custom.pq.subnets_per_node, 3);
         assert_eq!(custom.pq.unregistered_validator_withdrawability_delay, 16384);
     }
 }

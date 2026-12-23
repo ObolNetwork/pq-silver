@@ -6,9 +6,9 @@ use silver_beacon_state_data::{
     self as common, BLSPubkey, Checkpoint, EPOCHS_PER_SLASHINGS_VECTOR, Epoch, EpochBalances,
     EpochView, EpochWriteView, Eth1WriteView, HistoricalSummary, LongtailWriteView,
     MAX_EFFECTIVE_BALANCE_IZAR, MIN_SEED_LOOKAHEAD, PARTICIPATION_FLAGS, PARTICIPATION_WEIGHTS,
-    PARTICIPATION_WEIGHTS_PQ, PROPOSER_LOOKAHEAD_SIZE, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT,
-    SYNC_COMMITTEE_SIZE, SlotStateWriteView, SpecConfig, StateWriterView, SyncCommittees,
-    TIMELY_TARGET_FLAG, ValidatorsView, bls,
+    PARTICIPATION_WEIGHTS_IZAR, PROPOSER_LOOKAHEAD_SIZE, SLOTS_PER_EPOCH,
+    SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE, SlotStateWriteView, SpecConfig,
+    StateWriterView, SyncCommittees, TIMELY_TARGET_FLAG, ValidatorsView, bls,
     pq::{KeyScheme, deposit_vrf_root},
 };
 use silver_preset::EPOCHS_PER_ETH1_VOTING_PERIOD;
@@ -507,7 +507,7 @@ fn for_each_reward_delta(
         PreviousAttesters::AllActive => {
             (PARTICIPATION_WEIGHTS, total_stake / EFFECTIVE_BALANCE_INCREMENT)
         }
-        PreviousAttesters::Pq { .. } => (PARTICIPATION_WEIGHTS_PQ, flag_increments.total.max(1)),
+        PreviousAttesters::Pq { .. } => (PARTICIPATION_WEIGHTS_IZAR, flag_increments.total.max(1)),
     };
 
     let validators = view.validators.reader();

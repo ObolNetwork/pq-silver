@@ -6,7 +6,7 @@ use super::common::{
 };
 use crate::{
     BeaconState, EpochStateFinalized, FinalizedBuilders, PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE,
-    PTC_SIZE_PQ, PqRegistrationsGroup, SlotStateFinalized, SpecConfig,
+    PTC_SIZE_IZAR, PqRegistrationsGroup, SlotStateFinalized, SpecConfig,
     gloas::{
         BUILDER_PENDING_PAYMENT_SSZ, BUILDER_PENDING_PAYMENTS_LEN,
         EXECUTION_PAYLOAD_AVAILABILITY_BYTES, PTC_WINDOW_LEN,
@@ -45,7 +45,7 @@ pub(crate) const G_PTC_WINDOW: usize = G_PAYLOAD_EXPECTED_WITHDRAWALS_OFF + OFFS
 pub(crate) const GLOAS_FIXED_PART: usize =
     G_PTC_WINDOW + PTC_WINDOW_LEN * PTC_SIZE * size_of::<u64>();
 
-const PQ_PTC_END: usize = G_PTC_WINDOW + PTC_WINDOW_LEN * PTC_SIZE_PQ * size_of::<u64>();
+const PQ_PTC_END: usize = G_PTC_WINDOW + PTC_WINDOW_LEN * PTC_SIZE_IZAR * size_of::<u64>();
 
 pub(crate) const fn fixed_part_len(layout: StateLayout) -> usize {
     match layout {

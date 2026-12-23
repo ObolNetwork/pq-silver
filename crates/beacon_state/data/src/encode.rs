@@ -823,7 +823,7 @@ mod tests {
         if version == cfg.pq_fork_version {
             epoch.pq_tail.set(crate::pq_variant::AttestingSet { epoch: 1, ..Default::default() });
             epoch.ptc_window =
-                crate::PtcWindow::new(crate::gloas::zeroed_ptc_window(), crate::PTC_SIZE_PQ);
+                crate::PtcWindow::new(crate::gloas::zeroed_ptc_window(), crate::PTC_SIZE_IZAR);
         }
         bs.epoch = EpochGroup::new(epoch);
         bs

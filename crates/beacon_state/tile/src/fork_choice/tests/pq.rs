@@ -1,4 +1,4 @@
-use silver_beacon_state_data::{EFFECTIVE_BALANCE_INCREMENT as ETH, PTC_SIZE_PQ};
+use silver_beacon_state_data::{EFFECTIVE_BALANCE_INCREMENT as ETH, PTC_SIZE_IZAR};
 
 use super::*;
 use crate::stf::EpochShuffling;
@@ -223,19 +223,19 @@ fn pq_verified_payload_only_needs_a_margin_against_an_empty_child() {
 
 #[test]
 fn payload_needs_majority_and_strict_margin_on_both_axes() {
-    let half = PTC_SIZE_PQ / 2;
-    let boost = PTC_SIZE_PQ * 40 / 100;
+    let half = PTC_SIZE_IZAR / 2;
+    let boost = PTC_SIZE_IZAR * 40 / 100;
     for negative in [(true, false), (false, true)] {
         for (yes, no, extend) in [
             (half, 0, false),
             (half + 1, half - 1, false),
             (half + 1, half + 1 - boost, false),
             (half + 1, half - boost, true),
-            (PTC_SIZE_PQ, 0, true),
+            (PTC_SIZE_IZAR, 0, true),
         ] {
             let fc = boosted_child(0, 1, yes, no, negative);
-            assert_eq!(fc.ptc_timeliness_votes(&root(2)).len(), PTC_SIZE_PQ);
-            assert_eq!(fc.ptc_data_availability_votes(&root(2)).len(), PTC_SIZE_PQ);
+            assert_eq!(fc.ptc_timeliness_votes(&root(2)).len(), PTC_SIZE_IZAR);
+            assert_eq!(fc.ptc_data_availability_votes(&root(2)).len(), PTC_SIZE_IZAR);
             assert_eq!(
                 fc.find_head(),
                 if extend { root(2) } else { root(3) },
@@ -248,12 +248,12 @@ fn payload_needs_majority_and_strict_margin_on_both_axes() {
 #[test]
 fn payload_margin_uses_the_original_committee_at_upgrade() {
     let yes = PTC_SIZE / 2 + 1;
-    let no = yes - PTC_SIZE_PQ * 40 / 100 - 1;
+    let no = yes - PTC_SIZE_IZAR * 40 / 100 - 1;
     let pre = boosted_child(1, 1, yes, no, (false, false));
     assert_eq!(pre.find_head(), root(2), "before PQ a majority suffices");
     let at_fork = boosted_child(1, SLOTS_PER_EPOCH - 1, yes, no, (false, false));
     assert_eq!(at_fork.ptc_timeliness_votes(&root(2)).len(), PTC_SIZE);
-    assert_eq!(at_fork.ptc_timeliness_votes(&root(3)).len(), PTC_SIZE_PQ);
+    assert_eq!(at_fork.ptc_timeliness_votes(&root(3)).len(), PTC_SIZE_IZAR);
     assert_eq!(at_fork.find_head(), root(3));
 }
 
@@ -263,18 +263,18 @@ fn pq_ptc_masks_are_bounded_and_missing_votes_are_neutral() {
     let j = fc.justified_checkpoint;
     fc.on_block(gloas_block(1, root(2), root(1), j, j, PayloadStatus::Full, true));
     let idx = fc.find_node_idx(&root(2)).unwrap();
-    fc.record_ptc_vote(&root(2), PTC_SIZE_PQ, true, true);
+    fc.record_ptc_vote(&root(2), PTC_SIZE_IZAR, true, true);
     assert_eq!(fc.node(idx).ptc.present_count(), 0);
     let mut positions = [0; PTC_MASK_WORDS];
-    positions[0] = (1 << (PTC_SIZE_PQ / 2)) - 1;
+    positions[0] = (1 << (PTC_SIZE_IZAR / 2)) - 1;
     fc.record_ptc_votes(&root(2), &positions, false, true);
     assert!(fc.should_build_on_full(idx, 2));
-    fc.record_ptc_vote(&root(2), PTC_SIZE_PQ / 2, false, true);
+    fc.record_ptc_vote(&root(2), PTC_SIZE_IZAR / 2, false, true);
     assert!(!fc.should_build_on_full(idx, 2));
     fc.record_ptc_votes(&root(2), &[u64::MAX; PTC_MASK_WORDS], true, false);
-    assert_eq!(fc.node(idx).ptc.present_count(), PTC_SIZE_PQ);
+    assert_eq!(fc.node(idx).ptc.present_count(), PTC_SIZE_IZAR);
     assert_eq!(fc.node(idx).ptc.untimely_count(), 0);
-    assert_eq!(fc.node(idx).ptc.unavailable_count(), PTC_SIZE_PQ);
+    assert_eq!(fc.node(idx).ptc.unavailable_count(), PTC_SIZE_IZAR);
     assert!(!fc.should_build_on_full(idx, 2));
     assert!(fc.should_build_on_full(idx, 3));
 }

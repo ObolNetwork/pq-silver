@@ -1,7 +1,7 @@
 use flux_profiler::timed;
 use silver_beacon_state_data::{B256, PTC_SIZE, SLOTS_PER_EPOCH, Slot};
 use silver_log::{info, warn};
-use silver_preset::pq_variant::PTC_SIZE_PQ;
+use silver_preset::pq_variant::PTC_SIZE_IZAR;
 
 use super::{ExecutionStatus, ForkChoice, NULL, PTC_MASK_WORDS, PayloadStatus};
 
@@ -9,8 +9,8 @@ impl ForkChoice {
     /// The last pre-PQ payload still has its original committee when the
     /// first PQ proposer decides whether to extend it.
     pub(super) fn ptc_size(&self, block_slot: Slot) -> usize {
-        const _: () = assert!(PTC_SIZE_PQ <= PTC_SIZE);
-        if block_slot / SLOTS_PER_EPOCH >= self.pq_fork_epoch { PTC_SIZE_PQ } else { PTC_SIZE }
+        const _: () = assert!(PTC_SIZE_IZAR <= PTC_SIZE);
+        if block_slot / SLOTS_PER_EPOCH >= self.pq_fork_epoch { PTC_SIZE_IZAR } else { PTC_SIZE }
     }
 
     #[timed]

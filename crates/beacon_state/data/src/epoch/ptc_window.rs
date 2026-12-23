@@ -118,22 +118,22 @@ mod tests {
 
     #[test]
     fn pq_hash_and_rotation_use_only_the_active_prefix() {
-        use crate::PTC_SIZE_PQ;
+        use crate::PTC_SIZE_IZAR;
         let mut rows = zeroed_ptc_window();
-        rows[SPE][PTC_SIZE_PQ - 1] = 42;
-        rows[SPE][PTC_SIZE_PQ] = 99;
-        let mut window = PtcWindow::new(rows, PTC_SIZE_PQ);
-        let mut expected = vec![hash_uint64_vector(&[0; PTC_SIZE_PQ]); PTC_WINDOW_LEN];
-        let mut committee = [0u64; PTC_SIZE_PQ];
-        committee[PTC_SIZE_PQ - 1] = 42;
+        rows[SPE][PTC_SIZE_IZAR - 1] = 42;
+        rows[SPE][PTC_SIZE_IZAR] = 99;
+        let mut window = PtcWindow::new(rows, PTC_SIZE_IZAR);
+        let mut expected = vec![hash_uint64_vector(&[0; PTC_SIZE_IZAR]); PTC_WINDOW_LEN];
+        let mut committee = [0u64; PTC_SIZE_IZAR];
+        committee[PTC_SIZE_IZAR - 1] = 42;
         expected[SPE] = hash_uint64_vector(&committee);
         assert_eq!(window.hash_root(), merkleize(&expected));
         let mut copy = PtcWindow::default();
         copy.clone_from(&window);
-        assert_eq!(copy.committee_size(), PTC_SIZE_PQ);
+        assert_eq!(copy.committee_size(), PTC_SIZE_IZAR);
         let mut next = vec![[0; PTC_SIZE]; SPE];
-        next[0][..PTC_SIZE_PQ].copy_from_slice(&committee);
-        next[0][PTC_SIZE_PQ] = 11;
+        next[0][..PTC_SIZE_IZAR].copy_from_slice(&committee);
+        next[0][PTC_SIZE_IZAR] = 11;
         window.rotate(&next);
         expected.rotate_left(SPE);
         expected[PTC_WINDOW_LEN - SPE] = hash_uint64_vector(&committee);

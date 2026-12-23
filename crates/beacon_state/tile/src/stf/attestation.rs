@@ -2,8 +2,8 @@ use blst::min_pk::PublicKey;
 use flux_profiler::timed;
 use silver_beacon_state_data::{
     B256, Checkpoint, Epoch, EpochView, Immutable, MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
-    PARTICIPATION_WEIGHTS, PARTICIPATION_WEIGHTS_PQ, ParticipationWriteView, SLOTS_PER_EPOCH, Slot,
-    SlotStateWriteView, StateView, StateWriterView, TIMELY_HEAD_FLAG, TIMELY_SOURCE_FLAG,
+    PARTICIPATION_WEIGHTS, PARTICIPATION_WEIGHTS_IZAR, ParticipationWriteView, SLOTS_PER_EPOCH,
+    Slot, SlotStateWriteView, StateView, StateWriterView, TIMELY_HEAD_FLAG, TIMELY_SOURCE_FLAG,
     TIMELY_TARGET_FLAG, TreeSpec, ValidatorsView,
     bls::{self, SigBatch},
     pq::xmss_pubkey,
@@ -591,8 +591,11 @@ impl<'a> BlockAttestations<'a> {
     ) -> AppliedFlags {
         let mut applied = AppliedFlags::default();
         let epoch_increments = self.epoch.increments();
-        let weights =
-            if attesting_set.is_some() { PARTICIPATION_WEIGHTS_PQ } else { PARTICIPATION_WEIGHTS };
+        let weights = if attesting_set.is_some() {
+            PARTICIPATION_WEIGHTS_IZAR
+        } else {
+            PARTICIPATION_WEIGHTS
+        };
         for &vi in attesters {
             // Count every included orbit signature, even if an earlier vote
             // already earned all its flags or this vote is no longer timely.

@@ -48,7 +48,7 @@ impl SignatureCheck<'_> {
     }
 }
 
-pub use silver_preset::pq_variant::PQ_FORK_VERSION;
+pub use silver_preset::pq_variant::IZAR_FORK_VERSION;
 pub const MIN_ATTESTATION_INCLUSION_DELAY_PQ: Slot = MIN_ATTESTATION_INCLUSION_DELAY;
 
 mod attesting_sets;

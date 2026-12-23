@@ -213,7 +213,7 @@ pub(in crate::store) mod fixtures {
     use silver_beacon_state_data::{
         BeaconState, BeaconStateOwner, BeaconStateReader, Builder, EpochState, EpochStateFinalized,
         FinalizedValidators, Fork, HashFormat, SLOTS_PER_EPOCH, SpecConfig, ValidatorsGroup,
-        pq::{PQ_FORK_VERSION, xmss_pubkey_padded},
+        pq::{IZAR_FORK_VERSION, xmss_pubkey_padded},
     };
     use silver_common::{
         ExecutionBlockHeader, SignedBlockLayout, TCache, TCacheProducer, TRead, body_root,
@@ -285,8 +285,8 @@ pub(in crate::store) mod fixtures {
     pub(in crate::store) fn pq_reader(pubkey: &XMSSPubkey, slot: u64) -> BeaconStateReader {
         let epoch = EpochStateFinalized::from_state(EpochState {
             fork: Fork {
-                previous_version: PQ_FORK_VERSION,
-                current_version: PQ_FORK_VERSION,
+                previous_version: IZAR_FORK_VERSION,
+                current_version: IZAR_FORK_VERSION,
                 epoch: 0,
             },
             ..Default::default()

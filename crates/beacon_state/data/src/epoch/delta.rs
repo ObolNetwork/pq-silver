@@ -5,7 +5,7 @@ use super::{
     ptc_window::PtcWindow,
 };
 use crate::{
-    ForkName, PTC_SIZE_PQ,
+    ForkName, PTC_SIZE_IZAR,
     gloas::{PTC_WINDOW_LEN, PtcCommittee},
     pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ,
     pq_variant::StateTail,
@@ -194,7 +194,7 @@ impl<'a> EpochWriteView<'a> {
     }
 
     pub fn upgrade_ptc_window(&mut self, committees: Box<[PtcCommittee; PTC_WINDOW_LEN]>) {
-        self.fork.ptc_window = PtcWindow::new(committees, PTC_SIZE_PQ);
+        self.fork.ptc_window = PtcWindow::new(committees, PTC_SIZE_IZAR);
     }
 
     pub fn set_increments(&mut self, effective_balances: impl Iterator<Item = u64>) {

@@ -7,7 +7,7 @@ use silver_beacon_state_data::{
     MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK, OperationKind, SLOTS_PER_EPOCH, Slot, SpecConfig,
     TIMELY_HEAD_FLAG, TIMELY_SOURCE_FLAG, TIMELY_TARGET_FLAG, ValSeed, ValidatorsGroup,
     bls::{self, SigBatch},
-    pq::PQ_FORK_VERSION,
+    pq::IZAR_FORK_VERSION,
     pq_variant::{AttestingSet, LANES, test_signing::SecretKey},
 };
 use silver_ssz::{
@@ -37,8 +37,8 @@ const HEAD: B256 = [0xab; 32];
 fn state(slot: Slot, n: usize) -> BeaconState {
     let epoch = EpochStateFinalized::from_state(EpochState {
         fork: Fork {
-            current_version: PQ_FORK_VERSION,
-            previous_version: PQ_FORK_VERSION,
+            current_version: IZAR_FORK_VERSION,
+            previous_version: IZAR_FORK_VERSION,
             epoch: 0,
         },
         ..Default::default()
@@ -104,7 +104,7 @@ fn indexed(head: B256, indices: &[u64]) -> Vec<u8> {
 }
 
 fn sign(att: &mut [u8], keys: &[SecretKey], indices: &[usize], leaf: u32) {
-    let domain = bls::compute_domain(bls::DOMAIN_BEACON_ATTESTER, PQ_FORK_VERSION, &[0; 32]);
+    let domain = bls::compute_domain(bls::DOMAIN_BEACON_ATTESTER, IZAR_FORK_VERSION, &[0; 32]);
     let root = bls::compute_signing_root(&ssz_hash::hash_attestation_data(&att[4..132]), &domain);
     let offset = u32::from_le_bytes(att[132..136].try_into().unwrap()) as usize;
     let (signatures, _) = att[offset..].as_chunks_mut::<XMSS_SIGNATURE_SIZE>();

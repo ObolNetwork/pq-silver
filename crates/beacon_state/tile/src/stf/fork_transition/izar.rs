@@ -1,7 +1,7 @@
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{
     BuilderPendingPayment, Epoch, EpochView, EpochWriteView, ExecutionAddress, FAR_FUTURE_EPOCH,
-    Fork, IzarValidator, MAX_EFFECTIVE_BALANCE_IZAR, PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE_PQ,
+    Fork, IzarValidator, MAX_EFFECTIVE_BALANCE_IZAR, PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE_IZAR,
     PendingDeposit, PendingPartialWithdrawal, PqRegistration, PtcCommittee, SLOTS_PER_EPOCH, Slot,
     SpecConfig, StateWriterView,
     gloas::PTC_WINDOW_LEN,
@@ -330,7 +330,7 @@ impl UpgradeDuties {
         for (row, previous) in
             window[..SLOTS_PER_EPOCH as usize].iter_mut().zip(epoch.ptc_window().committees())
         {
-            row[..PTC_SIZE_PQ].copy_from_slice(&previous[..PTC_SIZE_PQ]);
+            row[..PTC_SIZE_IZAR].copy_from_slice(&previous[..PTC_SIZE_IZAR]);
         }
         Self { tail, proposers, window }
     }

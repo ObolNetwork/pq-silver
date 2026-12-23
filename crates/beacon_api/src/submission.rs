@@ -366,7 +366,7 @@ pub(crate) mod tests {
             self,
             test_keys::{privkey, sign},
         },
-        pq::PQ_FORK_VERSION,
+        pq::IZAR_FORK_VERSION,
         pq_variant::{AttestingSet, test_signing::SecretKey},
     };
     use silver_common::{
@@ -439,8 +439,11 @@ pub(crate) mod tests {
             pq_fork_epoch: 0,
             ..SpecConfig::mainnet()
         };
-        let fork =
-            Fork { previous_version: PQ_FORK_VERSION, current_version: PQ_FORK_VERSION, epoch: 0 };
+        let fork = Fork {
+            previous_version: IZAR_FORK_VERSION,
+            current_version: IZAR_FORK_VERSION,
+            epoch: 0,
+        };
         let epoch = EpochStateFinalized::from_state(EpochState { fork, ..Default::default() });
         let seeds: Vec<_> =
             (0..PQ_ACTIVE).map(|_| ValSeed { activation_epoch: 0, ..ValSeed::default() }).collect();
@@ -484,7 +487,7 @@ pub(crate) mod tests {
     /// The [`pq_ctx`] key's signature at `leaf`.
     pub(crate) fn xmss_signature(domain_type: u32, object_root: &B256, leaf: u64) -> XMSSSignature {
         let genesis_validators_root = Immutable::default().genesis_validators_root;
-        let domain = bls::compute_domain(domain_type, PQ_FORK_VERSION, &genesis_validators_root);
+        let domain = bls::compute_domain(domain_type, IZAR_FORK_VERSION, &genesis_validators_root);
         let signing_root = bls::compute_signing_root(object_root, &domain);
         XMSS_KEY.sign(&signing_root, leaf.try_into().unwrap())
     }

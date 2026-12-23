@@ -12,7 +12,7 @@ use silver_common::{
     measurement::{Counts, Packing},
     ssz_view::{
         ATTESTATION_DATA_SIZE, ATTESTATION_PQ_FIXED, AttestationDataView, COMMITTEE_BITS_SIZE,
-        MAX_ATTESTATIONS_PQ, MAX_COMMITTEES_PER_SLOT_PQ, SINGLE_ATT_PQ_SIZE,
+        MAX_ATTESTATIONS_IZAR, MAX_COMMITTEES_PER_SLOT_PQ, SINGLE_ATT_PQ_SIZE,
         SingleAttestationPqView, XMSS_SIGNATURE_SIZE, XMSSPubkey, XMSSSignature,
     },
 };
@@ -140,9 +140,9 @@ impl PqVotes {
         });
 
         let mut orbit = MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK;
-        let mut selected = Vec::with_capacity(MAX_ATTESTATIONS_PQ);
+        let mut selected = Vec::with_capacity(MAX_ATTESTATIONS_IZAR);
         for mut group in groups {
-            if signatures == 0 || selected.len() == MAX_ATTESTATIONS_PQ {
+            if signatures == 0 || selected.len() == MAX_ATTESTATIONS_IZAR {
                 break;
             }
             // Preserve arrival order when a budget cuts a group short. A

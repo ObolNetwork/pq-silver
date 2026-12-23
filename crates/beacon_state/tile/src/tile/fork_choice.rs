@@ -588,7 +588,7 @@ mod tests {
 
     use silver_beacon_state_data::{
         EFFECTIVE_BALANCE_INCREMENT as ETH,
-        pq_variant::{AttestingSet, PQ_FORK_VERSION},
+        pq_variant::{AttestingSet, IZAR_FORK_VERSION},
     };
 
     use super::*;
@@ -606,7 +606,7 @@ mod tests {
         seed_tile(&mut tile, 4, slot);
         let mut fork = tile.state.apply_block_view(tile.last_applied);
         let mut epoch = fork.epoch.roll_fresh();
-        epoch.state_mut().fork.current_version = PQ_FORK_VERSION;
+        epoch.state_mut().fork.current_version = IZAR_FORK_VERSION;
         for i in 0..=2 {
             epoch.pq_tail_mut().set(AttestingSet {
                 epoch: i,
@@ -667,7 +667,7 @@ mod tests {
         seed_tile(&mut tile, 64, 0);
         let mut fork = tile.state.apply_block_view(tile.last_applied);
         let mut epoch = fork.epoch.roll_fresh();
-        epoch.state_mut().fork.current_version = PQ_FORK_VERSION;
+        epoch.state_mut().fork.current_version = IZAR_FORK_VERSION;
         epoch.pq_tail_mut().set(AttestingSet {
             epoch: 0,
             core: vec![0, 1],
