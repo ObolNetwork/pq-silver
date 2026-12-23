@@ -1542,9 +1542,7 @@ impl BeaconStateTile {
     }
 
     pub fn ef_apply_attester_slashing(&mut self, ssz: &[u8]) {
-        if self.ef_gossip_attester_slashing(ssz) == Feedback::Accept {
-            self.recompute_head(|_| {});
-        }
+        self.apply_attester_slashing(ssz);
     }
 
     pub fn ef_apply_execution_payload(&mut self, ssz: &[u8]) -> bool {
