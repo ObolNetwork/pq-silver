@@ -1,9 +1,9 @@
-"""Run with the built consensus-specs pq-orbit (9954c20c) Python environment."""
+"""Run with the built consensus-specs v1.7.2 Python environment."""
 
 from pathlib import Path
 from random import Random
 
-from eth_consensus_specs.pq import mainnet, minimal
+from eth_consensus_specs.izar import mainnet, minimal
 
 
 def vectors():
@@ -20,8 +20,6 @@ def vectors():
         signature=mainnet.XMSSSignature(randbytes(2264)),
     )
     yield mainnet.ExecutionRequests(
-        validator_preregistrations=mainnet.ValidatorPreregistrationRequests.decode_bytes(randbytes(112)),
-        builder_preregistrations=mainnet.BuilderPreregistrationRequests.decode_bytes(randbytes(72)),
         voluntary_exits=mainnet.VoluntaryExitRequests.decode_bytes(randbytes(40)),
     )
 
