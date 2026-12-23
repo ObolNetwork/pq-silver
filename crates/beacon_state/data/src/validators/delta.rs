@@ -512,7 +512,7 @@ impl<'a> ValidatorsView<'a> {
     /// Finalized prefix length — `base.validator_count()` when there's no
     /// active fork.
     #[inline]
-    fn base_count(&self) -> usize {
+    pub fn base_count(&self) -> usize {
         self.delta.base_count
     }
 

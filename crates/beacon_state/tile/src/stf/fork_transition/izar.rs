@@ -1,28 +1,25 @@
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{
-    BuilderPendingPayment, BuilderPendingWithdrawal, Epoch, EpochView, EpochWriteView,
-    ExecutionAddress, Fork, IzarValidator, MAX_EFFECTIVE_BALANCE_IZAR, PROPOSER_LOOKAHEAD_SIZE,
-    PTC_SIZE_PQ, PendingConsolidation, PendingDeposit, PqRegistration, PtcCommittee,
-    SLOTS_PER_EPOCH, Slot, SpecConfig, StateWriterView,
-    gloas::{BUILDER_PENDING_PAYMENTS_LEN, PTC_WINDOW_LEN},
+    BuilderPendingPayment, Epoch, EpochView, EpochWriteView, ExecutionAddress, FAR_FUTURE_EPOCH,
+    Fork, IzarValidator, MAX_EFFECTIVE_BALANCE_IZAR, PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE_PQ,
+    PendingDeposit, PendingPartialWithdrawal, PqRegistration, PtcCommittee, SLOTS_PER_EPOCH, Slot,
+    SpecConfig, StateWriterView,
+    gloas::PTC_WINDOW_LEN,
     pq::{KeyScheme, legacy_vrf_root, legacy_xmss_pubkey, xmss_pubkey_padded},
     pq_variant::StateTail,
 };
-use silver_ssz::ssz_view::{VRF_NODE_SIZE, VRFNode, XMSSPubkey};
+use silver_ssz::ssz_view::{VRFNode, XMSSPubkey};
 
 use super::build_ptc_window;
 use crate::stf::{
     EFFECTIVE_BALANCE_INCREMENT, MIN_ACTIVATION_BALANCE,
-    epoch::refresh_attesting_balance,
-    get_beacon_proposer_indices, initialize_attesting_sets,
-    validator::{is_active, sweep_epoch_balances},
+    epoch::{process_effective_balance_updates, refresh_attesting_balance},
+    get_beacon_proposer_indices, get_builder_payment_quorum_threshold, initialize_attesting_sets,
+    validator::sweep_epoch_balances,
 };
 
 #[cfg(test)]
 mod tests;
-
-const BUILDER_PAYMENT_THRESHOLD_NUMERATOR: u64 = 6;
-const BUILDER_PAYMENT_THRESHOLD_DENOMINATOR: u64 = 10;
 
 struct ValidatorUpgrade {
     pubkey: XMSSPubkey,
@@ -30,7 +27,6 @@ struct ValidatorUpgrade {
     execution_address: ExecutionAddress,
     max_effective_balance: u64,
     balance: u64,
-    effective_balance: u64,
     exit_epoch: Epoch,
     withdrawable_epoch: Epoch,
     registered: bool,
@@ -47,9 +43,7 @@ struct IzarUpgrade {
     validators: Vec<ValidatorUpgrade>,
     builders: Vec<BuilderUpgrade>,
     deposits: Vec<PendingDeposit>,
-    consolidations: Vec<PendingConsolidation>,
-    payments: [BuilderPendingPayment; BUILDER_PENDING_PAYMENTS_LEN],
-    additional_withdrawals: Vec<BuilderPendingWithdrawal>,
+    partial_withdrawals: Vec<PendingPartialWithdrawal>,
 }
 
 pub fn upgrade_to_izar(cfg: &SpecConfig, view: &mut StateWriterView, epoch: &mut EpochWriteView) {
@@ -69,13 +63,11 @@ pub fn upgrade_to_izar(cfg: &SpecConfig, view: &mut StateWriterView, epoch: &mut
 
 impl IzarUpgrade {
     fn apply(mut self, view: &mut StateWriterView) {
+        let quorum = get_builder_payment_quorum_threshold(view, self.fork.epoch);
         for (i, validator) in self.validators.iter().enumerate() {
             let index = i as u32;
             if view.balances.get(i) != validator.balance {
                 view.balances.set(index, validator.balance);
-            }
-            if view.validators.effective_balance(i) != validator.effective_balance {
-                view.validators.set_effective_balance(index, validator.effective_balance);
             }
             if view.validators.exit_epoch(i) != validator.exit_epoch {
                 view.validators.set_exit_epoch(index, validator.exit_epoch);
@@ -95,63 +87,83 @@ impl IzarUpgrade {
                 view.builders.set_withdrawable_epoch(i, builder.withdrawable_epoch);
             }
         }
-        view.builders.upgrade_to_xmss(self.builders.into_iter().map(|b| b.pubkey));
+        view.builders.upgrade_to_xmss(self.builders.iter().map(|b| b.pubkey));
         let pending = &mut view.pending;
         pending.deposits.drain(pending.deposits.reader().len());
         pending.deposits.append(&mut self.deposits);
         pending.consolidations.drain(pending.consolidations.reader().len());
-        pending.consolidations.append(&mut self.consolidations);
-        pending.builder_withdrawals.append(&mut self.additional_withdrawals);
-        view.slot.state_mut().builder_pending_payments = self.payments;
+        pending.partial_withdrawals.drain(pending.partial_withdrawals.reader().len());
+        pending.partial_withdrawals.append(&mut self.partial_withdrawals);
+
+        process_effective_balance_updates(view, &mut Vec::new());
+        for payment in &mut view.slot.state_mut().builder_pending_payments {
+            let withdrawal = payment.withdrawal;
+            if withdrawal.amount == 0 || self.builders[withdrawal.builder_index as usize].registered
+            {
+                continue;
+            }
+            if payment.weight >= quorum {
+                view.pending.builder_withdrawals.push(withdrawal);
+            }
+            *payment = BuilderPendingPayment::default();
+        }
     }
 
     fn compute(cfg: &SpecConfig, view: &StateWriterView, epoch: &EpochView) -> Self {
         let current = view.slot.reader().current_epoch();
         let finalized_slot = epoch.state().finalized_checkpoint.epoch * SLOTS_PER_EPOCH;
-        let (mut validators, consolidation_requests) =
-            Self::validators(view, current, finalized_slot);
-        let consolidations = Self::consolidate(view, &mut validators, consolidation_requests);
-        let pre = view.validators.reader();
-        let mut active_balance = 0;
-        for (i, validator) in validators.iter_mut().enumerate() {
-            // Quorum uses Heze activity and post-consolidation effective balances, before
-            // forced exits.
-            if is_active(&pre, i as u32, current) {
-                active_balance += validator.effective_balance;
-            }
-            if !validator.registered {
-                validator.vrf_root = legacy_vrf_root(pre.pubkey(i));
-                validator.exit_epoch = validator.exit_epoch.min(current);
-                if !pre.is_slashed(i) {
-                    validator.withdrawable_epoch = validator
-                        .withdrawable_epoch
-                        .min(current + cfg.pq.unregistered_validator_withdrawability_delay);
-                }
-            }
-        }
+        let mut validators = Self::validators(view, finalized_slot);
+        let builders = Self::builders(view, current);
+        Self::consolidate(view, &mut validators, current, finalized_slot);
+        let deposits = Self::legacy_deposits(view, &validators);
+        let pending = view.pending.partial_withdrawals.reader();
+        let partial_withdrawals = (0..pending.len())
+            .map(|i| *pending.get(i))
+            .filter(|w| validators[w.index as usize].registered)
+            .collect();
 
-        let builders = Self::builders(view, current, finalized_slot);
-        let mut payments = view.slot.state().builder_pending_payments;
-        let mut additional_withdrawals = Vec::new();
-        let per_slot = active_balance.max(EFFECTIVE_BALANCE_INCREMENT) / SLOTS_PER_EPOCH;
-        let quorum =
-            per_slot * BUILDER_PAYMENT_THRESHOLD_NUMERATOR / BUILDER_PAYMENT_THRESHOLD_DENOMINATOR;
-        for payment in &mut payments {
-            let withdrawal = payment.withdrawal;
-            if withdrawal.amount == 0 || builders[withdrawal.builder_index as usize].registered {
+        let withdrawable = current + cfg.pq.unregistered_validator_withdrawability_delay;
+        for (i, validator) in validators.iter_mut().enumerate() {
+            if validator.registered ||
+                view.validators.is_slashed(i) ||
+                validator.withdrawable_epoch < current
+            {
                 continue;
             }
-            if payment.weight >= quorum {
-                additional_withdrawals.push(withdrawal);
-            }
-            *payment = BuilderPendingPayment::default();
+            validator.withdrawable_epoch = if validator.exit_epoch == FAR_FUTURE_EPOCH {
+                withdrawable
+            } else {
+                validator.withdrawable_epoch.max(withdrawable)
+            };
+            validator.exit_epoch = validator.exit_epoch.min(current);
         }
+        Self {
+            fork: Self::fork(cfg, epoch, current),
+            validators,
+            builders,
+            deposits,
+            partial_withdrawals,
+        }
+    }
 
+    fn legacy_deposits(
+        view: &StateWriterView,
+        validators: &[ValidatorUpgrade],
+    ) -> Vec<PendingDeposit> {
+        let pre = view.validators.reader();
         let pending = view.pending.deposits.reader();
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let appended: FxHashMap<_, _> =
+            (pre.base_count()..pre.count()).map(|i| (pre.pubkey(i), i as u32)).collect();
         let mut deposits = Vec::with_capacity(pending.len());
         for i in 0..pending.len() {
             let mut deposit = *pending.get(i);
-            if let Some(index) = pre.find_by_pubkey(&deposit.pubkey) {
+            if let Some(index) = pre
+                .find_by_finalized_pubkey(&deposit.pubkey)
+                .or_else(|| appended.get(&deposit.pubkey).copied())
+            {
                 deposit.pubkey = xmss_pubkey_padded(&validators[index as usize].pubkey);
             } else if !KeyScheme::Xmss.is_legacy(&deposit.pubkey) {
                 continue;
@@ -159,15 +171,7 @@ impl IzarUpgrade {
             deposits.push(deposit);
         }
 
-        Self {
-            fork: Self::fork(cfg, epoch, current),
-            validators,
-            builders,
-            deposits,
-            consolidations,
-            payments,
-            additional_withdrawals,
-        }
+        deposits
     }
 
     fn fork(cfg: &SpecConfig, epoch: &EpochView, current: Epoch) -> Fork {
@@ -178,48 +182,28 @@ impl IzarUpgrade {
         }
     }
 
-    /// Also returns the finalized consolidation registrations of active
-    /// sources as `(slot, source, target)`.
-    fn validators(
-        view: &StateWriterView,
-        current: Epoch,
-        finalized_slot: Slot,
-    ) -> (Vec<ValidatorUpgrade>, Vec<(Slot, u64, u64)>) {
+    fn validators(view: &StateWriterView, finalized_slot: Slot) -> Vec<ValidatorUpgrade> {
         let pre = view.validators.reader();
         let mut validators: Vec<_> = (0..pre.count())
             .map(|i| ValidatorUpgrade {
                 pubkey: legacy_xmss_pubkey(pre.pubkey(i)),
-                vrf_root: [0; VRF_NODE_SIZE],
+                vrf_root: legacy_vrf_root(pre.pubkey(i)),
                 execution_address: pre.execution_address(i).copied().unwrap_or_default(),
                 max_effective_balance: pre.max_effective_balance(i),
                 balance: view.balances.get(i),
-                effective_balance: pre.effective_balance(i),
                 exit_epoch: pre.exit_epoch(i),
                 withdrawable_epoch: pre.withdrawable_epoch(i),
                 registered: false,
             })
             .collect();
-        let legacy: FxHashSet<_> = validators.iter().map(|v| v.pubkey).collect();
-        let mut consolidations = Vec::new();
         for registration in view.pq_registrations.validators.reader().iter() {
             if registration.slot > finalized_slot {
                 continue;
             }
-            let Some(&pubkey) = registration.xmss_pubkey() else {
-                if pre.activation_epoch(registration.validator_index as usize) <= current {
-                    consolidations.push((
-                        registration.slot,
-                        registration.validator_index,
-                        registration.target_index,
-                    ));
-                }
-                continue;
-            };
-            if legacy.contains(&pubkey) {
-                continue;
-            }
-            let validator = &mut validators[registration.validator_index as usize];
-            validator.registered = true;
+            let Some(&pubkey) = registration.xmss_pubkey() else { continue };
+            let index = registration.validator_index as usize;
+            let validator = &mut validators[index];
+            validator.registered = pubkey != validator.pubkey;
             validator.pubkey = pubkey;
             validator.vrf_root = *registration.pq_data.last_chunk().unwrap();
             let threshold = u64::from(registration.sweep_threshold) * EFFECTIVE_BALANCE_INCREMENT;
@@ -227,75 +211,77 @@ impl IzarUpgrade {
                 validator.max_effective_balance = threshold;
             }
             validator.max_effective_balance =
-                validator.max_effective_balance.max(validator.effective_balance);
+                validator.max_effective_balance.max(pre.effective_balance(index));
         }
-        (validators, consolidations)
+        validators
     }
 
     fn consolidate(
         view: &StateWriterView,
         validators: &mut [ValidatorUpgrade],
-        mut registrations: Vec<(Slot, u64, u64)>,
-    ) -> Vec<PendingConsolidation> {
-        registrations.sort_unstable();
-        let pending = view.pending.consolidations.reader();
-        let queued = (0..pending.len()).map(|i| *pending.get(i));
-        let pairs = registrations.into_iter().map(|(_, source, target)| (source, target)).chain(
-            queued
-                .clone()
-                .filter(|p| !view.validators.is_slashed(p.source_index as usize))
-                .map(|p| (p.source_index, p.target_index)),
-        );
-        let mut sources = FxHashSet::default();
-        let mut targets = FxHashSet::default();
-        let floor = |balance: u64| balance - balance % EFFECTIVE_BALANCE_INCREMENT;
-        for (source, target) in pairs {
-            let target = target as usize;
-            if !validators[target].registered {
-                continue;
-            }
-            sources.insert(source);
-            let source = source as usize;
-            let room =
-                validators[target].max_effective_balance.saturating_sub(validators[target].balance);
-            if room == 0 {
-                continue;
-            }
-            let amount = validators[source].balance.min(room);
-            validators[target].balance += amount;
-            let source = &mut validators[source];
-            source.balance -= amount;
-            source.effective_balance = source.effective_balance.min(floor(source.balance));
-            targets.insert(target);
-        }
-        for target in targets {
-            validators[target].effective_balance = floor(validators[target].balance);
-        }
-        queued.filter(|p| !sources.contains(&p.source_index)).collect()
-    }
-
-    fn builders(
-        view: &StateWriterView,
         current: Epoch,
         finalized_slot: Slot,
-    ) -> Vec<BuilderUpgrade> {
-        let pre = view.builders.reader();
-        let legacy: Vec<_> = pre.iter().map(|b| legacy_xmss_pubkey(&b.pubkey)).collect();
-        let keys: FxHashSet<_> = legacy.iter().copied().collect();
-        let registrations: FxHashMap<_, _> = view
+    ) {
+        let partials = view.pending.partial_withdrawals.reader();
+        let mut locked = FxHashMap::default();
+        for i in 0..partials.len() {
+            let withdrawal = partials.get(i);
+            *locked.entry(withdrawal.index as usize).or_insert(0) += withdrawal.amount;
+        }
+
+        let pending = view.pending.consolidations.reader();
+        let queued = (0..pending.len()).map(|i| {
+            let pair = pending.get(i);
+            (pair.source_index, pair.target_index)
+        });
+        let pre = view.validators.reader();
+        let registrations = view
             .pq_registrations
-            .builders
+            .validators
             .reader()
             .iter()
-            .filter(|r| r.slot <= finalized_slot && !keys.contains(&r.pq_data))
-            .map(|r| (r.builder_pubkey, r.pq_data))
+            .filter(|r| {
+                r.slot <= finalized_slot &&
+                    !r.is_for_itself() &&
+                    pre.exit_epoch(r.validator_index as usize) == FAR_FUTURE_EPOCH
+            })
+            .map(|r| (r.validator_index, r.target_index));
+        for (source, target) in queued.chain(registrations) {
+            let source = source as usize;
+            let target = target as usize;
+            if pre.activation_epoch(source) > current ||
+                pre.is_slashed(source) ||
+                validators[target].exit_epoch != FAR_FUTURE_EPOCH ||
+                !validators[target].registered
+            {
+                continue;
+            }
+            let capacity =
+                validators[target].max_effective_balance.saturating_sub(validators[target].balance);
+            let reserved = locked.get(&source).copied().unwrap_or_default();
+            let amount = capacity.min(validators[source].balance.saturating_sub(reserved));
+            validators[source].balance -= amount;
+            validators[target].balance += amount;
+        }
+    }
+
+    fn builders(view: &StateWriterView, current: Epoch) -> Vec<BuilderUpgrade> {
+        let pre = view.builders.reader();
+        let mut registrations: FxHashMap<_, _> = pre
+            .iter()
+            .filter(|b| b.withdrawable_epoch == FAR_FUTURE_EPOCH)
+            .map(|b| (b.pubkey, None))
             .collect();
+        for registration in view.pq_registrations.builders.reader().iter() {
+            if let Some(key) = registrations.get_mut(&registration.builder_pubkey) {
+                *key = Some(registration.pq_data);
+            }
+        }
         pre.iter()
-            .zip(legacy)
-            .map(|(builder, legacy_key)| {
-                let key = registrations.get(&builder.pubkey);
+            .map(|builder| {
+                let key = registrations.get(&builder.pubkey).copied().flatten();
                 BuilderUpgrade {
-                    pubkey: key.copied().unwrap_or(legacy_key),
+                    pubkey: key.unwrap_or_else(|| legacy_xmss_pubkey(&builder.pubkey)),
                     withdrawable_epoch: if key.is_some() {
                         builder.withdrawable_epoch
                     } else {

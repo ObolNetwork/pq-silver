@@ -1,7 +1,7 @@
 use silver_beacon_state_data::{
-    BeaconState, Builder, BuilderPqRegistration, Checkpoint, EpochState, EpochStateFinalized,
-    FAR_FUTURE_EPOCH, FinalizedValidators, HashFormat, ValSeed, ValidatorPqRegistration,
-    ValidatorsGroup, Withdrawals, gloas::zeroed_ptc_window,
+    BeaconState, Builder, BuilderPendingWithdrawal, BuilderPqRegistration, Checkpoint, EpochState,
+    EpochStateFinalized, FAR_FUTURE_EPOCH, FinalizedValidators, HashFormat, PendingConsolidation,
+    ValSeed, ValidatorPqRegistration, ValidatorsGroup, Withdrawals, gloas::zeroed_ptc_window,
 };
 
 use super::*;
@@ -70,7 +70,7 @@ fn finalized_registration_sets_key_root_address_and_fork() {
 }
 
 #[test]
-fn unregistered_exits_with_legacy_keys_and_capped_withdrawal() {
+fn legacy_exits_enforce_the_withdrawal_delay() {
     let upgrade = plan(2, |v| {
         v.validators.set_exit_epoch(1, CURRENT - 1);
         v.validators.set_withdrawable_epoch(1, CURRENT + 1);
@@ -84,14 +84,14 @@ fn unregistered_exits_with_legacy_keys_and_capped_withdrawal() {
         CURRENT + SpecConfig::reference().pq.unregistered_validator_withdrawability_delay
     );
     assert_eq!(upgrade.validators[1].exit_epoch, CURRENT - 1);
-    assert_eq!(upgrade.validators[1].withdrawable_epoch, CURRENT + 1);
+    assert_eq!(upgrade.validators[1].withdrawable_epoch, v.withdrawable_epoch);
 }
 
 #[test]
-fn slashed_validator_keeps_withdrawable_epoch() {
+fn slashed_validator_keeps_both_epochs() {
     let upgrade = plan(1, |v| v.validators.set_slashed(0, true));
     assert_eq!(upgrade.validators[0].withdrawable_epoch, FAR_FUTURE_EPOCH);
-    assert_eq!(upgrade.validators[0].exit_epoch, CURRENT);
+    assert_eq!(upgrade.validators[0].exit_epoch, FAR_FUTURE_EPOCH);
 }
 
 #[test]
@@ -142,19 +142,19 @@ fn unfinalized_overwrite_discards_even_the_old_key() {
 }
 
 #[test]
-fn another_validators_legacy_key_cannot_be_registered() {
+fn exiting_registrant_keeps_its_key_but_cannot_receive_a_consolidation() {
     let upgrade = plan(2, |v| {
-        let mut data = [1; 80];
-        data[..40].copy_from_slice(&legacy_xmss_pubkey(&[2; 48]));
-        v.pq_registrations
-            .validators
-            .register(ValidatorPqRegistration::own(0, data, 64, FINALIZED));
+        register(v, 0, 64);
+        v.validators.set_exit_epoch(0, CURRENT + 2);
+        v.pending.consolidations.push(PendingConsolidation { source_index: 1, target_index: 0 });
     });
-    assert_eq!(upgrade.validators[0].pubkey, legacy_xmss_pubkey(&[1; 48]));
+    assert_eq!(upgrade.validators[0].pubkey, [10; 40]);
+    assert_eq!(upgrade.validators[0].exit_epoch, CURRENT + 2);
+    assert_eq!(upgrade.validators[0].balance, 32 * ETH);
 }
 
 #[test]
-fn registration_consolidations_use_slot_then_index_before_the_queue() {
+fn pending_consolidations_precede_registrations_in_list_order() {
     let upgrade = plan(5, |v| {
         register(v, 0, 80);
         for (source, slot) in [(2, FINALIZED), (1, FINALIZED), (3, FINALIZED - 1)] {
@@ -166,10 +166,32 @@ fn registration_consolidations_use_slot_then_index_before_the_queue() {
         v.balances.set(1, 32 * ETH + 1);
     });
     let balances: Vec<_> = upgrade.validators.iter().map(|v| v.balance).collect();
-    assert_eq!(balances, [80 * ETH, 16 * ETH + 1, 32 * ETH, 0, 32 * ETH]);
-    assert_eq!(upgrade.validators[0].effective_balance, 80 * ETH);
-    assert_eq!(upgrade.validators[1].effective_balance, 16 * ETH);
-    assert!(upgrade.consolidations.is_empty());
+    assert_eq!(balances, [80 * ETH, 32 * ETH + 1, 16 * ETH, 32 * ETH, 0]);
+}
+
+#[test]
+fn pending_withdrawals_lock_stake_before_legacy_withdrawals_are_dropped() {
+    let upgrade = plan(3, |v| {
+        register(v, 0, 128);
+        v.validators.set_exit_epoch(1, CURRENT + 1);
+        v.pending.consolidations.push(PendingConsolidation { source_index: 1, target_index: 0 });
+        v.validators.set_exit_epoch(2, CURRENT + 1);
+        v.pq_registrations
+            .validators
+            .register(ValidatorPqRegistration::consolidation(2, 0, FINALIZED));
+        for (index, amount) in [(1, 5), (0, 3), (1, 2)] {
+            v.pending.partial_withdrawals.push(PendingPartialWithdrawal {
+                index,
+                amount: amount * ETH,
+                withdrawable_epoch: CURRENT + 2,
+            });
+        }
+    });
+    assert_eq!(upgrade.validators[0].balance, 57 * ETH);
+    assert_eq!(upgrade.validators[1].balance, 7 * ETH);
+    assert_eq!(upgrade.validators[2].balance, 32 * ETH);
+    assert_eq!(upgrade.partial_withdrawals.len(), 1);
+    assert_eq!(upgrade.partial_withdrawals[0].index, 0);
 }
 
 #[test]
@@ -188,7 +210,7 @@ fn inactive_and_unfinalized_sources_do_not_consolidate() {
 }
 
 #[test]
-fn pending_consolidations_keep_queue_order_and_retain_ineligible_pairs() {
+fn pending_consolidations_keep_queue_order_and_skip_ineligible_pairs() {
     let upgrade = plan(5, |v| {
         register(v, 0, 72);
         v.validators.set_slashed(3, true);
@@ -198,7 +220,8 @@ fn pending_consolidations_keep_queue_order_and_retain_ineligible_pairs() {
     });
     assert_eq!(upgrade.validators[2].balance, 0);
     assert_eq!(upgrade.validators[1].balance, 24 * ETH);
-    assert_eq!(upgrade.consolidations.iter().map(|p| p.source_index).collect::<Vec<_>>(), [3, 4]);
+    assert_eq!(upgrade.validators[3].balance, 32 * ETH);
+    assert_eq!(upgrade.validators[4].balance, 32 * ETH);
 }
 
 #[test]
@@ -207,7 +230,6 @@ fn full_target_consumes_the_request_without_moving_stake() {
         register(v, 0, 32);
         v.pending.consolidations.push(PendingConsolidation { source_index: 1, target_index: 0 });
     });
-    assert!(upgrade.consolidations.is_empty());
     assert_eq!(upgrade.validators[1].balance, MIN_ACTIVATION_BALANCE);
 }
 
@@ -234,7 +256,7 @@ fn finalized_builder_keeps_its_withdrawal_epoch() {
 }
 
 #[test]
-fn missing_late_and_legacy_builder_keys_force_exit() {
+fn unfinalized_builder_keys_count_unless_the_builder_is_exiting() {
     let upgrade = plan(1, |v| {
         for id in 1..=3 {
             builder(v, id);
@@ -246,19 +268,25 @@ fn missing_late_and_legacy_builder_keys_force_exit() {
         });
         v.pq_registrations.builders.register(BuilderPqRegistration {
             builder_pubkey: [3; 48],
-            pq_data: legacy_xmss_pubkey(&[1; 48]),
+            pq_data: [6; 40],
             slot: FINALIZED,
         });
+        v.builders.set_withdrawable_epoch(2, CURRENT + 2);
     });
-    for (i, b) in upgrade.builders.iter().enumerate() {
-        assert_eq!(b.pubkey, legacy_xmss_pubkey(&[i as u8 + 1; 48]));
-        assert_eq!(b.withdrawable_epoch, CURRENT);
-    }
+    assert_eq!(upgrade.builders[0].pubkey, legacy_xmss_pubkey(&[1; 48]));
+    assert_eq!(upgrade.builders[0].withdrawable_epoch, CURRENT);
+    assert_eq!(upgrade.builders[1].pubkey, [5; 40]);
+    assert_eq!(upgrade.builders[1].withdrawable_epoch, FAR_FUTURE_EPOCH);
+    assert_eq!(upgrade.builders[2].pubkey, legacy_xmss_pubkey(&[3; 48]));
+    assert_eq!(upgrade.builders[2].withdrawable_epoch, CURRENT);
 }
 
 #[test]
-fn builder_quorum_uses_consolidated_balances_before_forced_exits() {
-    let upgrade = plan(3, |v| {
+fn builder_quorum_uses_heze_active_balance() {
+    let mut state = heze(3);
+    let mut fork = state.fresh_fork_writer();
+    {
+        let v = &mut fork.view;
         register(v, 0, 64);
         v.validators.set_exit_epoch(1, CURRENT);
         v.pending.consolidations.push(PendingConsolidation { source_index: 1, target_index: 0 });
@@ -269,7 +297,8 @@ fn builder_quorum_uses_consolidated_balances_before_forced_exits() {
             pq_data: [5; 40],
             slot: FINALIZED,
         });
-        let quorum = 96 * ETH / SLOTS_PER_EPOCH * 6 / 10;
+        *v.slot.epoch_balances_mut() = sweep_epoch_balances(v, CURRENT);
+        let quorum = 64 * ETH / SLOTS_PER_EPOCH * 6 / 10;
         for (index, (weight, builder_index)) in
             [(quorum - 1, 0), (quorum, 0), (quorum, 1)].into_iter().enumerate()
         {
@@ -283,12 +312,16 @@ fn builder_quorum_uses_consolidated_balances_before_forced_exits() {
                 ..Default::default()
             };
         }
-    });
-    assert_eq!(upgrade.additional_withdrawals.len(), 1);
-    assert_eq!(upgrade.additional_withdrawals[0].amount, 2);
-    assert_eq!(upgrade.payments[0].weight, 0);
-    assert_eq!(upgrade.payments[1].withdrawal.amount, 0);
-    assert_eq!(upgrade.payments[2].withdrawal.amount, 3);
+    }
+    let upgrade = IzarUpgrade::compute(&SpecConfig::reference(), &fork.view, &fork.epoch_view());
+    upgrade.apply(&mut fork.view);
+    let withdrawals = fork.view.pending.builder_withdrawals.reader();
+    assert_eq!(withdrawals.len(), 1);
+    assert_eq!(withdrawals.get(0).amount, 2);
+    let payments = &fork.view.slot.state().builder_pending_payments;
+    assert_eq!(payments[0].weight, 0);
+    assert_eq!(payments[1].withdrawal.amount, 0);
+    assert_eq!(payments[2].withdrawal.amount, 3);
 }
 
 fn deposit(pubkey: [u8; 48]) -> PendingDeposit {
@@ -393,16 +426,22 @@ fn target_overwriting_its_registration_after_finality_leaves_the_source_untouche
 }
 
 #[test]
-fn partial_consolidation_does_not_increase_the_sources_effective_balance() {
-    let upgrade = plan(2, |view| {
-        register(view, 0, 48);
-        view.balances.set(1, 64 * ETH);
-        view.pq_registrations
-            .validators
-            .register(ValidatorPqRegistration::consolidation(1, 0, FINALIZED));
-    });
-    assert_eq!(upgrade.validators[1].balance, 48 * ETH);
-    assert_eq!(upgrade.validators[1].effective_balance, MIN_ACTIVATION_BALANCE);
+fn effective_balance_updates_apply_hysteresis_after_consolidation() {
+    let mut state = heze(3);
+    let mut fork = state.fresh_fork_writer();
+    register(&mut fork.view, 0, 64);
+    fork.view.balances.set(1, ETH);
+    fork.view.balances.set(2, 20 * ETH);
+    fork.view
+        .pq_registrations
+        .validators
+        .register(ValidatorPqRegistration::consolidation(1, 0, FINALIZED));
+    let upgrade = IzarUpgrade::compute(&SpecConfig::reference(), &fork.view, &fork.epoch_view());
+    upgrade.apply(&mut fork.view);
+    assert_eq!(fork.view.balances.get(0), 33 * ETH);
+    assert_eq!(fork.view.validators.effective_balance(0), 32 * ETH);
+    assert_eq!(fork.view.validators.effective_balance(1), 0);
+    assert_eq!(fork.view.validators.effective_balance(2), 20 * ETH);
 }
 
 #[test]
