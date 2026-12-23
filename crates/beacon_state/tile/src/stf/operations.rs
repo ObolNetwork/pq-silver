@@ -2,22 +2,19 @@ use core::cmp::min;
 
 use blst::min_pk::PublicKey;
 use flux_profiler::timed;
-use rustc_hash::FxHashSet;
 use silver_beacon_state_data::{
     BalancesWriteView, EFFECTIVE_BALANCE_INCREMENT, Epoch, Immutable, PENDING_CONSOLIDATIONS_LIMIT,
-    PENDING_PARTIAL_WITHDRAWALS_LIMIT, PREREGISTRATION_EXPIRY_EPOCHS, PendingConsolidation,
-    PendingDeposit, PendingPartialWithdrawal, PendingView, PendingWriteView, SLOTS_PER_EPOCH,
-    SpecConfig, StateWriterView, ValidatorPreregistration, ValidatorsView, ValidatorsWriteView,
-    Withdrawals,
+    PENDING_PARTIAL_WITHDRAWALS_LIMIT, PendingConsolidation, PendingDeposit,
+    PendingPartialWithdrawal, PendingWriteView, SLOTS_PER_EPOCH, SpecConfig, StateWriterView,
+    ValidatorsView, ValidatorsWriteView, Withdrawals,
     bls::{self, SigBatch},
-    pq::{KeyScheme, xmss_pubkey, xmss_pubkey_padded},
+    pq::{KeyScheme, xmss_pubkey_padded},
 };
 use silver_common::ssz_view::{
     CONSOLIDATION_REQUEST_SIZE, ConsolidationRequestView, DEPOSIT_REQUEST_SIZE, DepositRequestView,
     SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE, SignedBlsToExecutionChangeView,
-    SignedVoluntaryExitView, VALIDATOR_PREREGISTRATION_REQUEST_SIZE, VOLUNTARY_EXIT_REQUEST_SIZE,
-    VRF_NODE_SIZE, ValidatorPreregistrationRequestView, VoluntaryExitRequestView,
-    WITHDRAWAL_REQUEST_SIZE, WithdrawalRequestView, XMSSPubkey,
+    SignedVoluntaryExitView, VOLUNTARY_EXIT_REQUEST_SIZE, VoluntaryExitRequestView,
+    WITHDRAWAL_REQUEST_SIZE, WithdrawalRequestView,
 };
 
 use crate::{
@@ -160,19 +157,6 @@ pub fn process_deposit_requests(view: &mut StateWriterView, data: &[u8]) {
         let credentials = Withdrawals(*DepositRequestView::withdrawal_credentials(d));
         let amount = DepositRequestView::amount(d);
         let signature = *DepositRequestView::signature(d);
-
-        let registry_pubkey = scheme.compute_deposit_pubkey(&pubkey, &credentials.0);
-        if scheme == KeyScheme::Xmss &&
-            !view.preregistrations.validators().admit_deposit(
-                xmss_pubkey(&registry_pubkey),
-                |binding| {
-                    binding.withdrawal_credentials == credentials.0 &&
-                        binding.vrf_root == signature[..VRF_NODE_SIZE]
-                },
-            )
-        {
-            continue;
-        }
         view.pending.deposits.push(PendingDeposit {
             pubkey,
             withdrawal_credentials: credentials,
@@ -181,46 +165,6 @@ pub fn process_deposit_requests(view: &mut StateWriterView, data: &[u8]) {
             slot: cur_slot,
         });
     }
-}
-
-#[timed]
-pub fn process_validator_preregistration_requests(view: &mut StateWriterView, data: &[u8]) {
-    if data.is_empty() {
-        return;
-    }
-    let pending_keys = pending_validator_keys(&view.pending.reader());
-    let expiry_epoch = view.slot.state().slot / SLOTS_PER_EPOCH + PREREGISTRATION_EXPIRY_EPOCHS;
-    for request in data.as_chunks::<VALIDATOR_PREREGISTRATION_REQUEST_SIZE>().0 {
-        let pubkey = *ValidatorPreregistrationRequestView::pubkey(request);
-        if view.validators.find_by_pubkey(&xmss_pubkey_padded(&pubkey)).is_some() ||
-            pending_keys.contains(&pubkey)
-        {
-            continue;
-        }
-        view.preregistrations.validators().admit(ValidatorPreregistration {
-            pubkey,
-            withdrawal_credentials: *ValidatorPreregistrationRequestView::withdrawal_credentials(
-                request,
-            ),
-            vrf_root: *ValidatorPreregistrationRequestView::vrf_root(request),
-            expiry_epoch,
-        });
-    }
-}
-
-/// Spec `is_pending_validator` for every key at once. Deposits carry no
-/// signature, so any pending deposit for a key counts.
-fn pending_validator_keys(pending: &PendingView) -> FxHashSet<XMSSPubkey> {
-    let deposits = &pending.deposits;
-    (0..deposits.len())
-        .map(|i| {
-            let deposit = deposits.get(i);
-            *xmss_pubkey(
-                &KeyScheme::Xmss
-                    .compute_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials.0),
-            )
-        })
-        .collect()
 }
 
 #[timed]
@@ -766,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn pq_deposits_discard_fresh_bls_requests_and_bind_legacy_pending_keys() {
+    fn pq_deposits_discard_fresh_bls_requests() {
         use silver_common::ssz_view::XMSS_DEPOSIT_PREFIX_LEN;
 
         let mut state = BeaconState::for_test(EpochStateFinalized::default(), &[], 0);
@@ -784,17 +728,6 @@ mod tests {
         request[..XMSS_DEPOSIT_PREFIX_LEN].fill(0);
         process_deposit_requests(&mut view, &request);
         assert_eq!(view.pending.deposits.reader().len(), 1);
-        for address in [1, 2] {
-            view.pending.deposits.push(PendingDeposit {
-                pubkey: legacy,
-                withdrawal_credentials: Withdrawals::eth1(&[address; 20]),
-                amount: MIN_ACTIVATION_BALANCE,
-                signature: [0; 96],
-                slot: 0,
-            });
-        }
-        let keys = pending_validator_keys(&view.pending.reader());
-        assert_eq!(keys.len(), 3);
     }
 
     /// An empty registry skips the credential check, so the change reaches the

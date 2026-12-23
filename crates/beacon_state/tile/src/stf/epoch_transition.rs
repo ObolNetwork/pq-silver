@@ -13,10 +13,9 @@ use crate::stf::{
         process_effective_balance_updates, process_eth1_data_reset,
         process_historical_summaries_update, process_justification_and_finalization,
         process_participation_flag_updates, process_pending_consolidations,
-        process_pending_deposits, process_preregistration_expiry, process_proposer_lookahead,
-        process_randao_mixes_reset, process_slashings, process_slashings_reset,
-        process_sync_committee_updates, refresh_attesting_balance, reseed_epoch_balances,
-        sweep_validators,
+        process_pending_deposits, process_proposer_lookahead, process_randao_mixes_reset,
+        process_slashings, process_slashings_reset, process_sync_committee_updates,
+        refresh_attesting_balance, reseed_epoch_balances, sweep_validators,
     },
     process_attesting_set_update, process_builder_pending_payments, process_ptc_window,
 };
@@ -102,9 +101,6 @@ impl EpochTransition {
                         &mut scratch.active,
                     );
                     process_ptc_window(view, epoch, current_epoch, &lookahead);
-                    if epoch.reader().is_pq(view.imm) {
-                        process_preregistration_expiry(view);
-                    }
                 }
                 // Last: until this runs, `total_active_balance` still answers
                 // for `current_epoch`, which is what every pass above asks for.

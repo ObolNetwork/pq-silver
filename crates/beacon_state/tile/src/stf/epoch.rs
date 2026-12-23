@@ -808,15 +808,6 @@ pub(super) fn reseed_epoch_balances(
     }
 }
 
-/// Measured against the latest payload, whose requests the next block still
-/// checks against these bindings, so empty epochs cannot drop one early.
-pub fn process_preregistration_expiry(view: &mut StateWriterView) {
-    let latest_payload_epoch =
-        view.slot.state().latest_execution_payload_bid.slot / SLOTS_PER_EPOCH;
-    view.preregistrations.validators().retain(|b| latest_payload_epoch < b.expiry_epoch);
-    view.preregistrations.builders().retain(|b| latest_payload_epoch < b.expiry_epoch);
-}
-
 pub fn process_eth1_data_reset(eth1: &mut Eth1WriteView, current_epoch: Epoch) {
     let next_epoch = current_epoch + 1;
     if next_epoch.is_multiple_of(EPOCHS_PER_ETH1_VOTING_PERIOD) {

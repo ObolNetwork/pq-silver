@@ -1,13 +1,11 @@
-use flux_profiler::timed;
 use silver_beacon_state_data::{
-    Builder, BuilderPendingPayment, BuilderPreregistration, BuilderRegistry, Epoch,
-    FAR_FUTURE_EPOCH, PAYLOAD_BUILDER_VERSION, PREREGISTRATION_EXPIRY_EPOCHS, SLOTS_PER_EPOCH,
-    SpecConfig, StateWriterView, Withdrawals,
-    pq::{KeyScheme, xmss_pubkey, xmss_pubkey_padded},
+    Builder, BuilderPendingPayment, BuilderRegistry, Epoch, FAR_FUTURE_EPOCH,
+    PAYLOAD_BUILDER_VERSION, SLOTS_PER_EPOCH, SpecConfig, StateWriterView, Withdrawals,
+    pq::KeyScheme,
 };
 use silver_common::ssz_view::{
-    BUILDER_DEPOSIT_REQUEST_SIZE, BUILDER_EXIT_REQUEST_SIZE, BUILDER_PREREGISTRATION_REQUEST_SIZE,
-    BuilderDepositRequestView, BuilderExitRequestView, BuilderPreregistrationRequestView,
+    BUILDER_DEPOSIT_REQUEST_SIZE, BUILDER_EXIT_REQUEST_SIZE, BuilderDepositRequestView,
+    BuilderExitRequestView,
 };
 
 use crate::stf::is_valid_builder_deposit_signature;
@@ -90,16 +88,6 @@ pub fn process_builder_deposit_request(
     let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
     let scheme = view.builders.reader().scheme();
     let registry_pubkey = scheme.compute_deposit_pubkey(&pubkey, &credentials.0);
-    if scheme == KeyScheme::Xmss &&
-        !view
-            .preregistrations
-            .builders()
-            .admit_deposit(xmss_pubkey(&registry_pubkey), |binding| {
-                binding.withdrawal_credentials == credentials.0
-            })
-    {
-        return;
-    }
 
     match view.builders.reader().find_by_pubkey(&registry_pubkey) {
         // A PQ deposit carries no signature to verify.
@@ -136,24 +124,6 @@ pub fn process_builder_deposit_request(
             }
             view.builders.add_balance(builder_index, amount);
         }
-    }
-}
-
-#[timed]
-pub fn process_builder_preregistration_requests(view: &mut StateWriterView, data: &[u8]) {
-    let expiry_epoch = view.slot.state().slot / SLOTS_PER_EPOCH + PREREGISTRATION_EXPIRY_EPOCHS;
-    for request in data.as_chunks::<BUILDER_PREREGISTRATION_REQUEST_SIZE>().0 {
-        let pubkey = *BuilderPreregistrationRequestView::pubkey(request);
-        if view.builders.reader().find_by_pubkey(&xmss_pubkey_padded(&pubkey)).is_some() {
-            continue;
-        }
-        view.preregistrations.builders().admit(BuilderPreregistration {
-            pubkey,
-            withdrawal_credentials: *BuilderPreregistrationRequestView::withdrawal_credentials(
-                request,
-            ),
-            expiry_epoch,
-        });
     }
 }
 
@@ -236,7 +206,7 @@ fn initiate_builder_exit(view: &mut StateWriterView, cfg: &SpecConfig, builder_i
 
 #[cfg(test)]
 mod tests {
-    use silver_beacon_state_data::BeaconState;
+    use silver_beacon_state_data::{BeaconState, pq::xmss_pubkey_padded};
 
     use super::*;
 

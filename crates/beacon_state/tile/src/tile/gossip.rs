@@ -340,7 +340,6 @@ struct CheckedAggregate {
     committee_len: usize,
 }
 
-#[expect(clippy::large_enum_variant, reason = "keep the ready state inline on the gossip path")]
 pub(super) enum EnvelopeCheck {
     Ready { block_root: B256, state_id: StateId },
     AwaitBlock(B256),

@@ -32,5 +32,3 @@ pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = 1_462;
 pub const MAX_ATTESTER_SLASHING_SIZE: usize = 131_536;
 pub const PTC_SIZE: usize = 16;
 pub const MAX_BUILDERS_PER_WITHDRAWALS_SWEEP: u64 = 16;
-
-// eip8205

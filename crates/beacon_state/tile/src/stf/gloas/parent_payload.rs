@@ -17,7 +17,7 @@ use silver_common::{
 
 use super::builders::{
     BUILDER_DEPOSIT_SSZ, BUILDER_EXIT_SSZ, process_builder_deposit_request,
-    process_builder_exit_request, process_builder_preregistration_requests, settle_builder_payment,
+    process_builder_exit_request, settle_builder_payment,
 };
 use crate::{
     error::ParentExecutionPayloadError as E,
@@ -26,8 +26,7 @@ use crate::{
         heze::{
             process_builder_pq_registration_requests, process_validator_pq_registration_requests,
         },
-        process_consolidation_requests, process_deposit_requests,
-        process_validator_preregistration_requests, process_voluntary_exit_requests,
+        process_consolidation_requests, process_deposit_requests, process_voluntary_exit_requests,
         process_withdrawal_requests,
     },
 };
@@ -245,8 +244,6 @@ pub(crate) fn apply_parent_execution_payload(
     }
     match layout {
         RequestsLayout::Pq => {
-            process_validator_preregistration_requests(view, validator_requests);
-            process_builder_preregistration_requests(view, builder_requests);
             process_voluntary_exit_requests(view, cfg, voluntary_exits);
             for request in sweep_thresholds.as_chunks::<SET_SWEEP_THRESHOLD_REQUEST_SIZE>().0 {
                 process_set_sweep_threshold_request(view, request);

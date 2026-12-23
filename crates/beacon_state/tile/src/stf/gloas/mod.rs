@@ -14,7 +14,6 @@ pub use bid::{
 pub use builders::{
     get_builder_payment_quorum_threshold, process_builder_deposit_request,
     process_builder_exit_request, process_builder_pending_payments,
-    process_builder_preregistration_requests,
 };
 pub use committee::process_ptc_window;
 pub(crate) use committee::{fill_epoch_ptc, get_ptc};

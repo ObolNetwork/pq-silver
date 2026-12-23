@@ -1,17 +1,15 @@
 use hex::FromHex;
 use silver_beacon_state_data::{
-    BeaconState, BodyFork, BuilderPreregistration, EpochState, EpochStateFinalized,
-    ExecutionPayloadBid, FinalizedValidators, Fork, ForkWriter, HashFormat,
-    PREREGISTRATION_EXPIRY_EPOCHS, ValidatorPreregistration, ValidatorsGroup,
+    BeaconState, BodyFork, EpochState, EpochStateFinalized, ExecutionPayloadBid,
+    FinalizedValidators, Fork, ForkWriter, HashFormat, ValidatorsGroup,
     pq::{PQ_FORK_VERSION, xmss_pubkey_padded},
 };
 use silver_ssz::{
     block_body::BeaconBlockBodyPq,
     ssz_view::{
         BUILDER_DEPOSIT_REQUEST_SIZE, BUILDER_EXIT_REQUEST_SIZE,
-        BUILDER_PQ_REGISTRATION_REQUEST_SIZE, BUILDER_PREREGISTRATION_REQUEST_SIZE,
-        CONSOLIDATION_REQUEST_SIZE, DEPOSIT_REQUEST_SIZE, SET_SWEEP_THRESHOLD_REQUEST_SIZE,
-        VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, VALIDATOR_PREREGISTRATION_REQUEST_SIZE,
+        BUILDER_PQ_REGISTRATION_REQUEST_SIZE, CONSOLIDATION_REQUEST_SIZE, DEPOSIT_REQUEST_SIZE,
+        SET_SWEEP_THRESHOLD_REQUEST_SIZE, VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
         VOLUNTARY_EXIT_REQUEST_SIZE, VRF_PROOF_SIZE, WITHDRAWAL_REQUEST_SIZE, XMSS_SIGNATURE_SIZE,
     },
 };
@@ -72,12 +70,10 @@ fn process(
     process_parent_execution_payload(&mut fork.view, &epoch, &cfg, &body, PARENT_SLOT)
 }
 
-fn orbit_requests() -> [Vec<u8>; 11] {
-    let mut lists: [Vec<u8>; 11] = Default::default();
-    lists[7] = [&[7; 40][..], &[0x17; 32], &[0x27; 40]].concat();
-    lists[8] = [&[8; 40][..], &[0x18; 32]].concat();
-    lists[9] = vec![9; 40];
-    lists[10] = vec![10; SET_SWEEP_THRESHOLD_REQUEST_SIZE];
+fn orbit_requests() -> [Vec<u8>; 9] {
+    let mut lists: [Vec<u8>; 9] = Default::default();
+    lists[7] = vec![9; 40];
+    lists[8] = vec![10; SET_SWEEP_THRESHOLD_REQUEST_SIZE];
     lists
 }
 
@@ -92,9 +88,9 @@ fn encode(lists: &[Vec<u8>]) -> Vec<u8> {
     bytes
 }
 
-// Roots below come from the pq-orbit Python spec at 9954c20c.
+// Roots below come from the Izar Python spec at v1.7.2.
 #[test]
-fn full_parent_commits_to_all_four_new_lists_before_applying_them() {
+fn full_parent_commits_to_both_new_lists_before_applying_them() {
     let mut state = state(0);
     let mut fork = state.fresh_fork_writer();
     let index = fork.view.append_xmss_validator(xmss_pubkey_padded(&[9; 40]), [0; 40], [0; 20], 0);
@@ -102,8 +98,8 @@ fn full_parent_commits_to_all_four_new_lists_before_applying_them() {
     fork.view.validators.set_effective_balance(index, 32_000_000_000);
     fork.view.balances.set(index, 32_000_000_000);
     let root =
-        B256::from_hex("9221a9c31677a0a39ed83843b15d28e28e6250fac384f6e4d64156ec332b7147").unwrap();
-    for i in 7..=10 {
+        B256::from_hex("fa8bd09402d12ef34f65ba16c1ae34f069a1cfcef449f4148420deab2827ea77").unwrap();
+    for i in 7..=8 {
         let mut lists = orbit_requests();
         lists[i][0] ^= 1;
         assert!(matches!(
@@ -112,36 +108,21 @@ fn full_parent_commits_to_all_four_new_lists_before_applying_them() {
         ));
     }
     assert!(!fork.view.slot.state().payload_available(PARENT_SLOT));
-    assert!(fork.view.preregistrations.validators().reader().is_empty());
-    assert!(fork.view.preregistrations.builders().reader().is_empty());
     assert_eq!(fork.view.validators.exit_epoch(index as usize), u64::MAX);
 
     process(&mut fork, PARENT_HASH, root, &encode(&orbit_requests())).unwrap();
     assert!(fork.view.slot.state().payload_available(PARENT_SLOT));
     assert_eq!(fork.view.slot.state().latest_block_hash, PARENT_HASH);
-    let expiry_epoch = 1 + PREREGISTRATION_EXPIRY_EPOCHS;
-    let registrations = fork.view.preregistrations.hashed_reader();
-    assert_eq!(registrations.validators.iter().collect::<Vec<_>>(), [ValidatorPreregistration {
-        pubkey: [7; 40],
-        withdrawal_credentials: [0x17; 32],
-        vrf_root: [0x27; 40],
-        expiry_epoch,
-    }]);
-    assert_eq!(registrations.builders.iter().collect::<Vec<_>>(), [BuilderPreregistration {
-        pubkey: [8; 40],
-        withdrawal_credentials: [0x18; 32],
-        expiry_epoch,
-    }]);
     assert_ne!(fork.view.validators.exit_epoch(index as usize), u64::MAX);
 }
 
 #[test]
-fn empty_parent_ignores_the_commitment_but_requires_all_eleven_lists_empty() {
+fn empty_parent_ignores_the_commitment_but_requires_all_nine_lists_empty() {
     let mut state = state(0);
     let mut fork = state.fresh_fork_writer();
     let previous_hash = fork.view.slot.state().latest_block_hash;
     let empty_root =
-        B256::from_hex("e66a5f7f5fe3d39e728d6fa244beb45fada1f16d1c4704220067381c03e6af6b").unwrap();
+        B256::from_hex("ab2025c5114a8062982fcb771df57ebd27ff240d14acaf543e6e5f356d1053c1").unwrap();
     let sizes = [
         DEPOSIT_REQUEST_SIZE,
         WITHDRAWAL_REQUEST_SIZE,
@@ -150,13 +131,11 @@ fn empty_parent_ignores_the_commitment_but_requires_all_eleven_lists_empty() {
         BUILDER_EXIT_REQUEST_SIZE,
         VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
         BUILDER_PQ_REGISTRATION_REQUEST_SIZE,
-        VALIDATOR_PREREGISTRATION_REQUEST_SIZE,
-        BUILDER_PREREGISTRATION_REQUEST_SIZE,
         VOLUNTARY_EXIT_REQUEST_SIZE,
         SET_SWEEP_THRESHOLD_REQUEST_SIZE,
     ];
     for (i, size) in sizes.into_iter().enumerate() {
-        let mut lists: [Vec<u8>; 11] = Default::default();
+        let mut lists: [Vec<u8>; 9] = Default::default();
         lists[i] = vec![i as u8; size];
         let requests = encode(&lists);
         let Err(E::RequestsRootMismatch { got, .. }) =
@@ -182,7 +161,7 @@ fn first_pq_block_checks_the_heze_root_and_forbids_each_new_list() {
     let mut fork = state.fresh_fork_writer();
     let root =
         B256::from_hex("dc01b7dffa768ba6b08521604da3526439914e91415d8198d4a5c6f5e917cdd3").unwrap();
-    let mut lists: [Vec<u8>; 11] = Default::default();
+    let mut lists: [Vec<u8>; 9] = Default::default();
     lists[1] = vec![1; WITHDRAWAL_REQUEST_SIZE];
     let requests = encode(&lists);
     let pq_root = RequestsLayout::Pq.hash_tree_root(&requests);
@@ -190,7 +169,7 @@ fn first_pq_block_checks_the_heze_root_and_forbids_each_new_list() {
         process(&mut fork, PARENT_HASH, pq_root, &requests),
         Err(E::RequestsRootMismatch { got, .. }) if got == root
     ));
-    for i in 7..=10 {
+    for i in 7..=8 {
         lists[i] = orbit_requests()[i].clone();
         assert!(matches!(
             process(&mut fork, PARENT_HASH, root, &encode(&lists)),
@@ -204,7 +183,7 @@ fn first_pq_block_checks_the_heze_root_and_forbids_each_new_list() {
 
 #[test]
 fn heze_registrations_are_carried_without_replaying_them_at_izar() {
-    let mut lists: [Vec<u8>; 11] = Default::default();
+    let mut lists: [Vec<u8>; 9] = Default::default();
     lists[5] = vec![5; VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE];
     lists[6] = vec![6; BUILDER_PQ_REGISTRATION_REQUEST_SIZE];
     let pq = encode(&lists);
@@ -275,10 +254,10 @@ fn sweep_thresholds_follow_voluntary_exits_and_apply_in_order() {
         fork.view.validators.set_effective_balance(index, MIN_ACTIVATION_BALANCE);
         fork.view.balances.set(index, MIN_ACTIVATION_BALANCE);
     }
-    let mut lists: [Vec<u8>; 11] = Default::default();
-    lists[9] = vec![1; 40];
+    let mut lists: [Vec<u8>; 9] = Default::default();
+    lists[7] = vec![1; 40];
     let last = MIN_ACTIVATION_BALANCE + EFFECTIVE_BALANCE_INCREMENT;
-    lists[10] = [
+    lists[8] = [
         sweep(1, 3, MAX_EFFECTIVE_BALANCE_IZAR),
         sweep(2, 3, MAX_EFFECTIVE_BALANCE_IZAR),
         sweep(2, 3, last),
