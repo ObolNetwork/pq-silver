@@ -2840,7 +2840,8 @@ impl BeaconStateTile {
     }
 
     pub(super) fn handle_attester_slashing(&mut self, data: &[u8]) -> Feedback {
-        if !self.ticker.is_future_epoch(self.spec.gloas_fork_epoch) {
+        if !self.ticker.is_future_epoch(self.spec.gloas_fork_epoch, MAXIMUM_GOSSIP_CLOCK_DISPARITY)
+        {
             return Feedback::Ignore;
         }
         if !AttesterSlashingView::check_size(data) {
@@ -2891,9 +2892,6 @@ impl BeaconStateTile {
             AttesterSlashingPqView as Slashing, IndexedAttestationPqView as Indexed,
         };
 
-        if self.ticker.is_future_epoch(self.spec.pq_fork_epoch) {
-            return Feedback::Ignore;
-        }
         let first = Slashing::attestation_1(data);
         let second = Slashing::attestation_2(data);
         // The spec takes a set intersection here, even for unsorted inputs.
@@ -2914,9 +2912,6 @@ impl BeaconStateTile {
         let canon_id = self
             .signing_state(self.canonical_state_id(), self.spec.pq_fork_epoch * SLOTS_PER_EPOCH);
         let view = self.state.read_view(canon_id);
-        if !view.is_pq() {
-            return Feedback::Ignore;
-        }
         for side in [first, second] {
             if !Indexed::has_valid_indices(side) ||
                 Indexed::indices(side).any(|vi| vi >= view.validators.count() as u64)
@@ -3056,7 +3051,7 @@ impl BeaconStateTile {
         };
 
         if topic == GossipTopic::AttesterSlashing &&
-            self.ticker.is_future_epoch(self.spec.pq_fork_epoch)
+            self.ticker.is_future_epoch(self.spec.pq_fork_epoch, MAXIMUM_GOSSIP_CLOCK_DISPARITY)
         {
             return Err(Feedback::Ignore);
         }

@@ -156,7 +156,7 @@ The downloaded directory must contain `config.yaml` and `genesis.ssz`.
 kurtosis files download "$enclave" el_cl_genesis_data "$work/genesis"
 network=$(dirname "$(find "$work/genesis" -name genesis.ssz -print -quit)")
 curl -fsS -H 'Accept: application/octet-stream' "$prysm/eth/v2/debug/beacon/states/head" -o "$work/heze.ssz"
-spec=crates/beacon_state/tile/target/consensus-specs-9954c20cef5b2e7978788f819f6b6e1db1d53a33
+spec=crates/beacon_state/tile/target/consensus-specs-b0ed6f5e2ab2394043b97d2c45f70fc1d4f79dc5
 "$spec/.venv/bin/python" kurtosis/check-orbit.py "$network" --heze-state "$work/heze.ssz"
 ```
 

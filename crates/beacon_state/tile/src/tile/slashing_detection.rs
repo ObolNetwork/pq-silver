@@ -7,7 +7,10 @@ use silver_common::{
 };
 use silver_slashing::{Offence, SignedHeader};
 
-use super::{BeaconStateTile, Producers, block::ParsedBlock, seen_validators::SeenIndices};
+use super::{
+    BeaconStateTile, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, block::ParsedBlock,
+    seen_validators::SeenIndices,
+};
 use crate::error::PrecheckError;
 
 impl BeaconStateTile {
@@ -101,8 +104,12 @@ impl BeaconStateTile {
             }
         }
 
-        let enabled = self.ticker.is_future_epoch(self.spec.gloas_fork_epoch) ||
-            !self.ticker.is_future_epoch(self.spec.pq_fork_epoch);
+        let enabled = self
+            .ticker
+            .is_future_epoch(self.spec.gloas_fork_epoch, MAXIMUM_GOSSIP_CLOCK_DISPARITY) ||
+            !self
+                .ticker
+                .is_future_epoch(self.spec.pq_fork_epoch, MAXIMUM_GOSSIP_CLOCK_DISPARITY);
         let slashable_attester = |index| enabled && slashable(&head, attesters, index);
         let verifiable =
             |epoch| self.spec.fork_version_at(epoch) == head.epoch.fork_version_at(epoch);

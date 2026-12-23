@@ -243,9 +243,8 @@ impl SlotTicker {
         self.millis_since_genesis().saturating_add(disparity_ms) < slot.saturating_mul(self.slot_ms)
     }
 
-    pub fn is_future_epoch(&self, epoch: u64) -> bool {
-        self.duration_since_genesis(self.elapsed() + MAXIMUM_GOSSIP_CLOCK_DISPARITY)
-            .is_none_or(|since| since.as_millis() as u64 / self.slot_ms / SLOTS_PER_EPOCH < epoch)
+    pub fn is_future_epoch(&self, epoch: u64, disparity: Duration) -> bool {
+        self.is_future_slot(epoch.saturating_mul(SLOTS_PER_EPOCH), disparity)
     }
 
     /// Spec `is_past_slot`: `slot` started more than `disparity` ago.
@@ -440,7 +439,6 @@ mod tests {
         assert_eq!((t.current_slot(), t.millis_since_genesis()), (0, 0));
         assert!(t.is_before_attesting_interval(false));
         assert!(t.is_future_slot(1, MAXIMUM_GOSSIP_CLOCK_DISPARITY));
-        assert!(t.is_future_epoch(0));
         let (slot, start) = t.current_slot_start();
         let until_genesis = start.duration_since(Instant::now());
         assert!(slot == 0 && (29..=30).contains(&until_genesis.as_secs()), "{until_genesis:?}");
