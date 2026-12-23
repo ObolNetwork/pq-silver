@@ -21,12 +21,10 @@ fn heze(count: usize) -> BeaconState {
             ..Default::default()
         })
         .collect();
-    BeaconState::for_test(
+    let cfg = SpecConfig::reference();
+    let mut state = BeaconState::for_test(
         EpochStateFinalized::from_state(EpochState {
-            fork: Fork {
-                current_version: SpecConfig::reference().heze_fork_version,
-                ..Default::default()
-            },
+            fork: Fork { current_version: cfg.heze_fork_version, ..Default::default() },
             finalized_checkpoint: Checkpoint {
                 epoch: FINALIZED / SLOTS_PER_EPOCH,
                 ..Default::default()
@@ -35,7 +33,11 @@ fn heze(count: usize) -> BeaconState {
         }),
         &seeds,
         CURRENT * SLOTS_PER_EPOCH,
-    )
+    );
+    state.immutable.gloas_fork_version = cfg.gloas_fork_version;
+    state.immutable.heze_fork_version = cfg.heze_fork_version;
+    state.immutable.pq_fork_version = cfg.pq_fork_version;
+    state
 }
 
 fn plan(count: usize, setup: impl FnOnce(&mut StateWriterView)) -> IzarUpgrade {
