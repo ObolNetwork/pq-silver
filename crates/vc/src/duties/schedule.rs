@@ -1,4 +1,7 @@
-use std::ops::Range;
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use silver_common::{SLOTS_PER_EPOCH, ssz_view::VRFProof};
 use silver_preset::{PTC_SIZE, pq_variant::PTC_SIZE_IZAR};
@@ -39,6 +42,7 @@ pub struct PtcDuty {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fetch {
     Due { from_slot: u64 },
+    RetryAt(Instant),
     InFlight(RequestId),
     Done,
 }
@@ -76,7 +80,11 @@ impl<T> Fetched<T> {
     }
 
     fn is_due(&self, slot: u64) -> bool {
-        matches!(self.fetch, Fetch::Due { from_slot } if from_slot <= slot)
+        match self.fetch {
+            Fetch::Due { from_slot } => from_slot <= slot,
+            Fetch::RetryAt(at) => Instant::now() >= at,
+            _ => false,
+        }
     }
 
     /// A failed answer retries from the next slot.
@@ -331,7 +339,17 @@ impl DutySchedule {
                 [&mut entry.attesters.fetch, &mut entry.proposers.fetch, &mut entry.ptc.fetch]
             {
                 if *fetch == in_flight {
-                    *fetch = Fetch::Due { from_slot: slot + 1 };
+                    // Izar duties cannot be prefetched. The beacon node may still
+                    // be publishing the upgrade when the first proposal is due.
+                    *fetch = if self.pq_epoch != 0 &&
+                        entry.epoch == Some(self.pq_epoch) &&
+                        slot.is_multiple_of(SLOTS_PER_EPOCH) &&
+                        slot / SLOTS_PER_EPOCH == self.pq_epoch
+                    {
+                        Fetch::RetryAt(Instant::now() + Duration::from_millis(100))
+                    } else {
+                        Fetch::Due { from_slot: slot + 1 }
+                    };
                 }
             }
         }
@@ -561,6 +579,37 @@ mod tests {
         assert_eq!(schedule.attesters_at(70), [duty(1, 9, 4, 70)]);
         assert!(schedule.attesters_at(66).is_empty());
         assert!(schedule.attesters_at(NEXT_START + 1).is_empty());
+    }
+
+    #[test]
+    fn izar_duties_retry_within_the_first_slot() {
+        let validators = validators();
+        let mut schedule = DutySchedule::new(true);
+        schedule.pq_epoch = EPOCH;
+        let mut requests = BeaconRequests::default();
+        schedule.roll(EPOCH);
+        schedule.on_head(&head(63, 1, 2));
+        schedule.request_due(64, &validators, &mut requests);
+        let first = sent(&mut requests);
+        assert_eq!(first.len(), 3);
+        let now = Instant::now();
+        for (id, _) in &first {
+            schedule.on_failed(*id, 64);
+        }
+
+        let entry = schedule.entry_mut(EPOCH);
+        for fetch in [&mut entry.attesters.fetch, &mut entry.proposers.fetch, &mut entry.ptc.fetch]
+        {
+            let Fetch::RetryAt(at) = fetch else { panic!("expected an in-slot retry") };
+            assert!(*at > now);
+            *at = now;
+        }
+        schedule.request_due(64, &validators, &mut requests);
+        let retry = sent(&mut requests);
+        assert_eq!(retry.len(), 3);
+        for ((_, path), (_, retried)) in first.iter().zip(retry) {
+            assert_eq!(*path, retried);
+        }
     }
 
     #[test]
