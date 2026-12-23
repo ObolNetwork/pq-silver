@@ -5,22 +5,27 @@ use std::fs;
 mod ef_common;
 
 use ef_common::{preset_tests_dir, snappy_decode};
+use serde::Deserialize;
 use silver_beacon_state::ssz_hash;
 use silver_beacon_state_data::{
     BeaconState, BuilderPqRegistration, FinalizedValidators, HashFormat, PqRegistration,
     SpecConfig, ValidatorPqRegistration, ValidatorsGroup, hash_tree_root_block_header,
+    pq_builder_keys, pq_validator_keys,
 };
 use silver_common::{
     merkle::FixedContainer,
     ssz_hash::{HashedBody, hash_tree_root_body},
     ssz_hash_gloas::ExecutionRequestsView,
+    ssz_hash_pq::ExecutionRequestsPqView,
     ssz_view::{
-        AttestationView, AttesterSlashingView, BEACON_BLOCK_BODY_FIXED, BeaconBlockBodyFuluView,
-        BeaconBlockBodyGloasView, BuilderPqRegistrationRequestView, ExecutionPayloadBidView,
-        ExecutionPayloadEnvelopeView, ExecutionPayloadView, IndexedAttestationView,
-        PayloadAttestationView, ProposerPreferencesView, SignedExecutionPayloadBidView,
-        SignedExecutionPayloadEnvelopeView, SignedProposerPreferencesView,
-        ValidatorPqRegistrationRequestView,
+        AttestationPqView, AttestationView, AttesterSlashingPqView, AttesterSlashingView,
+        BEACON_BLOCK_BODY_FIXED, BeaconBlockBodyFuluView, BeaconBlockBodyGloasView,
+        BeaconBlockBodyPqView, BuilderPqRegistrationRequestView, ExecutionPayloadBidView,
+        ExecutionPayloadEnvelopeView, ExecutionPayloadView, IndexedAttestationPqView,
+        IndexedAttestationView, PayloadAttestationView, ProposerPreferencesView,
+        ProposerSlashingPqView, SignedExecutionPayloadBidPqView, SignedExecutionPayloadBidView,
+        SignedExecutionPayloadEnvelopePqView, SignedExecutionPayloadEnvelopeView,
+        SignedProposerPreferencesView, ValidatorPqRegistrationRequestView,
     },
 };
 use silver_ssz::{
@@ -30,48 +35,48 @@ use silver_ssz::{
 
 fn run_ssz_static(fork: &str, type_name: &str, hash_fn: impl Fn(&[u8]) -> [u8; 32]) {
     let base = preset_tests_dir().join(fork).join("ssz_static").join(type_name);
-    let suites = fs::read_dir(&base)
-        .unwrap_or_else(|e| panic!("{fork}/{type_name}: no ssz_static vectors at {base:?}: {e}"));
-
     let mut pass = 0;
     let mut fail = 0;
-    for suite in suites.flatten() {
-        if !suite.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
+    for (name, dir) in ef_common::iter_test_cases(&base) {
+        let ssz = snappy_decode(&dir.join("serialized.ssz_snappy"));
+        let roots_path = dir.join("roots.yaml");
+        if name.starts_with("ssz_limit/") {
+            let meta: serde_yml::Value =
+                serde_yml::from_slice(&fs::read(dir.join("meta.yaml")).unwrap()).unwrap();
+            let valid = meta["valid"].as_bool().unwrap();
+            assert_eq!(roots_path.is_file(), valid, "{fork}/{type_name}/{name}");
+            if fork == "izar" {
+                let accepted = match type_name {
+                    "Attestation" => AttestationPqView::check_canonical(&ssz),
+                    "IndexedAttestation" => IndexedAttestationPqView::check_canonical(&ssz),
+                    "BeaconBlockBody" => {
+                        BeaconBlockBodyPqView::check_canonical(&ssz) &&
+                            BeaconBlockBodyPqView::check_operation_limits(&ssz).is_ok()
+                    }
+                    "ExecutionRequests" => {
+                        ExecutionRequestsPqView::check_canonical(&ssz) &&
+                            ExecutionRequestsPqView::check_counts(&ssz).is_ok()
+                    }
+                    _ => panic!("missing Izar limit check for {type_name}"),
+                };
+                assert_eq!(accepted, valid, "{fork}/{type_name}/{name}");
+            }
+            if !valid {
+                continue;
+            }
         }
-        let Ok(cases) = fs::read_dir(suite.path()) else { continue };
-        for case in cases.flatten() {
-            if !case.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            let dir = case.path();
-            let roots_path = dir.join("roots.yaml");
-            let ssz_path = dir.join("serialized.ssz_snappy");
-            if !roots_path.exists() || !ssz_path.exists() {
-                continue;
-            }
 
-            let ssz = snappy_decode(&ssz_path);
-            let our_root = hash_fn(&ssz);
-
-            let roots_yaml = fs::read_to_string(&roots_path).unwrap();
-            let expected = parse_root(&roots_yaml);
-
-            if our_root == expected {
-                pass += 1;
-            } else {
-                fail += 1;
-                let name = format!(
-                    "{}/{}",
-                    suite.file_name().to_string_lossy(),
-                    case.file_name().to_string_lossy()
-                );
-                eprintln!(
-                    "{fork}/{type_name}/{name}: got {} expected {}",
-                    hex(&our_root),
-                    hex(&expected)
-                );
-            }
+        let our_root = hash_fn(&ssz);
+        let expected = parse_root(&fs::read_to_string(&roots_path).unwrap());
+        if our_root == expected {
+            pass += 1;
+        } else {
+            fail += 1;
+            eprintln!(
+                "{fork}/{type_name}/{name}: got {} expected {}",
+                hex(&our_root),
+                hex(&expected)
+            );
         }
     }
     eprintln!("{fork}/{type_name}: {pass} passed, {fail} failed");
@@ -487,8 +492,8 @@ fn heze_builder_pq_registration() {
 }
 
 #[test]
-fn pq_validator() {
-    run_ssz_static("pq", "Validator", |ssz| {
+fn izar_validator() {
+    run_ssz_static("izar", "Validator", |ssz| {
         let validators = FinalizedValidators::try_new_xmss(ssz).unwrap();
         assert_eq!(validators.validator_count(), 1);
         let mut group = ValidatorsGroup::new(validators, HashFormat::Progressive);
@@ -497,13 +502,110 @@ fn pq_validator() {
 }
 
 #[test]
-fn pq_beacon_state() {
-    run_ssz_static("pq", "BeaconState", |ssz| {
-        let mut state = BeaconState::decompose_pq(ssz, &SpecConfig::reference()).unwrap();
-        let mut encoded = Vec::new();
-        state.encode_ssz(&mut encoded).unwrap();
-        assert!(encoded == ssz);
-        let id = state.roll_fresh();
-        ssz_hash::hash_tree_root_state(&state.read_view(id))
-    });
+fn izar_beacon_state() {
+    #[derive(Deserialize)]
+    struct State {
+        validators: Vec<Validator>,
+        builders: Vec<Builder>,
+    }
+    #[derive(Deserialize)]
+    struct Validator {
+        pubkey: String,
+        vrf_root: String,
+    }
+    #[derive(Deserialize)]
+    struct Builder {
+        pubkey: String,
+    }
+    let base = preset_tests_dir().join("izar/ssz_static/BeaconState");
+    for (name, dir) in ef_common::iter_test_cases(&base) {
+        let ssz = snappy_decode(&dir.join("serialized.ssz_snappy"));
+        if name.starts_with("ssz_limit/") {
+            let result = BeaconState::decompose_pq(&ssz, &SpecConfig::reference());
+            assert_eq!(
+                result.is_ok(),
+                dir.join("roots.yaml").exists(),
+                "{name}: {:?}",
+                result.err()
+            );
+            continue;
+        }
+        // Random SSZ states have unrelated column lengths and out-of-range indices.
+        let state: State =
+            serde_yml::from_slice(&fs::read(dir.join("value.yaml")).unwrap()).unwrap();
+        let validators = pq_validator_keys(&ssz).unwrap();
+        assert!(
+            validators
+                .map(|(key, vrf)| (
+                    format!("0x{}", hex::encode(key)),
+                    format!("0x{}", hex::encode(vrf))
+                ))
+                .eq(state.validators.into_iter().map(|v| (v.pubkey, v.vrf_root))),
+            "{name}"
+        );
+        let builders = pq_builder_keys(&ssz).unwrap();
+        assert!(
+            builders
+                .map(|key| format!("0x{}", hex::encode(key)))
+                .eq(state.builders.into_iter().map(|b| b.pubkey)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn izar_beacon_block_body() {
+    run_ssz_static("izar", "BeaconBlockBody", BeaconBlockBodyPqView::hash_tree_root);
+}
+
+#[test]
+fn izar_attestation() {
+    run_ssz_static("izar", "Attestation", AttestationPqView::hash_tree_root);
+}
+
+#[test]
+fn izar_indexed_attestation() {
+    run_ssz_static("izar", "IndexedAttestation", IndexedAttestationPqView::hash_tree_root);
+}
+
+#[test]
+fn izar_attester_slashing() {
+    run_ssz_static("izar", "AttesterSlashing", AttesterSlashingPqView::hash_tree_root);
+}
+
+#[test]
+fn izar_proposer_slashing() {
+    run_ssz_static("izar", "ProposerSlashing", ProposerSlashingPqView::hash_tree_root);
+}
+
+#[test]
+fn izar_execution_requests() {
+    run_ssz_static("izar", "ExecutionRequests", ExecutionRequestsPqView::hash_tree_root);
+}
+
+#[test]
+fn izar_signed_execution_payload_bid() {
+    run_ssz_static(
+        "izar",
+        "SignedExecutionPayloadBid",
+        SignedExecutionPayloadBidPqView::hash_tree_root,
+    );
+}
+
+#[test]
+fn izar_signed_execution_payload_envelope() {
+    run_ssz_static(
+        "izar",
+        "SignedExecutionPayloadEnvelope",
+        SignedExecutionPayloadEnvelopePqView::hash_tree_root,
+    );
+}
+
+#[test]
+fn izar_execution_payload_envelope() {
+    run_ssz_static(
+        "izar",
+        "ExecutionPayloadEnvelope",
+        ExecutionPayloadEnvelopeView::hash_tree_root_pq,
+    );
 }

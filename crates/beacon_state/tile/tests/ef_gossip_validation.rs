@@ -2,10 +2,6 @@
 //! EF `gossip_validation` vector harness: build a store from `state.ssz_snappy`
 //! plus the `blocks` setup list, then feed each message through the tile's
 //! gossip handler for its topic and compare the `Feedback` with `expected`.
-//!
-//! The `data_column_sidecar` topic runs through a columns tile reading the same
-//! beacon state. Topics silver does not validate are skipped and listed: it
-//! serves neither bids nor proposer preferences, and partial columns are out.
 
 mod ef_common;
 
@@ -22,7 +18,7 @@ use ef_common::{
 };
 use flux::spine::SpineAdapter;
 use serde::Deserialize;
-use silver_beacon_state::{BeaconStateTile, Feedback, SlotTicker};
+use silver_beacon_state::{BeaconStateTile, Feedback, SlotTicker, stf::envelope_layout};
 use silver_beacon_state_data::{
     BeaconState, BlobParameters, BodyFork, Checkpoint, SLOTS_PER_EPOCH, SpecConfig,
 };
@@ -32,24 +28,28 @@ use silver_common::{
     TCacheTable, TProducer, block_root,
     ssz_view::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, SignedBeaconBlockPqView,
-        SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView,
+        SignedBeaconBlockView,
     },
     test_util::ShmemDir,
 };
 
-const HANDLED_TOPICS: &[&str] = &[
+const COMMON_TOPICS: &[&str] = &[
     "beacon_block",
     "beacon_attestation",
-    "beacon_aggregate_and_proof",
-    "voluntary_exit",
     "proposer_slashing",
     "attester_slashing",
+    "data_column_sidecar",
+];
+const BLS_TOPICS: &[&str] = &[
+    "beacon_aggregate_and_proof",
+    "voluntary_exit",
     "bls_to_execution_change",
     "sync_committee_message",
     "sync_committee_contribution_and_proof",
+];
+const GLOAS_TOPICS: &[&str] = &[
     "execution_payload_envelope",
     "payload_attestation_message",
-    "data_column_sidecar",
     "proposer_preferences",
     "execution_payload_bid",
 ];
@@ -297,7 +297,8 @@ fn import_setup(
                 // bid `gas_limit` after building the block and records it only
                 // in the envelope. Mirror it so the envelope matches its state.
                 let envelope = case_file(dir, payload);
-                let message = SignedExecutionPayloadEnvelopeView::message(&envelope);
+                let message =
+                    envelope_layout(&envelope).unwrap().envelope_message(&envelope).unwrap();
                 let payload = ExecutionPayloadEnvelopeView::payload(message);
                 tile.ef_set_state_bid_gas_limit(&root, ExecutionPayloadView::gas_limit(payload));
             }
@@ -385,7 +386,7 @@ fn accepts_finalized_payload(tile: &BeaconStateTile, msg: &Message, ssz: &[u8], 
     envelope &&
         (msg.expected.as_str(), got) == ("ignore", "valid") &&
         *ExecutionPayloadEnvelopeView::beacon_block_root(
-            SignedExecutionPayloadEnvelopeView::message(ssz),
+            envelope_layout(ssz).unwrap().envelope_message(ssz).unwrap(),
         ) == tile.ef_fork_choice().finalized_checkpoint().root
 }
 
@@ -457,15 +458,25 @@ fn run_fork(fork: &str, body_fork: BodyFork) {
     let mut skipped = Vec::new();
     let mut skipped_cases = Vec::new();
     let base = networking_dir(fork);
+    let mut topics = COMMON_TOPICS.to_vec();
+    if body_fork != BodyFork::Pq {
+        topics.extend_from_slice(BLS_TOPICS);
+    }
+    if body_fork.since_gloas() {
+        topics.extend_from_slice(GLOAS_TOPICS);
+    }
+    for topic in &topics {
+        let dir = base.join(format!("gossip_{topic}"));
+        assert!(dir.is_dir(), "missing {}", dir.display());
+    }
     for entry in std::fs::read_dir(&base).unwrap().flatten() {
         let handler = entry.file_name().to_string_lossy().into_owned();
         let Some(topic) = handler.strip_prefix("gossip_") else { continue };
-        if !HANDLED_TOPICS.contains(&topic) {
+        if !topics.contains(&topic) {
             skipped.push(handler.clone());
             continue;
         }
         let cases = iter_test_cases(&entry.path());
-        assert!(!cases.is_empty(), "{fork}/{handler}: no cases");
         for (name, dir) in &cases {
             match run_case(dir, body_fork) {
                 Err(why) => skipped_cases.push(format!("{handler}/{name}: {why}")),
@@ -514,10 +525,6 @@ fn heze_gossip_validation() {
 }
 
 #[test]
-fn pq_gossip_validation() {
-    let base = networking_dir("pq").join("gossip_beacon_attestation");
-    for (name, dir) in iter_test_cases(&base) {
-        let mismatches = run_case(&dir, BodyFork::Pq).expect("supported PQ setup");
-        assert!(mismatches.is_empty(), "{name}: {mismatches:?}");
-    }
+fn izar_gossip_validation() {
+    run_fork("izar", BodyFork::Pq);
 }

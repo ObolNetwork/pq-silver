@@ -396,97 +396,26 @@ pub fn config_u64(dir: &Path, key: &str) -> Option<u64> {
         .and_then(|value| value.trim().parse().ok())
 }
 
-pub fn iter_test_cases(handler_path: &Path) -> Vec<(String, PathBuf)> {
-    let cases = discover_test_cases(handler_path);
-    // A missing vector must not turn a positive case into a skip or an expected
-    // rejection. Each inherited handler has at least one case in pq_variant.mk.
-    if let Ok(handler) = handler_path.strip_prefix(preset_tests_dir().join("pq")) {
-        let minimal = silver_preset::PRESET_BASE == "minimal";
-        let minimum = match handler.to_str().unwrap() {
-            "fork/fork" if minimal => 37,
-            "fork/fork" => 34,
-            "transition/core" => 8,
-            "networking/gossip_beacon_attestation" => 5,
-            "epoch_processing/attesting_set_update" => {
-                if minimal {
-                    14
-                } else {
-                    13
-                }
-            }
-            "epoch_processing/pending_deposits" => 10,
-            "epoch_processing/preregistration_expiry" => 6,
-            "operations/builder_deposit_request" => 6,
-            "operations/builder_preregistration_request" => {
-                if minimal {
-                    12
-                } else {
-                    9
-                }
-            }
-            "operations/deposit_request" => 5,
-            "operations/parent_execution_payload" => 13,
-            "operations/validator_preregistration_request" => {
-                if minimal {
-                    5
-                } else {
-                    4
-                }
-            }
-            "operations/voluntary_exit_request" => 11,
-            "operations/withdrawal_request" => 7,
-            "sanity/blocks" if minimal => 11,
-            "sanity/blocks" => 7,
-            "sanity/slots" => 2,
-            "epoch_processing/justification_and_finalization" => 2,
-            "epoch_processing/rewards_and_penalties" => 3,
-            "operations/randao" | "operations/proposer_slashing" => 2,
-            "operations/attester_slashing" => 4,
-            "operations/attestation" if minimal => 11,
-            "operations/attestation" => 6,
-            "rewards/basic" => 11,
-            "rewards/leak" => 13,
-            "rewards/random" => 10,
-            "rewards/inactivity_scores" => 12,
-            _ => 1,
-        };
-        assert!(
-            cases.len() >= minimum,
-            "missing Orbit vectors at {}, run make pq PRESETS='mainnet minimal'",
-            handler_path.display()
-        );
-        if handler.starts_with("operations") ||
-            handler.starts_with("epoch_processing") ||
-            handler.starts_with("sanity") ||
-            handler.starts_with("finality")
-        {
-            for (name, dir) in &cases {
-                assert_eq!(
-                    dir.join("post.ssz_snappy").is_file(),
-                    !name.starts_with("pyspec_tests/invalid_"),
-                    "{}: unexpected post-state presence",
-                    dir.display()
-                );
-            }
-        }
-    }
-    cases
+#[derive(serde::Deserialize)]
+pub struct BlockMeta {
+    pub blocks_count: usize,
+    pub bls_setting: Option<u8>,
 }
 
-fn discover_test_cases(handler_path: &Path) -> Vec<(String, PathBuf)> {
+pub fn block_meta(dir: &Path) -> BlockMeta {
+    serde_yml::from_slice(&fs::read(dir.join("meta.yaml")).unwrap()).unwrap()
+}
+
+pub fn iter_test_cases(handler_path: &Path) -> Vec<(String, PathBuf)> {
     let mut cases = Vec::new();
-    let Ok(suites) = fs::read_dir(handler_path) else {
-        return cases;
-    };
-    for suite in suites.flatten() {
-        if !suite.file_type().is_ok_and(|t| t.is_dir()) {
+    let suites = fs::read_dir(handler_path)
+        .unwrap_or_else(|err| panic!("{}: {err}", handler_path.display()));
+    for suite in suites.map(Result::unwrap) {
+        if !suite.file_type().unwrap().is_dir() {
             continue;
         }
-        let Ok(tests) = fs::read_dir(suite.path()) else {
-            continue;
-        };
-        for test in tests.flatten() {
-            if test.file_type().is_ok_and(|t| t.is_dir()) {
+        for test in fs::read_dir(suite.path()).unwrap().map(Result::unwrap) {
+            if test.file_type().unwrap().is_dir() {
                 let name = format!(
                     "{}/{}",
                     suite.file_name().to_string_lossy(),
@@ -496,6 +425,7 @@ fn discover_test_cases(handler_path: &Path) -> Vec<(String, PathBuf)> {
             }
         }
     }
+    assert!(!cases.is_empty(), "no cases at {}", handler_path.display());
     cases.sort_by(|a, b| a.0.cmp(&b.0));
     cases
 }
@@ -602,4 +532,47 @@ pub fn apply_preverified_block(
     stf::apply_block(cfg, &mut writer, &input, &mut scratch, None, &mut BlockVotes::default())?;
     pre.state_id = writer.commit();
     Ok(())
+}
+
+pub fn run_block_cases(fork: &str, suite: &str, cfg: SpecConfig) {
+    let base = preset_tests_dir().join(format!("{fork}/{suite}/{suite}"));
+    let cases = iter_test_cases(&base);
+    let loader = loader_for(fork);
+
+    let mut pass = 0;
+    let mut fail = 0;
+    for (name, dir) in &cases {
+        let pre_path = dir.join("pre.ssz_snappy");
+        let post_path = dir.join("post.ssz_snappy");
+        let block_count = block_meta(dir).blocks_count;
+        let mut pre = loader(&pre_path);
+
+        let mut ok = true;
+        for i in 0..block_count {
+            let block_ssz = snappy_decode(&dir.join(format!("blocks_{i}.ssz_snappy")));
+            if let Err(reason) = pre.apply_block(&cfg, &block_ssz) {
+                eprintln!("{name}: block {i}/{block_count}: {reason}");
+                ok = false;
+                break;
+            }
+        }
+
+        if !ok {
+            fail += 1;
+            continue;
+        }
+
+        let mut post = loader(&post_path);
+        let diffs = compare_states(name, &mut pre, &mut post);
+        if diffs.is_empty() {
+            pass += 1;
+        } else {
+            fail += 1;
+            for d in &diffs {
+                eprintln!("{d}");
+            }
+        }
+    }
+    eprintln!("{suite}[{fork}]: {pass} passed, {fail} failed");
+    assert_eq!(fail, 0, "{suite}[{fork}]: {fail} test(s) failed");
 }

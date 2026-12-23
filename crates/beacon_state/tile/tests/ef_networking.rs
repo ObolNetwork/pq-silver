@@ -18,12 +18,14 @@ fn heze_get_custody_groups() {
     get_custody_groups("heze");
 }
 
+#[test]
+fn izar_get_custody_groups() {
+    get_custody_groups("izar");
+}
+
 fn get_custody_groups(fork: &str) {
     let base = preset_tests_dir().join(fork).join("networking/get_custody_groups/pyspec_tests");
-    let Ok(cases) = fs::read_dir(&base) else {
-        eprintln!("get_custody_groups: no test cases, skipping");
-        return;
-    };
+    let cases = fs::read_dir(&base).unwrap_or_else(|e| panic!("{}: {e}", base.display()));
 
     let mut pass = 0;
     let mut fail = 0;
@@ -31,7 +33,7 @@ fn get_custody_groups(fork: &str) {
         if !case.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let Ok(meta) = fs::read_to_string(case.path().join("meta.yaml")) else { continue };
+        let meta = fs::read_to_string(case.path().join("meta.yaml")).unwrap();
 
         let node_id = NodeId::new(&parse_u256_be(field_after(&meta, "node_id:")));
         let count = first_uint(field_after(&meta, "custody_group_count:")) as u8;
@@ -54,6 +56,7 @@ fn get_custody_groups(fork: &str) {
         }
     }
     eprintln!("get_custody_groups: {pass} passed, {fail} failed");
+    assert!(pass + fail > 0, "no cases at {}", base.display());
     assert_eq!(fail, 0, "get_custody_groups: {fail} test(s) failed");
 }
 
@@ -67,14 +70,16 @@ fn heze_compute_columns_for_custody_group() {
     compute_columns_for_custody_group("heze");
 }
 
+#[test]
+fn izar_compute_columns_for_custody_group() {
+    compute_columns_for_custody_group("izar");
+}
+
 fn compute_columns_for_custody_group(fork: &str) {
     let base = preset_tests_dir()
         .join(fork)
         .join("networking/compute_columns_for_custody_group/pyspec_tests");
-    let Ok(cases) = fs::read_dir(&base) else {
-        eprintln!("compute_columns_for_custody_group: no test cases, skipping");
-        return;
-    };
+    let cases = fs::read_dir(&base).unwrap_or_else(|e| panic!("{}: {e}", base.display()));
 
     let mut pass = 0;
     let mut fail = 0;
@@ -82,7 +87,7 @@ fn compute_columns_for_custody_group(fork: &str) {
         if !case.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let Ok(meta) = fs::read_to_string(case.path().join("meta.yaml")) else { continue };
+        let meta = fs::read_to_string(case.path().join("meta.yaml")).unwrap();
 
         let group = first_uint(field_after(&meta, "custody_group:"));
         let expected = parse_uint_list(field_after(&meta, "result:"));
@@ -97,6 +102,7 @@ fn compute_columns_for_custody_group(fork: &str) {
         }
     }
     eprintln!("compute_columns_for_custody_group: {pass} passed, {fail} failed");
+    assert!(pass + fail > 0, "no cases at {}", base.display());
     assert_eq!(fail, 0, "compute_columns_for_custody_group: {fail} test(s) failed");
 }
 

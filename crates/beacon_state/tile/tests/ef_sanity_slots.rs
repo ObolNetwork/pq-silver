@@ -32,29 +32,22 @@ fn heze_sanity_slots() {
 }
 
 #[test]
-fn pq_sanity_slots() {
-    sanity_slots_fork("pq", pq_config());
+fn izar_sanity_slots() {
+    sanity_slots_fork("izar", pq_config());
 }
 
 fn sanity_slots_fork(fork: &str, cfg: SpecConfig) {
     let base = preset_tests_dir().join(fork).join("sanity").join("slots");
     let cases = iter_test_cases(&base);
-    if cases.is_empty() {
-        eprintln!("sanity_slots[{fork}]: no test cases at {}, skipping", base.display());
-        return;
-    }
     let loader = loader_for(fork);
 
     let mut pass = 0;
     let mut fail = 0;
     for (name, dir) in &cases {
         let cfg =
-            if fork == "pq" { Network::Devnet(dir.clone()).spec().unwrap() } else { cfg.clone() };
+            if fork == "izar" { Network::Devnet(dir.clone()).spec().unwrap() } else { cfg.clone() };
         let pre_path = dir.join("pre.ssz_snappy");
         let post_path = dir.join("post.ssz_snappy");
-        if !post_path.exists() {
-            continue;
-        }
 
         let slots_raw = fs::read_to_string(dir.join("slots.yaml"))
             .unwrap_or_else(|e| panic!("{name}: slots.yaml: {e}"));

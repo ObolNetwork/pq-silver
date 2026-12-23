@@ -72,7 +72,7 @@ impl ProductionRig {
     }
 
     fn on(layout: SignedBlockLayout, fixture: &str) -> Self {
-        let fork = if layout == SignedBlockLayout::Pq { "pq" } else { "gloas" };
+        let fork = if layout == SignedBlockLayout::Pq { "izar" } else { "gloas" };
         let (pre, block, _) = sanity_fixture_of(fork, fixture);
         Self::from_fixture(layout, &pre, &block)
     }

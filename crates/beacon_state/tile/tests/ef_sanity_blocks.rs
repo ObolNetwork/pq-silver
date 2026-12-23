@@ -8,7 +8,11 @@ use ef_common::{
     compare_states, iter_test_cases, load_state, loader_for, pq_config, preset_tests_dir,
     snappy_decode,
 };
-use silver_beacon_state::stf::{self, BlockInput, BlockVotes, ShufflingRef, StfScratch};
+use silver_beacon_state::{
+    Error,
+    error::AttestationError,
+    stf::{self, BlockInput, BlockVotes, ShufflingRef, StfScratch},
+};
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BeaconState, BlockBodyError, BodyFork, BodyOffsets, OperationKind,
     SLOTS_PER_EPOCH, SpecConfig, hash_tree_root_block_header,
@@ -42,8 +46,17 @@ fn heze_sanity_blocks() {
 }
 
 #[test]
-fn pq_sanity_blocks() {
-    sanity_blocks_fork("pq", pq_config());
+fn izar_sanity_blocks() {
+    sanity_blocks_fork("izar", pq_config());
+}
+
+#[test]
+fn orbit_signed_block() {
+    let dir = orbit_case();
+    let mut pre = loader_for("izar")(&dir.join("pre.ssz_snappy"));
+    pre.apply_block(&pq_config(), &ef_common::case_file(&dir, "blocks_0")).unwrap();
+    let mut post = loader_for("izar")(&dir.join("post.ssz_snappy"));
+    assert_eq!(pre.state_root(), post.state_root());
 }
 
 fn orbit_case() -> PathBuf {
@@ -51,7 +64,7 @@ fn orbit_case() -> PathBuf {
 }
 
 #[test]
-fn pq_genesis_round_trip() {
+fn izar_genesis_round_trip() {
     let dir = orbit_case();
     let roots: std::collections::BTreeMap<String, String> =
         serde_yml::from_str(&fs::read_to_string(dir.join("roots.yaml")).expect("run make pq"))
@@ -145,13 +158,11 @@ fn pq_genesis_round_trip() {
 }
 
 #[test]
-fn pq_rejects_invalid_signatures() {
-    use silver_beacon_state::{Error, error::AttestationError};
-
+fn izar_rejects_invalid_signatures() {
     let dir = orbit_case();
     let cfg = pq_config();
     let reject = |name| {
-        let mut pre = loader_for("pq")(&dir.join("pre.ssz_snappy"));
+        let mut pre = loader_for("izar")(&dir.join("pre.ssz_snappy"));
         let block = ef_common::case_file(&dir, name);
         let mut fork = pre.bs.fork_writer(pre.state_id);
         stf::apply_signed_block_debug(&cfg, &mut fork, &block).expect_err(name)
@@ -252,57 +263,38 @@ fn apply_unsigned_pq_fixture(
         ) => return Err(error.to_string()),
         Err(error) => panic!("unexpected failure in unsigned PQ fixture: {error}"),
     };
-    ef_common::apply_preverified_block(cfg, pre, layout, block, body)
-        .expect("an unsigned PQ fixture within the stateless budgets must transition");
-    Ok(())
+    match ef_common::apply_preverified_block(cfg, pre, layout, block, body) {
+        Ok(()) => Ok(()),
+        Err(error @ Error::InvalidAttestation(AttestationError::TooManyOrbitSignatures { .. })) => {
+            Err(error.to_string())
+        }
+        Err(error) => panic!("unexpected failure in unsigned Izar fixture: {error}"),
+    }
 }
 
 fn sanity_blocks_fork(fork: &str, cfg: SpecConfig) {
     let base = preset_tests_dir().join(format!("{fork}/sanity/blocks"));
     let cases = iter_test_cases(&base);
-    if cases.is_empty() {
-        eprintln!("sanity_blocks[{fork}]: no test cases, skipping");
-        return;
-    }
     let loader = loader_for(fork);
 
     let mut pass = 0;
     let mut fail = 0;
-    let skip = 0;
     for (name, dir) in &cases {
-        let cfg =
-            if fork == "pq" { Network::Devnet(dir.clone()).spec().unwrap() } else { cfg.clone() };
-        let unsigned = if fork == "pq" {
-            let meta: serde_yml::Value =
-                serde_yml::from_str(&fs::read_to_string(dir.join("meta.yaml")).unwrap()).unwrap();
-            meta["bls_setting"].as_u64() == Some(2)
+        let cfg = if fork == "izar" && dir.join("config.yaml").is_file() {
+            Network::Devnet(dir.clone()).spec().unwrap()
         } else {
-            false
+            cfg.clone()
         };
+        let meta = ef_common::block_meta(dir);
+        let unsigned = fork == "izar" && meta.bls_setting == Some(2);
         let pre_path = dir.join("pre.ssz_snappy");
         let post_path = dir.join("post.ssz_snappy");
         let expect_failure = !post_path.exists();
 
-        // Count block files.
-        let mut block_count = 0;
-        while dir.join(format!("blocks_{block_count}.ssz_snappy")).exists() {
-            block_count += 1;
-        }
-        if block_count == 0 {
-            // Try meta.yaml for block count.
-            if let Ok(meta) = fs::read_to_string(dir.join("meta.yaml")) {
-                for line in meta.lines() {
-                    if let Some(n) = line.strip_prefix("blocks_count:") {
-                        block_count = n.trim().parse().unwrap_or(0);
-                    }
-                }
-            }
-        }
-
         let mut pre = loader(&pre_path);
 
         let mut block_rejected = false;
-        for i in 0..block_count {
+        for i in 0..meta.blocks_count {
             let block_ssz = snappy_decode(&dir.join(format!("blocks_{i}.ssz_snappy")));
             let result = if unsigned {
                 apply_unsigned_pq_fixture(&cfg, &mut pre, &block_ssz)
@@ -344,6 +336,6 @@ fn sanity_blocks_fork(fork: &str, cfg: SpecConfig) {
             }
         }
     }
-    eprintln!("sanity_blocks[{fork}]: {pass} passed, {fail} failed, {skip} skipped");
+    eprintln!("sanity_blocks[{fork}]: {pass} passed, {fail} failed");
     assert_eq!(fail, 0, "sanity_blocks[{fork}]: {fail} test(s) failed");
 }

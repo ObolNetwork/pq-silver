@@ -14,8 +14,8 @@ use silver_beacon_state::{
     stf::{self, ShufflingRef},
 };
 use silver_beacon_state_data::{
-    BeaconBlockHeader, BodyFork, BodyOffsets, Payload, SLOTS_PER_EPOCH, SpecConfig, bls::SigBatch,
-    hash_tree_root_block_header,
+    BeaconBlockHeader, BeaconState, BodyFork, BodyOffsets, DecomposeError, Payload,
+    SLOTS_PER_EPOCH, SpecConfig, bls::SigBatch, hash_tree_root_block_header,
 };
 use silver_common::ssz_view::{
     AttesterSlashingPqView, BEACON_BLOCK_BODY_FIXED, BeaconBlockBodyFuluView,
@@ -37,7 +37,7 @@ fn fork_cfg(fork: &str) -> SpecConfig {
     match fork {
         "fulu" => {}
         "gloas" => cfg.gloas_fork_epoch = 0,
-        "pq" => return pq_config(),
+        "izar" => return pq_config(),
         "heze" => {
             cfg.gloas_fork_epoch = 0;
             cfg.heze_fork_epoch = 0;
@@ -51,7 +51,7 @@ fn body_fork(fork: &str) -> BodyFork {
     match fork {
         "gloas" => BodyFork::Gloas,
         "heze" => BodyFork::Heze,
-        "pq" => BodyFork::Pq,
+        "izar" => BodyFork::Pq,
         _ => panic!("no body layout for {fork}"),
     }
 }
@@ -80,10 +80,6 @@ fn operations_handler_cases(
     let base = preset_tests_dir().join(fork).join("operations").join(handler_name);
     let loader = loader_for(fork);
     let cases = iter_test_cases(&base);
-    if cases.is_empty() {
-        eprintln!("{handler_name}: no test cases, skipping");
-        return;
-    }
 
     let mut pass = 0;
     let mut fail = 0;
@@ -92,11 +88,6 @@ fn operations_handler_cases(
         let pre_path = dir.join("pre.ssz_snappy");
         let post_path = dir.join("post.ssz_snappy");
         let op_path = dir.join(format!("{operation_file}.ssz_snappy"));
-
-        if !op_path.exists() {
-            skip += 1;
-            continue;
-        }
 
         let mut pre = loader(&pre_path);
         let op_ssz = snappy_decode(&op_path);
@@ -146,7 +137,7 @@ fn operations_handler_cases(
         }
     }
     eprintln!("{handler_name}: {pass} passed, {fail} failed, {skip} skipped");
-    if fork == "pq" {
+    if fork == "izar" {
         assert_eq!(skip, 0, "{handler_name}: skipped Orbit cases");
     }
     assert_eq!(fail, 0, "{handler_name}: {fail} test(s) failed");
@@ -200,13 +191,18 @@ fn fulu_attester_slashing() {
 }
 
 #[test]
+fn gloas_attester_slashing() {
+    attester_slashing("gloas");
+}
+
+#[test]
 fn heze_attester_slashing() {
     attester_slashing("heze");
 }
 
 #[test]
-fn pq_attester_slashing() {
-    attester_slashing("pq");
+fn izar_attester_slashing() {
+    attester_slashing("izar");
 }
 
 fn attester_slashing(fork: &str) {
@@ -217,7 +213,7 @@ fn attester_slashing(fork: &str) {
         list.extend_from_slice(&4u32.to_le_bytes());
         list.extend_from_slice(op);
         let rv = s.bs.read_view(s.state_id);
-        if fork == "pq" {
+        if fork == "izar" {
             if !AttesterSlashingPqView::check_canonical(op) {
                 return false;
             }
@@ -299,7 +295,7 @@ fn run_attestation(s: &mut LoadedState, op: &[u8]) -> bool {
 }
 
 #[test]
-fn pq_attestation() {
+fn izar_attestation() {
     pq_handler("attestation", "attestation", true, run_attestation);
 }
 
@@ -524,10 +520,6 @@ fn fulu_first_payload_with_bad_parent_hash_is_rejected() {
     let dir = preset_tests_dir().join(
         "fulu/operations/execution_payload/pyspec_tests/invalid_bad_parent_hash_first_payload",
     );
-    if !dir.exists() {
-        eprintln!("fulu_first_payload_with_bad_parent_hash_is_rejected: no vector, skipping");
-        return;
-    }
     let cfg = SpecConfig::reference();
     let mut s = load_state(&dir.join("pre.ssz_snappy"));
     let body = snappy_decode(&dir.join("body.ssz_snappy"));
@@ -709,17 +701,33 @@ fn withdrawals(fork: &str) {
     let base = preset_tests_dir().join(fork).join("operations/withdrawals");
     let loader = loader_for(fork);
     let cases = iter_test_cases(&base);
-    if cases.is_empty() {
-        eprintln!("{fork} withdrawals: no test cases, skipping");
-        return;
-    }
     let mut fail = 0;
     for (name, dir) in &cases {
         let post_path = dir.join("post.ssz_snappy");
+        let pre_path = dir.join("pre.ssz_snappy");
         if !post_path.exists() {
+            // Silver enforces registry bounds at checkpoint admission, before the STF.
+            let expected = match name.as_str() {
+                "pyspec_tests/invalid_builder_index_pending" => {
+                    "builder_pending_withdrawals.builder_index"
+                }
+                "pyspec_tests/invalid_builder_index_sweep" => "next_withdrawal_builder_index",
+                "pyspec_tests/invalid_validator_index_pending_partial" => {
+                    "pending_partial_withdrawals.index"
+                }
+                "pyspec_tests/invalid_validator_index_sweep" => "next_withdrawal_validator_index",
+                _ => panic!("{name}: missing post-state"),
+            };
+            let result =
+                BeaconState::from_checkpoint(&snappy_decode(&pre_path), &fork_cfg(fork), &[]);
+            assert!(
+                matches!(result, Err(DecomposeError::IndexOutOfRange { field, .. }) if field == expected),
+                "{name}: {:?}",
+                result.err()
+            );
             continue;
         }
-        let mut pre = loader(&dir.join("pre.ssz_snappy"));
+        let mut pre = loader(&pre_path);
         pre.with_view(stf::process_withdrawals_gloas);
         let mut post = loader(&post_path);
         let diffs = compare_states(name, &mut pre, &mut post);
@@ -746,7 +754,7 @@ fn heze_parent_execution_payload() {
 fn parent_execution_payload(fork: &str) {
     operations_handler_cases(fork, "parent_execution_payload", "block", true, |dir, s, op| {
         let mut cfg = fork_cfg(fork);
-        if fork == "pq" {
+        if fork == "izar" {
             // At the boundary a Heze parent commits to the shorter requests container.
             cfg.pq_fork_epoch = config_u64(dir, "IZAR_FORK_EPOCH").expect("IZAR_FORK_EPOCH");
         }
@@ -827,10 +835,6 @@ fn payload_attestation(fork: &str) {
 #[test]
 fn gloas_payload_attestation_rejects_max_slot() {
     let dir = preset_tests_dir().join("gloas/operations/payload_attestation/pyspec_tests/process_payload_attestation_payload_present");
-    if !dir.exists() {
-        eprintln!("gloas_payload_attestation_rejects_max_slot: no vector, skipping");
-        return;
-    }
     let mut s = loader_for("gloas")(&dir.join("pre.ssz_snappy"));
     let mut op = snappy_decode(&dir.join("payload_attestation.ssz_snappy"));
     let slot_at = PTC_AGGREGATION_BITS_SIZE + 32;
@@ -882,26 +886,26 @@ fn pq_handler(
     detects_reject: bool,
     run: impl Fn(&mut LoadedState, &[u8]) -> bool,
 ) {
-    operations_handler_fork("pq", handler_name, operation_file, detects_reject, run);
+    operations_handler_fork("izar", handler_name, operation_file, detects_reject, run);
 }
 
 #[test]
-fn pq_block_header() {
-    block_header("pq", BodyFork::Pq);
+fn izar_block_header() {
+    block_header("izar", BodyFork::Pq);
 }
 
 #[test]
-fn pq_builder_deposit_request() {
-    builder_deposit_request("pq");
+fn izar_builder_deposit_request() {
+    builder_deposit_request("izar");
 }
 
 #[test]
-fn pq_builder_exit_request() {
-    builder_exit_request("pq");
+fn izar_builder_exit_request() {
+    builder_exit_request("izar");
 }
 
 #[test]
-fn pq_consolidation_request() {
+fn izar_consolidation_request() {
     let cfg = pq_config();
     pq_handler("consolidation_request", "consolidation_request", false, move |s, op| {
         s.with_view(|view| stf::process_consolidation_requests(view, &cfg, op));
@@ -910,7 +914,7 @@ fn pq_consolidation_request() {
 }
 
 #[test]
-fn pq_deposit_request() {
+fn izar_deposit_request() {
     pq_handler("deposit_request", "deposit_request", false, |s, op| {
         s.with_view(|view| stf::process_deposit_requests(view, op));
         true
@@ -918,9 +922,21 @@ fn pq_deposit_request() {
 }
 
 #[test]
-fn pq_execution_payload_bid() {
+fn izar_execution_payload_bid() {
     let cfg = pq_config();
     pq_handler("execution_payload_bid", "execution_payload_bid", true, move |s, op| {
+        let rv = s.bs.read_view(s.state_id);
+        if stf::verify_execution_payload_bid_signature_pq(
+            rv.imm,
+            &rv.epoch,
+            &rv.builders,
+            op,
+            s.slot() / SLOTS_PER_EPOCH,
+        )
+        .is_err()
+        {
+            return false;
+        }
         s.with_view_and_epoch(|view, e| {
             stf::process_execution_payload_bid(view, e, &cfg, op).is_ok()
         })
@@ -928,12 +944,12 @@ fn pq_execution_payload_bid() {
 }
 
 #[test]
-fn pq_parent_execution_payload() {
-    parent_execution_payload("pq");
+fn izar_parent_execution_payload() {
+    parent_execution_payload("izar");
 }
 
 #[test]
-fn pq_proposer_slashing() {
+fn izar_proposer_slashing() {
     let cfg = pq_config();
     pq_handler("proposer_slashing", "proposer_slashing", true, move |s, op| {
         let sid = s.state_id;
@@ -950,7 +966,7 @@ fn pq_proposer_slashing() {
 }
 
 #[test]
-fn pq_randao() {
+fn izar_randao() {
     pq_handler("randao", "body", true, |s, body| {
         let slot = s.slot();
         s.with_view_and_epoch(|view, e| {
@@ -961,33 +977,7 @@ fn pq_randao() {
 }
 
 #[test]
-fn pq_validator_preregistration_request() {
-    pq_handler(
-        "validator_preregistration_request",
-        "validator_preregistration_request",
-        false,
-        |s, op| {
-            s.with_view(|view| stf::process_validator_preregistration_requests(view, op));
-            true
-        },
-    );
-}
-
-#[test]
-fn pq_builder_preregistration_request() {
-    pq_handler(
-        "builder_preregistration_request",
-        "builder_preregistration_request",
-        false,
-        |s, op| {
-            s.with_view(|view| stf::process_builder_preregistration_requests(view, op));
-            true
-        },
-    );
-}
-
-#[test]
-fn pq_voluntary_exit_request() {
+fn izar_voluntary_exit_request() {
     let cfg = pq_config();
     pq_handler("voluntary_exit_request", "voluntary_exit_request", false, move |s, op| {
         s.with_view(|view| stf::process_voluntary_exit_requests(view, &cfg, op));
@@ -996,7 +986,7 @@ fn pq_voluntary_exit_request() {
 }
 
 #[test]
-fn pq_withdrawal_request() {
+fn izar_withdrawal_request() {
     let cfg = pq_config();
     pq_handler("withdrawal_request", "withdrawal_request", false, move |s, op| {
         s.with_view(|view| stf::process_withdrawal_requests(view, &cfg, op));
@@ -1005,6 +995,6 @@ fn pq_withdrawal_request() {
 }
 
 #[test]
-fn pq_withdrawals() {
-    withdrawals("pq");
+fn izar_withdrawals() {
+    withdrawals("izar");
 }

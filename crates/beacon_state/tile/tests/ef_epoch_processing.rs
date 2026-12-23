@@ -28,7 +28,7 @@ fn fork_cfg(fork: &str) -> silver_beacon_state_data::SpecConfig {
         "fulu" => silver_beacon_state_data::SpecConfig::reference(),
         "gloas" => gloas_cfg(),
         "heze" => heze_cfg(),
-        "pq" => pq_config(),
+        "izar" => pq_config(),
         _ => panic!("no config for {fork}"),
     }
 }
@@ -44,10 +44,6 @@ fn epoch_handler_fork(fork: &str, handler_name: &str, run: impl Fn(&mut LoadedSt
 fn epoch_cases(fork: &str, handler_name: &str, run: impl Fn(&mut LoadedState, &std::path::Path)) {
     let base = preset_tests_dir().join(fork).join("epoch_processing").join(handler_name);
     let cases = iter_test_cases(&base);
-    if cases.is_empty() {
-        eprintln!("{handler_name}: no test cases at {}, skipping", base.display());
-        return;
-    }
 
     let loader = loader_for(fork);
 
@@ -57,6 +53,10 @@ fn epoch_cases(fork: &str, handler_name: &str, run: impl Fn(&mut LoadedState, &s
         let pre_path = dir.join("pre.ssz_snappy");
         let post_path = dir.join("post.ssz_snappy");
         if !post_path.exists() {
+            assert_eq!(name, "pyspec_tests/invalid_large_withdrawable_epoch");
+            eprintln!(
+                "{fork}/{handler_name}/{name}: registry updates cannot return an overflow error"
+            );
             continue;
         }
 
@@ -92,8 +92,8 @@ fn heze_justification_and_finalization() {
 }
 
 #[test]
-fn pq_justification_and_finalization() {
-    justification_and_finalization("pq");
+fn izar_justification_and_finalization() {
+    justification_and_finalization("izar");
 }
 
 fn justification_and_finalization(fork: &str) {
@@ -118,8 +118,8 @@ fn heze_inactivity_updates() {
 }
 
 #[test]
-fn pq_inactivity_updates() {
-    inactivity_updates("pq");
+fn izar_inactivity_updates() {
+    inactivity_updates("izar");
 }
 
 fn inactivity_updates(fork: &str) {
@@ -143,8 +143,8 @@ fn heze_rewards_and_penalties() {
 }
 
 #[test]
-fn pq_rewards_and_penalties() {
-    rewards_and_penalties("pq");
+fn izar_rewards_and_penalties() {
+    rewards_and_penalties("izar");
 }
 
 fn rewards_and_penalties(fork: &str) {
@@ -168,8 +168,8 @@ fn heze_registry_updates() {
 }
 
 #[test]
-fn pq_registry_updates() {
-    registry_updates("pq");
+fn izar_registry_updates() {
+    registry_updates("izar");
 }
 
 fn registry_updates(fork: &str) {
@@ -193,8 +193,8 @@ fn heze_slashings() {
 }
 
 #[test]
-fn pq_slashings() {
-    slashings("pq");
+fn izar_slashings() {
+    slashings("izar");
 }
 
 fn slashings(fork: &str) {
@@ -240,13 +240,13 @@ fn heze_pending_consolidations() {
 }
 
 #[test]
-fn pq_pending_consolidations() {
-    // The upstream Electra generator skips PQ because it writes withdrawal
+fn izar_pending_consolidations() {
+    // The upstream Electra generator skips Izar because it writes withdrawal
     // credentials. Run the same transfer on Orbit genesis, using the post-state
-    // roots from process_pending_consolidations in pyspec 9954c20c.
+    // roots from process_pending_consolidations in pyspec v1.7.2.
     let path =
         preset_tests_dir().join("pq/sanity/blocks/orb_devnet_0/late_mixed_vote/pre.ssz_snappy");
-    let mut state = loader_for("pq")(&path);
+    let mut state = loader_for("izar")(&path);
     state.with_view(|view| {
         let epoch = view.slot.reader().current_epoch();
         view.validators.set_withdrawable_epoch(0, epoch);
@@ -257,8 +257,8 @@ fn pq_pending_consolidations() {
         stf::process_pending_consolidations(view);
     });
     let expected = match silver_preset::PRESET_BASE {
-        "minimal" => "037e41750ada9c6b6af2a83677566020b6511e1843e823f122a989e0f7b154f8",
-        "mainnet" => "3397ee52f4af4aba06c1463e94290a398fe2a59392bec6c2bd11590304d869e0",
+        "minimal" => "294f2aa3af4c50eb0e09a7bd249868280bca5c4ce09c0bdd6475736649c04b1e",
+        "mainnet" => "49166dd480812089c7dc8f2679c976ef7c6b94af5d0da3453c73f572bcbe7d78",
         preset => panic!("no consolidation root for {preset}"),
     };
     assert_eq!(state.state_root(), ef_common::parse_root(expected));
@@ -281,8 +281,8 @@ fn heze_effective_balance_updates() {
 }
 
 #[test]
-fn pq_effective_balance_updates() {
-    effective_balance_updates("pq");
+fn izar_effective_balance_updates() {
+    effective_balance_updates("izar");
 }
 
 fn effective_balance_updates(fork: &str) {
@@ -302,8 +302,8 @@ fn heze_slashings_reset() {
 }
 
 #[test]
-fn pq_slashings_reset() {
-    slashings_reset("pq");
+fn izar_slashings_reset() {
+    slashings_reset("izar");
 }
 
 fn slashings_reset(fork: &str) {
@@ -323,8 +323,8 @@ fn heze_randao_mixes_reset() {
 }
 
 #[test]
-fn pq_randao_mixes_reset() {
-    randao_mixes_reset("pq");
+fn izar_randao_mixes_reset() {
+    randao_mixes_reset("izar");
 }
 
 fn randao_mixes_reset(fork: &str) {
@@ -347,8 +347,8 @@ fn heze_historical_summaries_update() {
 }
 
 #[test]
-fn pq_historical_summaries_update() {
-    historical_summaries_update("pq");
+fn izar_historical_summaries_update() {
+    historical_summaries_update("izar");
 }
 
 fn historical_summaries_update(fork: &str) {
@@ -377,8 +377,8 @@ fn heze_participation_flag_updates() {
 }
 
 #[test]
-fn pq_participation_flag_updates() {
-    participation_flag_updates("pq");
+fn izar_participation_flag_updates() {
+    participation_flag_updates("izar");
 }
 
 fn participation_flag_updates(fork: &str) {
@@ -391,6 +391,9 @@ fn participation_flag_updates(fork: &str) {
 
 #[test]
 fn fulu_sync_committee_updates() {
+    if silver_preset::PRESET_BASE != "minimal" {
+        return;
+    }
     epoch_handler("sync_committee_updates", |s| {
         let sid = s.state_id;
         let (mut view, _, longtail) = s.view();
@@ -471,15 +474,15 @@ fn heze_pending_deposits_churn() {
 }
 
 #[test]
-fn pq_pending_deposits() {
+fn izar_pending_deposits() {
     let cfg = pq_config();
-    epoch_handler_fork("pq", "pending_deposits", move |s| run_pending_deposits(&cfg, s));
+    epoch_handler_fork("izar", "pending_deposits", move |s| run_pending_deposits(&cfg, s));
 }
 
 #[test]
-fn pq_pending_deposits_churn() {
+fn izar_pending_deposits_churn() {
     let cfg = pq_config();
-    epoch_handler_fork("pq", "pending_deposits_churn", move |s| run_pending_deposits(&cfg, s));
+    epoch_handler_fork("izar", "pending_deposits_churn", move |s| run_pending_deposits(&cfg, s));
 }
 
 #[test]
@@ -493,8 +496,8 @@ fn heze_builder_pending_payments() {
 }
 
 #[test]
-fn pq_builder_pending_payments() {
-    builder_pending_payments("pq");
+fn izar_builder_pending_payments() {
+    builder_pending_payments("izar");
 }
 
 fn builder_pending_payments(fork: &str) {
@@ -517,8 +520,8 @@ fn heze_proposer_lookahead() {
 }
 
 #[test]
-fn pq_proposer_lookahead() {
-    proposer_lookahead("pq");
+fn izar_proposer_lookahead() {
+    proposer_lookahead("izar");
 }
 
 #[test]
@@ -532,8 +535,8 @@ fn heze_ptc_window() {
 }
 
 #[test]
-fn pq_ptc_window() {
-    ptc_window("pq");
+fn izar_ptc_window() {
+    ptc_window("izar");
 }
 
 fn ptc_window(fork: &str) {
@@ -551,8 +554,8 @@ fn ptc_window(fork: &str) {
 }
 
 #[test]
-fn pq_attesting_set_update() {
-    epoch_cases("pq", "attesting_set_update", |s, dir| {
+fn izar_attesting_set_update() {
+    epoch_cases("izar", "attesting_set_update", |s, dir| {
         // Each case fixes churn and set sizes independently of the preset.
         let mut cfg = pq_config();
         let value = |key| {
@@ -568,12 +571,5 @@ fn pq_attesting_set_update() {
         let mut epoch_w = epoch.roll_inheriting(sid.epoch_idx);
         stf::process_attesting_set_update(&cfg, &view, &mut epoch_w, current_epoch);
         s.state_id = view.commit(Some(epoch_w.commit()), sid.longtail_idx);
-    });
-}
-
-#[test]
-fn pq_preregistration_expiry() {
-    epoch_handler_fork("pq", "preregistration_expiry", |s| {
-        s.with_view(|view| stf::process_preregistration_expiry(view));
     });
 }

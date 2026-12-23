@@ -76,7 +76,7 @@ pub fn loader_for(fork: &str) -> fn(&Path) -> LoadedState {
         "fulu" => load_state,
         "gloas" => load_state_gloas,
         "heze" => load_state_heze,
-        "pq" => load_state_pq,
+        "izar" => load_state_pq,
         _ => panic!("no state loader for {fork}"),
     }
 }

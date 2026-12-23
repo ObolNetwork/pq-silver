@@ -27,33 +27,32 @@ fn parse_meta(dir: &Path) -> TransitionMeta {
 fn transition_fork(pre_fork: &str, fork: &str, schedule: impl Fn(&mut SpecConfig, u64)) {
     let base = preset_tests_dir().join(fork).join("transition/core");
     let cases = iter_test_cases(&base);
-    if cases.is_empty() {
-        eprintln!("{fork}_transition: no test cases, skipping");
-        return;
-    }
 
     let mut pass = 0;
     let mut fail = 0;
     for (name, dir) in &cases {
         let post_path = dir.join("post.ssz_snappy");
-        if !post_path.exists() {
-            continue;
-        }
+        let invalid = !post_path.exists();
         let TransitionMeta { fork_epoch, blocks_count, .. } = parse_meta(dir);
         let mut cfg = SpecConfig::reference();
         schedule(&mut cfg, fork_epoch);
 
         let mut pre = loader_for(pre_fork)(&dir.join("pre.ssz_snappy"));
-        let mut rejected = false;
+        let mut rejected = None;
         for i in 0..blocks_count {
             let block = snappy_decode(&dir.join(format!("blocks_{i}.ssz_snappy")));
             if let Err(reason) = pre.apply_block(&cfg, &block) {
                 eprintln!("{name}: block {i}/{blocks_count}: {reason}");
-                rejected = true;
+                rejected = Some(i);
                 break;
             }
         }
-        if rejected {
+        if invalid && rejected.is_some_and(|i| i + 1 == blocks_count) {
+            pass += 1;
+            continue;
+        }
+        if rejected.is_some() || invalid {
+            eprintln!("{name}: unexpected transition result");
             fail += 1;
             continue;
         }
@@ -94,17 +93,15 @@ fn izar_transition() {
     use silver_beacon_state::{
         Error,
         error::{AttestationError, ParentExecutionPayloadError},
-        stf,
     };
-    use silver_beacon_state_data::{BodyOffsets, SLOTS_PER_EPOCH};
+    use silver_beacon_state_data::BodyOffsets;
     use silver_common::SignedBlockLayout;
 
-    let base = preset_tests_dir().join("pq/transition/core");
+    let base = preset_tests_dir().join("izar/transition/core");
     let cases = iter_test_cases(&base);
     let mut failures = Vec::new();
     for (name, dir) in &cases {
         let TransitionMeta { fork_epoch, blocks_count: count, bls_setting } = parse_meta(dir);
-        let start = fork_epoch * SLOTS_PER_EPOCH;
         let (cfg, mut pre) = izar::heze_pre(dir, fork_epoch);
         let unsigned = bls_setting == Some(2);
         let post = dir.join("post.ssz_snappy");
@@ -112,15 +109,6 @@ fn izar_transition() {
         for i in 0..count {
             let block = snappy_decode(&dir.join(format!("blocks_{i}.ssz_snappy")));
             let layout = SignedBlockLayout::of(&cfg, &block).expect("transition block layout");
-            if pre.slot() < start && layout.slot(&block) >= start {
-                // Resolve the composed version before hashing even a skipped fork slot.
-                let mut writer = pre.bs.fork_writer(pre.state_id);
-                stf::process_slots(&cfg, &mut writer, start, &mut stf::StfScratch::new(0));
-                let mut epoch = writer.epoch.roll_inheriting(writer.epoch_idx);
-                izar::composed_fork(&cfg, &mut epoch);
-                writer.epoch_idx = Some(epoch.commit());
-                pre.state_id = writer.commit();
-            }
             let result = if unsigned {
                 let body = BodyOffsets::validated(layout.body(&block), layout.body_fork()).unwrap();
                 ef_common::apply_preverified_block(&cfg, &mut pre, layout, &block, body)
@@ -155,7 +143,7 @@ fn izar_transition() {
             eprintln!("{name}: invalid final block accepted");
             failures.push(name);
         } else {
-            let mut expected = loader_for("pq")(&post);
+            let mut expected = loader_for("izar")(&post);
             let diffs = compare_states(name, &mut pre, &mut expected);
             if !diffs.is_empty() {
                 eprintln!("{name}: {}", diffs.join("\n"));

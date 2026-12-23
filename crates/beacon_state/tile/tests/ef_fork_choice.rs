@@ -50,7 +50,7 @@ fn columns_available(dir: &Path, cols: &[Value], spec: &SpecConfig, block_root: 
 }
 
 fn run_case(fork: &str, name: &str, dir: &Path) {
-    let spec = if fork == "pq" { ef_common::pq_config() } else { SpecConfig::reference() };
+    let spec = if fork == "izar" { ef_common::pq_config() } else { SpecConfig::reference() };
     let anchor = snappy_decode(&dir.join("anchor_state.ssz_snappy"));
     let state = BeaconState::decompose(&anchor, &spec, None)
         .unwrap_or_else(|e| panic!("{name}: decompose anchor_state: {e}"));
@@ -84,7 +84,7 @@ fn run_case(fork: &str, name: &str, dir: &Path) {
             }
         } else if let Some(a) = m.get("attestation").and_then(Value::as_str) {
             let accepted = tile.ef_apply_attestation(&case_file(dir, a));
-            if fork == "pq" {
+            if fork == "izar" {
                 let valid = m.get("valid").and_then(Value::as_bool).unwrap_or(true);
                 assert_eq!(accepted, valid, "{name} step {si}: attestation {a}");
             }
@@ -101,7 +101,7 @@ fn run_case(fork: &str, name: &str, dir: &Path) {
         } else if let Some(p) = m.get("payload_attestation_message").and_then(Value::as_str) {
             // [Gloas] record a PTC timeliness/DA vote.
             let accepted = tile.ef_apply_payload_attestation(&case_file(dir, p));
-            if fork == "pq" {
+            if fork == "izar" {
                 let valid = m.get("valid").and_then(Value::as_bool).unwrap_or(true);
                 assert_eq!(accepted, valid, "{name} step {si}: payload attestation {p}");
             }
@@ -180,12 +180,7 @@ fn run_checks(name: &str, si: usize, tile: &BeaconStateTile, checks: &Mapping) {
 }
 
 fn run_handler(fork: &str, handler: &str) -> usize {
-    if fork != "pq" && !preset_tests_dir().join(fork).exists() {
-        eprintln!("{fork}/{handler}: this preset ships no {fork} vectors, skipping");
-        return 0;
-    }
     let cases = iter_test_cases(&fork_choice_dir(fork, handler));
-    assert!(!cases.is_empty(), "{fork}/{handler}: no fork_choice cases found");
     for (name, path) in &cases {
         run_case(fork, &format!("{fork}/{handler}/{name}"), path);
     }
@@ -269,54 +264,63 @@ fn heze_fork_choice_payload_timeliness() {
 }
 
 #[test]
-fn pq_fork_choice_ex_ante() {
-    run_handler("pq", "ex_ante");
+fn izar_fork_choice_ex_ante() {
+    run_handler("izar", "ex_ante");
 }
 
 #[test]
-fn pq_fork_choice_get_head() {
-    run_handler("pq", "get_head");
+fn izar_fork_choice_get_head() {
+    run_handler("izar", "get_head");
 }
 
 #[test]
-fn pq_fork_choice_get_parent_payload_status() {
-    run_handler("pq", "get_parent_payload_status");
+fn izar_fork_choice_get_parent_payload_status() {
+    run_handler("izar", "get_parent_payload_status");
 }
 
 #[test]
-fn pq_fork_choice_on_attestation() {
-    run_handler("pq", "on_attestation");
+fn izar_fork_choice_on_attestation() {
+    run_handler("izar", "on_attestation");
 }
 
 #[test]
-fn pq_fork_choice_on_block() {
-    run_handler("pq", "on_block");
+fn izar_fork_choice_on_block() {
+    run_handler("izar", "on_block");
 }
 
 #[test]
-fn pq_fork_choice_on_execution_payload_envelope() {
-    run_handler("pq", "on_execution_payload_envelope");
+fn izar_fork_choice_on_execution_payload_envelope() {
+    run_handler("izar", "on_execution_payload_envelope");
 }
 
 #[test]
-fn pq_fork_choice_on_payload_attestation_message() {
-    assert_eq!(run_handler("pq", "on_payload_attestation_message"), 6);
+fn izar_fork_choice_on_payload_attestation_message() {
+    assert_eq!(run_handler("izar", "on_payload_attestation_message"), 6);
 }
 
 #[test]
-fn pq_fork_choice_payload_boost() {
-    assert_eq!(run_handler("pq", "payload_boost"), 9, "expected all pinned Orbit boost cases");
+fn izar_fork_choice_payload_boost() {
+    assert_eq!(run_handler("izar", "payload_boost"), 9);
     if silver_preset::PRESET_BASE == "minimal" {
-        assert_eq!(run_handler("pq", "should_apply_proposer_boost"), 4);
+        assert_eq!(run_handler("izar", "should_apply_proposer_boost"), 4);
     }
 }
 
 #[test]
-fn pq_fork_choice_payload_data_availability() {
-    run_handler("pq", "payload_data_availability");
+fn izar_fork_choice_minimal() {
+    if silver_preset::PRESET_BASE == "minimal" {
+        for handler in ["filter_node_tree_variants", "reorg", "withholding"] {
+            run_handler("izar", handler);
+        }
+    }
 }
 
 #[test]
-fn pq_fork_choice_payload_timeliness() {
-    run_handler("pq", "payload_timeliness");
+fn izar_fork_choice_payload_data_availability() {
+    run_handler("izar", "payload_data_availability");
+}
+
+#[test]
+fn izar_fork_choice_payload_timeliness() {
+    run_handler("izar", "payload_timeliness");
 }

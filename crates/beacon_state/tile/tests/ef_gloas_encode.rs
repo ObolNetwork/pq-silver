@@ -19,17 +19,17 @@ fn heze_encode_round_trip() {
     });
 }
 
+#[test]
+fn izar_encode_round_trip() {
+    encode_round_trip("izar", ForkName::Pq, BeaconState::decompose_pq);
+}
+
 fn encode_round_trip(
     fork: &str,
     fork_name: ForkName,
     decompose: impl Fn(&[u8], &SpecConfig) -> Result<BeaconState, DecomposeError>,
 ) {
     let root = preset_tests_dir().join(fork);
-    if !root.exists() {
-        eprintln!("{fork}_encode_round_trip: no fixtures at {}, skipping", root.display());
-        return;
-    }
-
     // Collect every post-state, then stride-sample: each decode+encode
     // moves the ~3.1 MB fixed part, so a bounded spread across handlers is
     // enough to cover the layout.

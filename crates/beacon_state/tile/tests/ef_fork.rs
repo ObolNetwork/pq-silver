@@ -17,19 +17,12 @@ fn fork_upgrade(
 ) {
     let base = preset_tests_dir().join(fork).join("fork").join("fork");
     let cases = iter_test_cases(&base);
-    if cases.is_empty() {
-        eprintln!("{fork}_fork: no test cases at {}, skipping", base.display());
-        return;
-    }
 
     let mut pass = 0;
     let mut fail = 0;
     for (name, dir) in &cases {
         let pre_path = dir.join("pre.ssz_snappy");
         let post_path = dir.join("post.ssz_snappy");
-        if !post_path.exists() {
-            continue;
-        }
 
         let mut pre = loader_for(pre_fork)(&pre_path);
         // The upgrade writes the epoch tier, so roll its boundary writer — the
@@ -71,7 +64,7 @@ fn heze_fork() {
 
 #[test]
 fn izar_fork() {
-    let base = preset_tests_dir().join("pq/fork/fork");
+    let base = preset_tests_dir().join("izar/fork/fork");
     let cases = iter_test_cases(&base);
     let mut failures = Vec::new();
     for (name, dir) in &cases {
@@ -79,11 +72,10 @@ fn izar_fork() {
         let mut fork = pre.bs.fork_writer(pre.state_id);
         let mut epoch = fork.epoch.roll_fresh();
         stf::upgrade_to_izar(&cfg, &mut fork.view, &mut epoch);
-        izar::composed_fork(&cfg, &mut epoch);
         fork.epoch_idx = Some(epoch.commit());
         pre.state_id = fork.commit();
 
-        let mut post = loader_for("pq")(&dir.join("post.ssz_snappy"));
+        let mut post = loader_for("izar")(&dir.join("post.ssz_snappy"));
         let diffs = compare_states(name, &mut pre, &mut post);
         if !diffs.is_empty() {
             eprintln!("{name}: {}", diffs.join("\n"));

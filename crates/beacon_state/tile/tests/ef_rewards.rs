@@ -22,7 +22,7 @@ fn run_rewards_handler(handler_name: &str) {
 fn run_rewards_handler_fork(fork: &str, handler_name: &str) {
     let base = preset_tests_dir().join(format!("{fork}/rewards")).join(handler_name);
     let loader = loader_for(fork);
-    let cfg = if fork == "pq" { pq_config() } else { SpecConfig::reference() };
+    let cfg = if fork == "izar" { pq_config() } else { SpecConfig::reference() };
     let cases = iter_test_cases(&base);
     let mut failures = 0;
     for (name, dir) in &cases {
@@ -112,8 +112,8 @@ fn heze_rewards_inactivity_scores() {
 }
 
 #[test]
-fn pq_rewards() {
+fn izar_rewards() {
     for handler_name in ["basic", "leak", "random", "inactivity_scores"] {
-        run_rewards_handler_fork("pq", handler_name);
+        run_rewards_handler_fork("izar", handler_name);
     }
 }
