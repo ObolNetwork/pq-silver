@@ -147,6 +147,21 @@ fn missed_source_floors_before_a_late_orbit_vote_earns_target() {
 }
 
 #[test]
+fn slashed_orbit_member_pays_unscaled_flag_penalties() {
+    let mut st = state(2, &[32; 5]);
+    let (mut view, group, _) = st.view();
+    let mut epoch = group.roll_fresh();
+    epoch.pq_tail_mut().set(set(1, &[0], &[1, 2], 4));
+    view.validators.set_slashed(1, true);
+    view.previous_participation.set(1, ALL_FLAGS);
+    process_rewards_and_penalties(&SpecConfig::reference(), &mut view, &epoch.reader(), 2);
+    let base = 32 * (64 * ETH / (160 * ETH).isqrt());
+    let penalty = base * 15 / 64 + base * 26 / 64;
+    assert_eq!(view.balances.get(1), 32 * ETH - penalty);
+    assert_eq!(view.balances.get(2), 32 * ETH - 2 * penalty);
+}
+
+#[test]
 fn orbit_miss_in_a_leak_scales_only_flag_penalties() {
     let cfg = SpecConfig::mainnet();
     let mut st = state(6, &[32; 10]);

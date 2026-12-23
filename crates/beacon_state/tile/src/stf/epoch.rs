@@ -540,7 +540,9 @@ fn for_each_reward_delta(
         // Round each flag independently before scaling. Inactivity penalties
         // always use the unscaled effective balance.
         let scale = |amount| match (&flag_increments.attesters, duty) {
-            (PreviousAttesters::Pq { orbit_candidate_count, orbit_size, .. }, Duty::Orbit) => {
+            (PreviousAttesters::Pq { orbit_candidate_count, orbit_size, .. }, Duty::Orbit)
+                if !status.slashed =>
+            {
                 amount * orbit_candidate_count / orbit_size
             }
             _ => amount,
