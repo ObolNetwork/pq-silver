@@ -40,7 +40,7 @@ def make_genesis(spec):
     # The EF helper's fixed test key list runs out at 1024 validators.
     # Use short, real pruned keys for the larger fixture. This changes the keys
     # but leaves all consensus parameters, duty draws and verification intact.
-    xmss.TEST_KEY_FIRST_LEAF = 0
+    xmss.TEST_KEY_HEIGHT = 2
     xmss.TEST_KEY_LEAVES = 4
     with patch.object(genesis, "build_mock_validator", validator):
         state = genesis.create_genesis_state(
@@ -87,31 +87,19 @@ def mixed_block(spec, genesis_state):
     return signed, post
 
 
-def single_fork_fixture_config(config):
-    # Pyspec composes Izar then PQ, while the devnet runs them as one fork.
-    fixture = config.copy()
-    fixture["IZAR_FORK_VERSION"] = fixture.pop("PQ_FORK_VERSION")
-    fixture["IZAR_FORK_EPOCH"] = fixture.pop("PQ_FORK_EPOCH")
-    return fixture
-
-
 def generate(preset, output):
     if not __debug__ or not xmss.xmss_active:
         raise RuntimeError("Orbit fixtures require assertions and XMSS verification")
     spec, config = context.spec_with_config_overrides(
-        context.spec_targets[preset]["pq"], context.fork_epochs_at_genesis("pq")
+        context.spec_targets[preset]["izar"], context.fork_epochs_at_genesis("izar")
     )
     state = make_genesis(spec)
     signed, post = mixed_block(spec, state)
     out = output / preset / "pq" / "sanity" / "blocks" / "orb_devnet_0" / "late_mixed_vote"
     dumper = Dumper()
-    for obj in (state.validators[0], state):
-        case = output / preset / "pq" / "ssz_static" / type(obj).__name__ / "orbit" / "case_0"
-        dumper.dump_ssz(case, "serialized", obj.encode_bytes())
-        dumper.dump_data(case, "roots", {"root": "0x" + obj.hash_tree_root().hex()})
     for name, obj in (("pre", state), ("blocks_0", signed), ("post", post)):
         dumper.dump_ssz(out, name, obj.encode_bytes())
-    dumper.dump_cfg(out, "config", single_fork_fixture_config(config))
+    dumper.dump_cfg(out, "config", config)
     dumper.dump_meta(out, {"blocks_count": 1})
     roots = {
         "genesis": state.hash_tree_root(),
