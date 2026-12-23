@@ -3597,12 +3597,44 @@ pub(super) fn is_sync_aggregator(selection_proof: &[u8; 96]) -> bool {
 /// each survivor.
 #[cfg(feature = "ef_tests")]
 impl BeaconStateTile {
+    fn ef_gossip_format(&self, topic: GossipTopic, ssz: &[u8]) -> Result<ForkName, Feedback> {
+        let format = self.spec.fork_at_slot(self.ticker.current_slot());
+        if format == ForkName::Pq {
+            self.precheck_pq_gossip(topic, ssz)?;
+        }
+        Ok(format)
+    }
+
+    pub fn ef_gossip_attester_slashing(&mut self, ssz: &[u8]) -> Feedback {
+        if self.state.read_view(self.canonical_state_id()).is_pq() {
+            if let Err(feedback) = self.precheck_pq_gossip(GossipTopic::AttesterSlashing, ssz) {
+                return feedback;
+            }
+            return self.handle_pq_attester_slashing(ssz);
+        }
+        self.handle_attester_slashing(ssz)
+    }
+
+    pub fn ef_gossip_proposer_slashing(&mut self, ssz: &[u8]) -> Feedback {
+        match self.ef_gossip_format(GossipTopic::ProposerSlashing, ssz) {
+            Ok(ForkName::Pq) => self.handle_pq_proposer_slashing(ssz.try_into().unwrap()),
+            Ok(_) => self.handle_proposer_slashing(ssz),
+            Err(feedback) => feedback,
+        }
+    }
+
     pub fn ef_gossip_proposer_preferences(&mut self, ssz: &[u8]) -> Feedback {
-        self.handle_proposer_preferences(ssz, ForkName::Gloas, false)
+        match self.ef_gossip_format(GossipTopic::ProposerPreferences, ssz) {
+            Ok(format) => self.handle_proposer_preferences(ssz, format, false),
+            Err(feedback) => feedback,
+        }
     }
 
     pub fn ef_gossip_execution_payload_bid(&mut self, ssz: &[u8]) -> Feedback {
-        self.handle_execution_payload_bid(ssz, ForkName::Gloas)
+        match self.ef_gossip_format(GossipTopic::ExecutionPayloadBid, ssz) {
+            Ok(format) => self.handle_execution_payload_bid(ssz, format),
+            Err(feedback) => feedback,
+        }
     }
 
     pub fn ef_gossip_sync_committee_message(&mut self, ssz: &[u8], subnet: u64) -> Feedback {
@@ -3614,6 +3646,25 @@ impl BeaconStateTile {
     }
 
     pub fn ef_gossip_payload_attestation(&mut self, ssz: &[u8]) -> Feedback {
+        match self.ef_gossip_format(GossipTopic::PayloadAttestationMessage, ssz) {
+            Err(feedback) => return feedback,
+            Ok(ForkName::Pq) => {
+                let p = match self.prepare_pq_ptc(ssz) {
+                    Ok(p) => p,
+                    Err(feedback) => return feedback,
+                };
+                if !SignatureCheck::payload_attestation_message(&p.message, &p.pubkey, &p.domain)
+                    .verify()
+                {
+                    return Feedback::reject("vote bad signature");
+                }
+                if self.record_pq_ptc_vote(&p.vote) {
+                    self.recompute_head(|_| {});
+                }
+                return Feedback::Accept;
+            }
+            Ok(_) => {}
+        }
         let prepared = match self.prepare_ptc(ssz) {
             Ok(p) => PreparedVote::Ptc(p),
             Err(feedback) => return feedback,

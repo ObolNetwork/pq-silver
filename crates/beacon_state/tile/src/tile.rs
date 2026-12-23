@@ -1713,20 +1713,6 @@ impl BeaconStateTile {
         self.handle_voluntary_exit(ssz)
     }
 
-    pub fn ef_gossip_proposer_slashing(&mut self, ssz: &[u8]) -> Feedback {
-        self.handle_proposer_slashing(ssz)
-    }
-
-    pub fn ef_gossip_attester_slashing(&mut self, ssz: &[u8]) -> Feedback {
-        if self.state.read_view(self.canonical_state_id()).is_pq() {
-            if let Err(reason) = GossipTopic::AttesterSlashing.check_pq_signed_message(ssz) {
-                return Feedback::reject(reason);
-            }
-            return self.handle_pq_attester_slashing(ssz);
-        }
-        self.handle_attester_slashing(ssz)
-    }
-
     pub fn ef_gossip_bls_to_execution_change(&mut self, ssz: &[u8]) -> Feedback {
         self.handle_bls_to_execution_change(ssz)
     }
