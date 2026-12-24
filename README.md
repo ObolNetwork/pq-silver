@@ -5,20 +5,24 @@
 
 A high-performance Ethereum consensus client.
 
-## orb-devnet-0
+## orb-devnet-1
 
-This branch starts at PQ genesis. It follows [Orbit at `eda0e51e`](https://github.com/ethereum/consensus-specs/tree/eda0e51e7ff0411b57e2947a285225c4f5ad059a/specs/_features/pq)
-with [the #5997 orbit signature cap](https://github.com/ethereum/consensus-specs/pull/5997)
-and leanVM `bindings-v0.24.0-beta.1`. Use a devnet network directory with
-`config.yaml` and `genesis.ssz`. Proposals use the connected execution client.
-Live upgrades from Heze, external bid selection and clustered signing are outside this devnet.
+This branch follows the [orb-devnet-1 spec](https://notes.ethereum.org/@ethpandaops/orb-devnet-1).
+Gloas, Heze and Izar are all active from genesis, and orbit is part of Izar.
+It is pinned to [consensus-specs `v1.7.3`](https://github.com/ethereum/consensus-specs/releases/tag/v1.7.3)
+and [leanVM `bindings-v0.25.0`](https://github.com/leanEthereum/leanVM/releases/tag/bindings-v0.25.0).
+Clients on `v1.7.2` do not interoperate, because the execution requests root changed.
+
+Use a devnet network directory with `config.yaml` and `genesis.ssz`. Proposals
+use the connected execution client. Live upgrades from Heze, external bid
+selection and clustered signing are outside this devnet.
 
 ```bash
 cargo build --release --locked -p silver -p silver_vc
 make -C crates/beacon_state/tile -j2 pq-test PRESETS="mainnet minimal"
 ```
 
-Read the [genesis checks and signer setup](kurtosis/README.md#orbit-at-genesis)
+Read the [genesis checks and signer setup](kurtosis/README.md#orb-devnet-1)
 before starting a node. The public-network examples below apply to the
 released Fulu and Gloas client. Prebuilt releases are linux-x86_64 only.
 

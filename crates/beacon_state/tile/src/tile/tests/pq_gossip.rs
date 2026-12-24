@@ -436,6 +436,7 @@ fn first_izar_block_precheck_and_orphan_share_the_parent_upgrade() {
         ..Default::default()
     });
     let mut state = BeaconState::for_test(epoch, &seeds, start - 1);
+    state.immutable.pq_fork_version = tile.spec.pq_fork_version;
     state.immutable.pq_fork_epoch = tile.spec.pq_fork_epoch;
     arm_tile_state(&mut tile, state, &seeds, start - 1);
     let mut fork = tile.state.apply_block_view(tile.last_applied);
