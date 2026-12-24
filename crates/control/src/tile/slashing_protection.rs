@@ -408,15 +408,16 @@ impl SlashingProtectionHandler {
         if !synced {
             return;
         }
-        if wall_slot == 0 && self.clock.as_ref().is_some_and(SlotTicker::before_genesis) {
+        if self.clock.as_ref().is_some_and(SlotTicker::before_genesis) {
             self.synced_before_genesis = true;
             return;
         }
-        let minimum = if wall_slot == 0 && self.synced_before_genesis {
-            0
-        } else {
-            wall_slot.saturating_add(1)
-        };
+        self.latch_startup_floor(wall_slot);
+    }
+
+    fn latch_startup_floor(&mut self, wall_slot: u64) {
+        let minimum = if self.synced_before_genesis { 0 } else { wall_slot.saturating_add(1) };
+        self.synced_before_genesis = false;
         if !self.admission.set_startup_floor(minimum) {
             return;
         }
@@ -451,6 +452,13 @@ impl SlashingProtectionHandler {
     ) {
         self.loop_gap.observe(now);
         let wall_slot = self.current_wall_slot();
+        // The genesis state is already at slot zero, so its tick need not publish a
+        // Status.
+        if self.synced_before_genesis &&
+            self.clock.as_ref().is_some_and(|clock| !clock.before_genesis())
+        {
+            self.latch_startup_floor(wall_slot);
+        }
         adapter.consume(|message: ClusterIn, _producers| match message {
             ClusterIn::Msg(message) => {
                 self.handle_message(message, inbound_consumer, now, wall_slot)
@@ -1758,19 +1766,63 @@ mod tests {
         assert!(standalone.harness.gossip.pop_event().is_none());
     }
 
-    #[test]
-    fn synced_before_genesis_locks_the_first_vote_at_genesis() {
-        let now = Instant::now();
+    fn pre_genesis_node(now: Instant) -> (Standalone, SlotTicker) {
         let mut node = Standalone::new(now);
         let genesis =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() +
                 120;
-        let mut ticker =
+        let ticker =
             SlotTicker::new(genesis, &SpecConfig::mainnet(), std::time::Duration::from_secs(4));
         node.handler.set_clock(ticker.clone());
         node.handler.on_synced();
         assert_eq!(node.handler.admission.validate(0, 0), Err(AdmissionError::StartupFloorUnset));
 
+        (node, ticker)
+    }
+
+    #[test]
+    fn control_loop_admits_slot_zero_without_another_status() {
+        let now = Instant::now();
+        let (mut node, mut ticker) = pre_genesis_node(now);
+        let mut submissions = Submissions::new();
+        let Harness { local_gossip, gossip, adapter, .. } = &mut node.harness;
+        let mut spin = |handler: &mut SlashingProtectionHandler| {
+            handler.spin(
+                now,
+                adapter,
+                local_gossip,
+                gossip,
+                &mut submissions.reader,
+                &mut peer_manager(),
+            );
+        };
+        spin(&mut node.handler);
+        assert_eq!(node.handler.admission.validate(0, 0), Err(AdmissionError::StartupFloorUnset));
+
+        ticker.set_current_slot(0);
+        node.handler.set_clock(ticker);
+        spin(&mut node.handler);
+        node.submit(1, 0, 7, 1, now);
+        node.harness.pop_gossip();
+    }
+
+    #[test]
+    fn first_status_in_slot_one_preserves_both_duties_after_pre_genesis_sync() {
+        let now = Instant::now();
+        let (mut node, mut ticker) = pre_genesis_node(now);
+        ticker.set_current_slot(1);
+        node.handler.set_clock(ticker);
+        node.handler.on_status(1, true);
+        node.submit(1, 0, 7, 1, now);
+        node.harness.pop_gossip();
+        node.submit(2, 1, 8, 1, now);
+        node.harness.pop_gossip();
+    }
+
+    #[test]
+    fn synced_before_genesis_locks_the_first_vote_at_genesis() {
+        let now = Instant::now();
+        let (mut node, mut ticker) = pre_genesis_node(now);
         ticker.set_current_slot(0);
         node.handler.set_clock(ticker);
         node.handler.on_status(0, true);
