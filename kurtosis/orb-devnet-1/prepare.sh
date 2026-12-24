@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+mode=${1:-devnet}
+[[ $mode == devnet || $mode == orbit ]] || { echo "usage: $0 [devnet|orbit]" >&2; exit 2; }
 here="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$here/../.cache"
 work="$(mktemp -d "$here/../.cache/orb.XXXXXX")"
@@ -13,33 +15,24 @@ fetch() {
 }
 
 fetch ethereum-package c1cf02026a6f4b97e3fbb17096e2b699cf307526
-fetch ethereum-genesis-generator 352c28164fba8997d2ad08bf82a2bc62760b5927
+fetch ethereum-genesis-generator 4d789b89a0bed821d722cf85a1c6818cf42833f7
+fetch eth-beacon-genesis f25a66cd68252d05e686a1722152b5b5871d4b87
 fetch eth2-val-tools a75bec2fb3a8c03887612f56d03e253c9372c401
 
-# Kurtosis 1.22.2 lacks PortSpec.host_ip. Use its default port binding.
+# Kurtosis 1.22.2 has no PortSpec.host_ip. launch.sh supplies external VCs.
 sed -i 's/, host_ip=PUBLIC_HOST_IP//g' ethereum-package/src/shared_utils/shared_utils.star
+sed -i '/_cls_that_need_separate_vc = \[/,/^    \]/ { /constants.CL_TYPE.silver,/d; }' \
+    ethereum-package/src/participant_network.star
 
-# Keep the package on its BLS wallet path. Only Izar schedules the transition.
-cd ethereum-genesis-generator
-sed -i -e '/^PQ_FORK_/d' -e 's/^ATTESTATION_SUBNET_COUNT_PQ:/ATTESTATION_SUBNET_COUNT_IZAR:/' \
-    -e 's/^SUBNETS_PER_NODE_PQ:/SUBNETS_PER_NODE_IZAR:/' config-example/cl/config.yaml
-sed '2i ENV GOTOOLCHAIN=auto' Dockerfile | docker build -f - \
-    --build-arg ETH_BEACON_GENESIS_VERSION=5d4b510316cf72059f3db02b74b133c6be985a7a \
-    -t ethereum-genesis-generator:orb-devnet-1 . >&2
-cd ..
-(cd eth2-val-tools && make build) >&2
-tools=eth2-val-tools/bin/eth2-val-tools
-mnemonic="$("$tools" mnemonic)"
-sed "s/ORB_MNEMONIC/$mnemonic/g" "$here/../net-pq.yaml" >net.yaml
-proofs() {
-    "$tools" pq-registration --mnemonic="$mnemonic" --chain-id=3151908 \
-        --source-min="$1" --source-max="$2" --sweep-threshold="$3" \
-        --xmss-leaves=0:1023 --vrf-slots=0:1023
-}
-
-# Leave the last 16 accounts of each BLS wallet unregistered.
-for first in 0 64 128 192; do
-    proofs "$first" "$((first + 16))" 8192
-    proofs "$((first + 16))" "$((first + 48))" 2048
-done >registrations.jsonl
+git -C eth-beacon-genesis apply --unidiff-zero "$here/genesis.patch"
+git -C ethereum-genesis-generator apply --unidiff-zero "$here/generator.patch"
+mv eth-beacon-genesis ethereum-genesis-generator/
+cp "$here/requests.sh" ethereum-genesis-generator/
+docker build -t ethereum-genesis-generator:orb-v173 ethereum-genesis-generator >&2
+make -C eth2-val-tools build >&2
+eth2-val-tools/bin/eth2-val-tools mnemonic >mnemonic
+sed "s/ORB_MNEMONIC/$(cat mnemonic)/" "$here/../net-pq.yaml" >net.yaml
+if [[ $mode == orbit ]]; then
+    sed -i 's/CORE_SIZE: "7168"/CORE_SIZE: "112"/; s/ORBIT_SIZE: "1024"/ORBIT_SIZE: "16"/' net.yaml
+fi
 printf '%s\n' "$PWD"

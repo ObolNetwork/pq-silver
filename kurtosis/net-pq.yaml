@@ -1,76 +1,37 @@
-# prepare.sh supplies a fresh test mnemonic and writes the runnable args file.
+# prepare.sh creates the mnemonic. launch.sh starts four isolated silver-vc containers.
 participants:
-  - el_type: nethermind
-    el_image: ethpandaops/nethermind:hegota-devnet-1
-    cl_type: prysm
-    cl_image: ethpandaops/prysm-beacon-chain:orb-devnet-1
-    vc_type: prysm
-    vc_image: ethpandaops/prysm-validator:orb-devnet-1
-    use_separate_vc: true
-    supernode: true
-    validator_count: 64
-    vc_extra_mounts:
-      /orb: mnemonic
-    vc_extra_params:
-      - --enable-beacon-rest-api
-      - --pq-mnemonic-file=/orb/mnemonic
-      - --pq-accounts=0:63
-      - --xmss-leaves=0:1023
-      - --vrf-slots=0:1023
-  - el_type: reth
-    el_image: ethpandaops/reth:hegota-devnet-1
-    cl_type: lodestar
-    cl_image: ethpandaops/lodestar:orb-devnet-1
-    vc_type: prysm
-    vc_image: ethpandaops/prysm-validator:orb-devnet-1
-    use_separate_vc: true
-    supernode: true
-    validator_count: 64
-    vc_extra_mounts:
-      /orb: mnemonic
-    vc_extra_params:
-      - --enable-beacon-rest-api
-      - --pq-mnemonic-file=/orb/mnemonic
-      - --pq-accounts=64:127
-      - --xmss-leaves=0:1023
-      - --vrf-slots=0:1023
-  - el_type: nethermind
-    el_image: ethpandaops/nethermind:hegota-devnet-1
+  - el_type: geth
+    el_image: ethpandaops/geth:hegota-devnet-1
     cl_type: silver
-    cl_image: silver:orb-devnet-1
-    vc_type: prysm
-    vc_image: ethpandaops/prysm-validator:orb-devnet-1
-    use_separate_vc: true
+    cl_image: silver:orb-v173
+    vc_type: silver
+    use_separate_vc: false
     supernode: true
     validator_count: 64
-    vc_extra_mounts:
-      /orb: mnemonic
-    vc_extra_params:
-      - --enable-beacon-rest-api
-      - --pq-mnemonic-file=/orb/mnemonic
-      - --pq-accounts=128:191
-      - --xmss-leaves=0:1023
-      - --vrf-slots=0:1023
   - el_type: reth
     el_image: ethpandaops/reth:hegota-devnet-1
     cl_type: silver
-    cl_image: silver:orb-devnet-1
-    vc_type: prysm
-    vc_image: ethpandaops/prysm-validator:orb-devnet-1
-    use_separate_vc: true
+    cl_image: silver:orb-v173
+    vc_type: silver
+    use_separate_vc: false
     supernode: true
     validator_count: 64
-    vc_extra_mounts:
-      /orb: mnemonic
-    vc_extra_params:
-      - --enable-beacon-rest-api
-      - --pq-mnemonic-file=/orb/mnemonic
-      - --pq-accounts=192:255
-      - --xmss-leaves=0:1023
-      - --vrf-slots=0:1023
-
-extra_files:
-  mnemonic: "ORB_MNEMONIC"
+  - el_type: nethermind
+    el_image: ethpandaops/nethermind:hegota-devnet-1
+    cl_type: silver
+    cl_image: silver:orb-v173
+    vc_type: silver
+    use_separate_vc: false
+    supernode: true
+    validator_count: 64
+  - el_type: reth
+    el_image: ethpandaops/reth:hegota-devnet-1
+    cl_type: silver
+    cl_image: silver:orb-v173
+    vc_type: silver
+    use_separate_vc: false
+    supernode: true
+    validator_count: 64
 
 network_params:
   preset: mainnet
@@ -78,21 +39,27 @@ network_params:
   preregistered_validator_keys_mnemonic: "ORB_MNEMONIC"
   fulu_fork_epoch: 0
   gloas_fork_epoch: 0
-  heze_fork_epoch: 1
+  heze_fork_epoch: 0
   genesis_delay: 240
   genesis_gaslimit: 200000000
+  shard_committee_period: 1
   shuffle_genesis_validators: false
   withdrawal_type: "0x02"
   withdrawal_address: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
   prefunded_accounts: '{"0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266": {"balance": "10000ETH"}}'
-  validator_balance_tiers: "2048-2048:1,2048-2048:1,32-100:1,32-32:1"
-  validator_balance_tier_chunk: 16
+  validator_balance_tiers: "8192-8192:3,2048-2048:3,32-100:10"
+  validator_balance_tier_chunk: 4
   attestation_subnet_count_pq: 1
 
 ethereum_genesis_generator_params:
-  image: ethereum-genesis-generator:orb-devnet-1
+  image: ethereum-genesis-generator:orb-v173
   extra_env:
     IZAR_FORK_VERSION: "0xa0000038"
-    IZAR_FORK_EPOCH: "10"
+    IZAR_FORK_EPOCH: "0"
+    CORE_SIZE: "7168"
+    ORBIT_SIZE: "1024"
+    CONSOLIDATION_CHURN_LIMIT_QUOTIENT: "1024"
+    XMSS_LEAVES: "0:1023"
+    VRF_SLOTS: "0:1023"
 
 additional_services: []

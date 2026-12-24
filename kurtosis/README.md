@@ -27,8 +27,8 @@ Linux only. The host process joins the enclave over the Docker bridge.
 | `run-reth.sh` | Runs silver's own reth from the files in `el/`. |
 | `net-vc.yaml` | Fulu, two silver nodes, with a Lighthouse VC and a Prysm VC. |
 | `net-vc-gloas.yaml` | Silver with a Lighthouse VC, crossing Fulu to Gloas at epoch 4. |
-| `net-pq.yaml` | Template for the orb-devnet-1 transition. |
-| `check-orbit.py` | Verify the supplied Orbit genesis and compare beacon REST endpoints. |
+| `net-pq.yaml` | Silver-only Izar genesis template for orb-devnet-1. |
+| `check-orbit.py` | Check the legacy Gloas-to-Izar transition. |
 | `gloas-proposals.yaml` | Assertoor test for `net-vc-gloas.yaml`. |
 | `prepare-package.sh` | Downloads the pinned ethereum-package and adds the Assertoor test. Prints its path. |
 | `build-image.sh` | Builds the Dockerfile's `kurtosis` target, `silver:proposing` by default. It adds the busybox shell that the launcher's `sh -c` needs. |
@@ -84,108 +84,55 @@ synthetic keys in a temporary copy and sends no messages to the network.
 
 ### orb-devnet-1
 
-This local smoke test starts 256 BLS validators on Gloas. Heze starts at epoch 1 and Izar activates Orbit at epoch 10.
-Prysm, Lodestar and two Silver nodes each have a Prysm VC with 64 accounts.
-Each wallet has four consecutive tiers.
+The v1.7.3 devnet starts Gloas, Heze and Izar at epoch zero.
+Four Silver nodes use Geth, Reth, Nethermind and Reth from hegota-devnet-1.
+Each silver-vc container has private shared memory and 64 leanVM 0.25 accounts.
 
-| Local accounts | ETH per validator | Heze requests |
-|---|---|---|
-| 0–15 | 2,048 | Each quartet consolidates into its first account with an 8,192 ETH threshold. |
-| 16–31 | 2,048 | Register individually with a 2,048 ETH threshold. |
-| 32–47 | 32–100 | Register individually with a 2,048 ETH threshold. |
-| 48–63 | 32 | Skip registration so all 64 exit at Izar. |
+Each wallet holds 12 validators at 8,192 ETH, 12 at 2,048 ETH and 40 at 32–100 ETH.
+All credentials start with 0x02. Validators 12 and 24 have sweep thresholds of 2,048 and 100 ETH.
+SHARD_COMMITTEE_PERIOD is 1. CONSOLIDATION_CHURN_LIMIT_QUOTIENT is 1024 so the small network can accept consolidations.
 
-This small network exercises the transition. It cannot fill the 7,168-validator core or test a full orbit.
-
-Use Kurtosis CLI and engine 1.22.2, Docker, Git, Go 1.26 with cgo, GNU sed and uv.
-Build Silver after the fork streams merge. Supply these local images before launching.
-
-- `ethpandaops/nethermind:hegota-devnet-1` and `ethpandaops/reth:hegota-devnet-1` support Bogota.
-  They dequeue EIP-8483 requests from the validator contract at `0x8874C93c00294137fc7f76089058d1cdf40A8483`
-  and the builder contract at `0xB02e5E352e1aBbD14eBB6968110CAc90270b8483`.
-- `ethpandaops/prysm-beacon-chain:orb-devnet-1` and `ethpandaops/prysm-validator:orb-devnet-1` should match Prysm `073dc4b`.
-  Keep the package's BLS wallets and give each VC the same account range for XMSS.
-  Prysm reserves leaf zero for registration.
-- `ethpandaops/lodestar:orb-devnet-1` was checked at `cfebb02a` against the generated Gloas genesis and fork schedule.
-
-From the repository root, prepare a new directory for every chain.
-The generator deploys the three contracts from `ethereum/sys-asm@38c6ece0`, including the standalone leanXMSS verifier.
-The pinned eth2-val-tools uses leanVM 0.25, matching `bindings-v0.25.0` at `9e2be15f`.
-The package generates BLS wallets because its PQ mode requires PQ at genesis.
-The generator writes the Izar keys directly into the CL config.
+Use Docker Buildx, Kurtosis 1.22.2, Git, Go 1.26 with cgo, GNU sed and uv.
+Build the combined image once from a checkout with v1.7.3 support.
+Run each launch with a fresh work directory and a unique enclave name.
 
 ```bash
-kurtosis/build-image.sh silver:orb-devnet-1
-work=$(kurtosis/orb-devnet-1/prepare.sh)
-enclave=orb-devnet-1
-kurtosis run --enclave "$enclave" "$work/ethereum-package" --args-file "$work/net.yaml" --image-download missing
+orb=kurtosis/orb-devnet-1
+"$orb/build.sh"
+devnet=$("$orb/prepare.sh" devnet)
+"$orb/launch.sh" orb-devnet "$devnet"
+orbit=$("$orb/prepare.sh" orbit)
+"$orb/launch.sh" orb-rotation "$orbit"
 ```
 
-Use only isolated test networks. The args file contains a fresh mnemonic and the withdrawal account is public.
-Never reuse the directory for another genesis. Preserve signing records on restart.
-Keep `registrations.jsonl` even for proofs that were never submitted. Silver needs it with `--pq-registrations` when initializing leaf records.
-Regenerate the 0.25 keys and metadata for a new network. Never delete leaf records to migrate a signer.
+The devnet preset uses 7,168 core seats and 1,024 orbit seats. All 256 validators fit in the core.
+The rotation run sets CORE_SIZE to 112 and ORBIT_SIZE to 16 through the generated config.
+The package's separate VC launcher is disabled. The script starts four Docker VCs after downloading genesis.
 
-Start registration as soon as the first Prysm and Nethermind APIs are ready.
-Use a second terminal if the package is still starting. Set `work` and `enclave` there too.
+The generated args and mnemonic are private. Use these keys only on isolated test networks.
+Preserve each VC directory and its signing records across restarts. Restart existing containers with `docker start`.
+The pruned signing keys cover leaves and VRF slots 0–1023.
+
+Check both roots against the pinned Python spec from the repository root.
 
 ```bash
-endpoint() {
-  local url
-  url=$(kurtosis port print "$enclave" "$1" "$2") || return
-  [[ "$url" == http* ]] || url="http://$url"
-  printf '%s\n' "$url"
-}
-prysm=$(endpoint cl-1-prysm-nethermind http)
-el=$(endpoint el-1-nethermind-prysm rpc)
-uv run --no-project --with eth-account==0.13.7 python kurtosis/orb-devnet-1/register.py \
-  "$work/registrations.jsonl" "$el" "$prysm"
+git clone --depth 1 --branch v1.7.3 https://github.com/ethereum/consensus-specs.git "$devnet/spec"
+make -C "$devnet/spec" build
+python="$devnet/spec/.venv/bin/python"
+"$python" "$orb/check-genesis.py" "$devnet/genesis"
+"$python" "$orb/check-genesis.py" "$orbit/genesis" --orbit
 ```
 
-The script checks the chain, deployed code and BLS keys before sending.
-It waits for genesis, then submits 144 self-registrations and 48 consolidations at 0.0005 ETH per request.
-Each consolidation follows its target in nonce order. The proof file also includes unused proofs for consolidation sources.
-Heze dequeues requests from epoch 1. The script checks receipts and the self-registrations through slot 256.
-The API excludes consolidations, so check the full Heze state too.
-The upgrade drops records newer than the finalized checkpoint. Requests must be processed by slot 256, the first slot of epoch 8, and finalized by the upgrade.
-
-After slot 256 and before epoch 10, capture the Heze state. Use the spec environment built by `make pq`.
-The downloaded directory must contain `config.yaml` and `genesis.ssz`.
+Remove the external VCs before deleting an enclave. Delete its private work directory after collecting results.
 
 ```bash
-kurtosis files download "$enclave" el_cl_genesis_data "$work/genesis"
-network=$(dirname "$(find "$work/genesis" -name genesis.ssz -print -quit)")
-curl -fsS -H 'Accept: application/octet-stream' "$prysm/eth/v2/debug/beacon/states/head" -o "$work/heze.ssz"
-spec=crates/beacon_state/tile/target/consensus-specs-b0ed6f5e2ab2394043b97d2c45f70fc1d4f79dc5
-"$spec/.venv/bin/python" kurtosis/check-orbit.py "$network" --heze-state "$work/heze.ssz"
+for name in orb-devnet orb-rotation; do
+    docker rm -f "$name"-vc{0,1,2,3}
+    kurtosis enclave rm -f "$name"
+done
 ```
 
-To check the deployed bytecode offline, run one registration and one consolidation against the EL genesis in Py-EVM.
-Both calls must emit the expected Heze record.
-
-```bash
-uv run --no-project --with eth-tester==0.14.0b1 --with py-evm==0.12.1b1 \
-  python kurtosis/orb-devnet-1/check-contracts.py "$network/genesis.json" "$work/registrations.jsonl"
-```
-
-Once epoch 12 finalizes, compare genesis, head, finalized checkpoint and state roots at epochs 8, 10 and 11.
-Repeat if a new head arrived during the snapshot. Check that telemetry changes from `cl-attestation` to `orbit` at epoch 10.
-
-```bash
-"$spec/.venv/bin/python" kurtosis/check-orbit.py "$network" "$prysm" \
-  "$(endpoint cl-2-lodestar-reth http)" "$(endpoint cl-3-silver-nethermind http)" \
-  "$(endpoint cl-4-silver-reth http)" --minimum-epoch 12
-```
-
-Known problems in the other clients at these images:
-
-- Lodestar rejects XMSS keys in its `validators` endpoint, so its Prysm VC stops signing at Izar.
-- Prysm can compute wrong payload committees at the upgrade and fork itself off.
-  `BeaconCommittee` looks up the committee cache by the bare seed and finds the Heze committees.
-
-To test `silver-vc`, stop one Prysm VC and run `silver-vc` on its accounts.
-Give each `silver-vc` its own `/dev/shm`, for example its own container.
-Two processes on one `/dev/shm` read each other's messages.
+The older transition harness remains available at commit `ce612381`.
 
 ## Host process
 

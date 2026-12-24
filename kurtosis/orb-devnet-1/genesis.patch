@@ -1,0 +1,29 @@
+diff --git a/beaconchain/izar_test.go b/beaconchain/izar_test.go
+index 5657dfc..2ce26b4 100644
+--- a/beaconchain/izar_test.go
++++ b/beaconchain/izar_test.go
+@@ -23,3 +23,3 @@ import (
+-// ExecutionRequests (9 progressive lists, so it is preset-independent), as the
+-// consensus-specs v1.7.2 pyspec computes it.
+-const expectedEmptyIzarExecutionRequestsRootHex = "ab2025c5114a8062982fcb771df57ebd27ff240d14acaf543e6e5f356d1053c1"
++// ExecutionRequests (7 progressive lists, so it is preset-independent), as the
++// consensus-specs v1.7.3 pyspec computes it.
++const expectedEmptyIzarExecutionRequestsRootHex = "0b80410cfa53bcf5287d3c0fe0a5aed81982300c242b365a7bb2ee5af2a5c661"
+@@ -28 +28 @@ const expectedEmptyIzarExecutionRequestsRootHex = "ab2025c5114a8062982fcb771df57
+-// v1.7.2): the Heze state without the sync committees and the PQ registrations, with the
++// v1.7.3): the Heze state without the sync committees and the PQ registrations, with the
+diff --git a/cmd/eth-genesis-state-generator/main.go b/cmd/eth-genesis-state-generator/main.go
+index 0e4a0d2..294b11d 100644
+--- a/cmd/eth-genesis-state-generator/main.go
++++ b/cmd/eth-genesis-state-generator/main.go
+@@ -387,0 +388,10 @@ func runDevnet(ctx context.Context, cmd *cli.Command) error {
++		if genesisState.Izar != nil {
++			root, err := beaconutils.GetDynSSZ(clConfig).HashTreeRoot(genesisState.Izar)
++			if err != nil {
++				return err
++			}
++			if err := os.WriteFile(stateOutputFile+".root", []byte(fmt.Sprintf("%x\n", root)), 0o644); err != nil {
++				return err
++			}
++		}
++
