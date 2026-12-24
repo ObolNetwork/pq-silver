@@ -7,10 +7,7 @@ use silver_common::{
 };
 use silver_slashing::{Offence, SignedHeader};
 
-use super::{
-    BeaconStateTile, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, block::ParsedBlock,
-    seen_validators::SeenIndices,
-};
+use super::{BeaconStateTile, Producers, block::ParsedBlock, seen_validators::SeenIndices};
 use crate::error::PrecheckError;
 
 impl BeaconStateTile {
@@ -90,6 +87,7 @@ impl BeaconStateTile {
         }
         let head = self.state.read_view(self.canonical_state_id());
         let (proposers, attesters) = (&self.seen_proposer_slashings, &self.seen_attester_slashed);
+        let disabled = self.attester_slashings_disabled();
         let (events, stalled) = (&mut self.events_producer, &mut self.proof_handoff_stalled);
 
         let slashable_proposer = |index| slashable(&head, proposers, index);
@@ -104,13 +102,7 @@ impl BeaconStateTile {
             }
         }
 
-        let enabled = self
-            .ticker
-            .is_future_epoch(self.spec.gloas_fork_epoch, MAXIMUM_GOSSIP_CLOCK_DISPARITY) ||
-            !self
-                .ticker
-                .is_future_epoch(self.spec.pq_fork_epoch, MAXIMUM_GOSSIP_CLOCK_DISPARITY);
-        let slashable_attester = |index| enabled && slashable(&head, attesters, index);
+        let slashable_attester = |index| slashable(&head, attesters, index);
         let verifiable =
             |epoch| self.spec.fork_version_at(epoch) == head.epoch.fork_version_at(epoch);
         if let Some(proof) =
@@ -119,9 +111,12 @@ impl BeaconStateTile {
             let (offence, validator_index) = (proof.offence, proof.offenders().next());
             let offenders = proof.offenders().count();
             let (len, write) = (proof.slashing_len(), |ssz: &mut [u8]| proof.write_slashing(ssz));
-            if publish_slashing(events, stalled, SlashingKind::Attester, len, write, producers) {
+            if disabled ||
+                publish_slashing(events, stalled, SlashingKind::Attester, len, write, producers)
+            {
                 silver_log::info!(
                     ?offence,
+                    published = !disabled,
                     validator_index,
                     offenders,
                     "detected an attester offence"

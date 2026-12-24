@@ -2,7 +2,7 @@ use std::{cmp::Reverse, mem};
 
 use flux::spine::SpineProducer;
 use silver_beacon_state_data::{
-    Epoch, EpochReadView, SLOTS_PER_EPOCH, StateReadView, ValidatorsView, Version,
+    Epoch, EpochReadView, SLOTS_PER_EPOCH, SpecConfig, StateReadView, ValidatorsView, Version,
 };
 use silver_common::{BeaconStateEvent, PoolChange, TCacheProducer, TCacheRead, TProducer};
 use silver_log::warn;
@@ -207,8 +207,7 @@ impl SlashingPool {
     ///
     /// Proposer slashings apply first. An attester slashing must still slash
     /// someone afterward, or the block is invalid.
-    pub fn select(&self, pre_state: &StateReadView, into: &mut Selection) {
-        let since_gloas = pre_state.since_gloas();
+    pub fn select(&self, spec: &SpecConfig, pre_state: &StateReadView, into: &mut Selection) {
         let pre_state = ForkFacts::of(pre_state);
         into.clear();
 
@@ -245,7 +244,7 @@ impl SlashingPool {
             return self.select_pq_attesters(pre_state, into);
         }
 
-        if since_gloas {
+        if spec.attester_slashings_disabled_at(pre_state.epoch) {
             return;
         }
 

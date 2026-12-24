@@ -67,7 +67,7 @@ fn both_sides_verify_before_the_intersection_loses_weight_and_enters_the_pool() 
 
     let view = tile.state.read_view(tile.canonical_state_id());
     let mut selection = Selection::default();
-    tile.slashing_pool.select(&view, &mut selection);
+    tile.slashing_pool.select(&tile.spec, &view, &mut selection);
     assert_eq!(selection.attester_signature_count(), 4);
     let items: Vec<_> = variable_list_items(selection.attester_slashings()).collect();
     assert_eq!(items.len(), 1);
@@ -92,7 +92,7 @@ fn only_one_shared_signer_needs_to_be_slashable_to_mark_both() {
     assert!(tile.seen_attester_slashed.contains(2));
     let view = tile.state.read_view(tile.canonical_state_id());
     let mut selection = Selection::default();
-    tile.slashing_pool.select(&view, &mut selection);
+    tile.slashing_pool.select(&tile.spec, &view, &mut selection);
     assert_eq!(selection.offenders(), [2]);
 }
 

@@ -2839,8 +2839,17 @@ impl BeaconStateTile {
         Feedback::Accept
     }
 
+    pub(super) fn attester_slashings_disabled(&self) -> bool {
+        self.spec.attester_slashings_disabled_at(self.seen_window_epoch())
+    }
+
     pub(super) fn handle_attester_slashing(&mut self, data: &[u8]) -> Feedback {
-        if !self.ticker.is_future_epoch(self.spec.gloas_fork_epoch, MAXIMUM_GOSSIP_CLOCK_DISPARITY)
+        if !self.ticker.is_future_epoch(
+            self.spec.attester_slashings_disabled_epoch,
+            MAXIMUM_GOSSIP_CLOCK_DISPARITY,
+        ) || !self
+            .ticker
+            .is_future_epoch(self.spec.pq_fork_epoch, MAXIMUM_GOSSIP_CLOCK_DISPARITY)
         {
             return Feedback::Ignore;
         }
@@ -3797,7 +3806,8 @@ mod slashing_tests {
     fn attester_slashing_gossip_uses_the_clock_disparity_at_both_forks() {
         let mut tile = make_tile_at_wall_slot(1);
         let spec = Arc::make_mut(&mut tile.spec);
-        spec.gloas_fork_epoch = 1;
+        spec.gloas_fork_epoch = 0;
+        spec.attester_slashings_disabled_epoch = 1;
         spec.heze_fork_epoch = 2;
         spec.pq_fork_epoch = 3;
         let epoch_ms = SLOTS_PER_EPOCH * 12_000;

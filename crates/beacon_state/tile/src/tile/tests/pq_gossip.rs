@@ -361,7 +361,11 @@ fn proposer_slashing_needs_both_signatures() {
     }
 
     let mut selection = Selection::default();
-    tile.slashing_pool.select(&tile.state.read_view(tile.canonical_state_id()), &mut selection);
+    tile.slashing_pool.select(
+        &tile.spec,
+        &tile.state.read_view(tile.canonical_state_id()),
+        &mut selection,
+    );
     assert_eq!(selection.proposer_slashings(), slashing, "pooled for a block");
 }
 

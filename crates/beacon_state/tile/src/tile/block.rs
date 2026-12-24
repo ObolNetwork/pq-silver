@@ -983,7 +983,7 @@ impl BeaconStateTile {
 
         let body = layout.body(data);
         let offsets = self.decode_body(layout, data)?;
-        if matches!(offsets.fork(), BodyFork::Gloas | BodyFork::Heze) &&
+        if self.spec.attester_slashings_disabled_at(block_epoch) &&
             offsets.attester_slashings().is_some_and(|s| !s.is_empty())
         {
             if source == BlockSource::Gossip &&
@@ -1294,6 +1294,7 @@ mod tests {
         let mut tile = make_tile_at_wall_slot(1);
         let spec = Arc::make_mut(&mut tile.spec);
         spec.gloas_fork_epoch = 1;
+        spec.attester_slashings_disabled_epoch = 1;
         spec.heze_fork_epoch = 2;
         let proof =
             test_signing::sign_attester_slashing_double_vote(0, 0, 0, 0, &Default::default());

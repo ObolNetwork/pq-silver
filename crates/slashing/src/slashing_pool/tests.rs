@@ -139,7 +139,7 @@ fn handoff() -> TProducer {
 
 fn selected(pool: &SlashingPool, pre_state: &StateReadView) -> Selection {
     let mut selection = Selection::default();
-    pool.select(pre_state, &mut selection);
+    pool.select(&SpecConfig::reference(), pre_state, &mut selection);
     selection
 }
 
@@ -225,12 +225,12 @@ fn selection_lists_every_offender_and_resets_on_reuse() {
     pool.insert_attester_slashing(&double_vote(&[1, 2]), &[1, 2], &head, &mut handoff);
 
     let mut selection = Selection::default();
-    pool.select(&head, &mut selection);
+    pool.select(&SpecConfig::reference(), &head, &mut selection);
     let mut offenders = selection.offenders().to_vec();
     offenders.sort_unstable();
     assert_eq!(offenders, [0, 1, 2]);
 
-    SlashingPool::default().select(&head, &mut selection);
+    SlashingPool::default().select(&SpecConfig::reference(), &head, &mut selection);
     assert!(selection.offenders().is_empty());
 }
 
@@ -448,7 +448,7 @@ fn pq_proofs_are_ranked_and_listed_like_bls_ones() {
 }
 
 #[test]
-fn only_fulu_selects_bls_attester_proofs() {
+fn bls_attester_proofs_follow_the_configured_epoch_until_izar() {
     let mut chain = Chain::new(&[32, 32]);
     let mut pool = SlashingPool::default();
     let head = chain.view(chain.base);
@@ -461,7 +461,13 @@ fn only_fulu_selects_bls_attester_proofs() {
     for current_version in versions {
         let id = chain.with_fork(Fork { previous_version: [0; 4], current_version, epoch: EPOCH });
         let view = chain.view(id);
-        let selection = selected(&pool, &view);
+        let mut selection = Selection::default();
+        let mut spec =
+            SpecConfig { attester_slashings_disabled_epoch: EPOCH + 1, ..SpecConfig::reference() };
+        pool.select(&spec, &view, &mut selection);
+        assert_eq!(selection.attester_slashings().is_empty(), view.is_pq());
+        spec.attester_slashings_disabled_epoch = EPOCH;
+        pool.select(&spec, &view, &mut selection);
         assert!(selection.attester_slashings().is_empty());
         assert_eq!(selection.offenders(), if view.is_pq() { &[][..] } else { &[1][..] });
     }
@@ -565,7 +571,7 @@ fn pq_selection_trims_nonshared_and_already_slashed_signers() {
     assert!(AttesterSlashingPqView::check_list(selection.attester_slashings()));
     let items: Vec<_> = variable_list_items(selection.attester_slashings()).collect();
     assert_eq!(items, [pq_proof(&[3, 4], &[3, 4]), pq_proof(&[6], &[6])]);
-    SlashingPool::default().select(&head, &mut selection);
+    SlashingPool::default().select(&SpecConfig::reference(), &head, &mut selection);
     assert_eq!(selection.attester_signature_count(), 0);
     assert!(selection.attester_slashings().is_empty());
 }

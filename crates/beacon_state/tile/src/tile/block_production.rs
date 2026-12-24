@@ -1062,7 +1062,7 @@ impl BeaconStateTile {
         let epoch = proposal.slot / SLOTS_PER_EPOCH;
         if self.spec.is_pq_at_slot(proposal.slot) {
             packed.clear();
-            self.slashing_pool.select(&pre_state, &mut packed.slashings);
+            self.slashing_pool.select(&self.spec, &pre_state, &mut packed.slashings);
             let Some(shuffling) = self.shuffling_cache.for_block(&pre_state, epoch) else {
                 silver_log::warn!(
                     slot = proposal.slot,
@@ -1098,7 +1098,7 @@ impl BeaconStateTile {
                 "no shuffling for the proposal; packed no attestations"
             );
         }
-        self.slashing_pool.select(&pre_state, &mut packed.slashings);
+        self.slashing_pool.select(&self.spec, &pre_state, &mut packed.slashings);
         let gloas = self.spec.gloas_active_at_slot(proposal.slot);
         match &rewards {
             Some(rewards) => self.attestation_pool.pack(

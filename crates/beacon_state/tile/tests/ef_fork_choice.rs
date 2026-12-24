@@ -50,12 +50,13 @@ fn columns_available(dir: &Path, cols: &[Value], spec: &SpecConfig, block_root: 
 }
 
 fn run_case(fork: &str, name: &str, dir: &Path) {
-    let spec = if fork == "izar" { ef_common::pq_config() } else { SpecConfig::reference() };
+    let spec =
+        if fork == "izar" { ef_common::pq_config() } else { ef_common::case_reference_spec(dir) };
     let anchor = snappy_decode(&dir.join("anchor_state.ssz_snappy"));
     let state = BeaconState::decompose(&anchor, &spec, None)
         .unwrap_or_else(|e| panic!("{name}: decompose anchor_state: {e}"));
     let genesis_time = state.immutable.genesis_time;
-    let mut tile = ef_tile(state);
+    let mut tile = ef_tile(state, spec.clone());
 
     let yaml = std::fs::read_to_string(dir.join("steps.yaml")).unwrap();
     let steps: Vec<Value> = serde_yml::from_str(&yaml).unwrap();
