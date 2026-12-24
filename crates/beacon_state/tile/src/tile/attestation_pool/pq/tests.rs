@@ -321,3 +321,43 @@ fn group_limit_does_not_limit_candidates_before_ranking() {
     assert_eq!(bitvector_word(Attestation::committee_bits(first)), 0b10);
     assert_eq!(Attestation::aggregation_bits(first), [3, 0, 1]);
 }
+
+#[test]
+fn proposal_rechecks_target_source_delay_and_payload_index() {
+    let shuffled: Vec<_> = (0..8 * START as u32).collect();
+    let mut state = state(&shuffled, KEY, &[], &[]);
+    let (view, epochs, _) = state.view();
+    let mut epoch = epochs.roll_fresh();
+    epoch.state_mut().current_justified_checkpoint.root[0] = 1;
+    state.state_id = view.commit(Some(epoch.commit()), None);
+    let view = state.bs.read_view(state.state_id);
+    let shuffling = || EpochShuffling::with_committees_per_slot(&shuffled, 2);
+    let mut proposal = PqProposal {
+        view: &view,
+        shuffling: ShufflingRef { curr: shuffling(), prev: shuffling() },
+        slot: START + 1,
+        parent_root: [1; 32],
+        builds_on_full_parent: false,
+    };
+    let accepts = |proposal: &PqProposal, slot, head, index, target, source| {
+        let mut bytes = data(slot, head);
+        bytes[16..48].fill(head);
+        bytes[8] = index;
+        bytes[56] = source;
+        bytes[88] = target;
+        proposal.flags(AttestationDataView::new(&bytes)).is_some()
+    };
+    assert!(accepts(&proposal, START - 1, 0, 0, 0, 0));
+    assert!(!accepts(&proposal, START - 1, 0, 0, 0, 1));
+    assert!(!accepts(&proposal, START - 1, 0, 0, 1, 1));
+    assert!(!accepts(&proposal, START + 1, 0, 0, 1, 1));
+    assert!(accepts(&proposal, START, 1, 0, 1, 1));
+    assert!(!accepts(&proposal, START, 1, 1, 1, 1));
+    assert!(accepts(&proposal, START, 0, 1, 1, 1));
+    assert!(!accepts(&proposal, START, 0, 2, 1, 1));
+    proposal.slot = 2 * START;
+    assert!(!accepts(&proposal, START - 1, 0, 0, 0, 0));
+    proposal.slot = 1;
+    assert!(accepts(&proposal, 0, 1, 0, 0, 1));
+    assert!(!accepts(&proposal, 0, 1, 1, 0, 1));
+}
