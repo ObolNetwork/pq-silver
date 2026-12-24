@@ -19,10 +19,6 @@ def vectors():
         ),
         signature=mainnet.XMSSSignature(randbytes(2264)),
     )
-    yield mainnet.ExecutionRequests(
-        voluntary_exits=mainnet.VoluntaryExitRequests.decode_bytes(randbytes(40)),
-    )
-
     for p in (mainnet, minimal):
         vote = p.Attestation(
             aggregation_bits=p.AggregationBits.decode_bytes(b"\x81\x01"),
@@ -48,9 +44,6 @@ def vectors():
             attestations=p.Attestations(data=[vote]),
         )
 
-    sweep = mainnet.SetSweepThresholdRequest.decode_bytes(randbytes(68))
-    yield sweep
-    yield mainnet.ExecutionRequests(sweep_thresholds=mainnet.SweepThresholdRequests(data=[sweep]))
     yield mainnet.ExecutionRequests(
         validator_pq_registrations=mainnet.ValidatorPQRegistrationRequests.decode_bytes(randbytes(2 * 150)),
         builder_pq_registrations=mainnet.BuilderPQRegistrationRequests.decode_bytes(randbytes(2 * 108)),
@@ -63,6 +56,3 @@ with Path(__file__).with_name("reference_vectors.txt").open("w") as out:
         if name == "BeaconBlockBody" and obj.attestations:
             name += "_" + type(obj).__module__.split(".")[-1]
         print(name, obj.encode_bytes().hex(), obj.hash_tree_root().hex(), file=out)
-        if name == "ExecutionRequests" and obj.validator_pq_registrations:
-            root = mainnet.compute_pre_fork_execution_requests_root(obj)
-            print("PreForkExecutionRequests", obj.encode_bytes().hex(), root.hex(), file=out)

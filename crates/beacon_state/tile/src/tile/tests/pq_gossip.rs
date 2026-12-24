@@ -5,7 +5,7 @@ use silver_beacon_state_data::{
 use silver_common::{
     ClObjectKind, ForkName, GossipDomain, PqEvent, compute_subnet_for_attestation,
     ssz_hash::hash_attestation_data,
-    ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ,
+    ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS_HEZE,
     ssz_view::{
         BEACON_BLOCK_HEADER_SIZE, EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_FIXED_GLOAS,
         PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PROPOSER_PREFERENCES_SIZE, PROPOSER_SLASHING_PQ_SIZE,
@@ -368,7 +368,8 @@ fn proposer_slashing_needs_both_signatures() {
 /// A canonical PQ envelope, its signature zeroed.
 fn unsigned_self_built_envelope(slot: Slot, block_root: B256) -> Vec<u8> {
     let requests_start = EXECUTION_PAYLOAD_ENVELOPE_MIN + EXECUTION_PAYLOAD_FIXED_GLOAS;
-    let mut signed = vec![0; SIGNED_PQ_FIXED + requests_start + EMPTY_EXECUTION_REQUESTS_PQ.len()];
+    let mut signed =
+        vec![0; SIGNED_PQ_FIXED + requests_start + EMPTY_EXECUTION_REQUESTS_HEZE.len()];
     signed[..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
     let message = &mut signed[SIGNED_PQ_FIXED..];
     message[..4].copy_from_slice(&(EXECUTION_PAYLOAD_ENVELOPE_MIN as u32).to_le_bytes());
@@ -381,7 +382,7 @@ fn unsigned_self_built_envelope(slot: Slot, block_root: B256) -> Vec<u8> {
         payload[pos..][..4].copy_from_slice(&(EXECUTION_PAYLOAD_FIXED_GLOAS as u32).to_le_bytes());
     }
     payload[532..540].copy_from_slice(&slot.to_le_bytes());
-    message[requests_start..].copy_from_slice(&EMPTY_EXECUTION_REQUESTS_PQ);
+    message[requests_start..].copy_from_slice(&EMPTY_EXECUTION_REQUESTS_HEZE);
     signed
 }
 
@@ -505,7 +506,7 @@ fn first_izar_block_precheck_and_orphan_share_the_parent_upgrade() {
 }
 
 #[test]
-fn izar_payload_attributes_check_the_heze_commitment_before_conversion() {
+fn izar_payload_attributes_check_the_heze_commitment() {
     let spec = live_spec();
     let start = spec.pq_fork_epoch * SLOTS_PER_EPOCH;
     let (mut tile, _gp, _spine, _adapter) = pq_tile(&[7; XMSS_PUBKEY_SIZE], start, start);

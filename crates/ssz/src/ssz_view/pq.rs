@@ -9,11 +9,8 @@ use super::{
 pub use crate::pq_variant::*;
 use crate::{
     body_offsets::{BlockBodyError, OperationKind},
-    ssz_hash_pq::ExecutionRequestsPqView,
+    ssz_hash_gloas::{ExecutionRequestsView, RequestsLayout},
 };
-
-pub const MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD: usize = 16;
-pub const MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: usize = 16;
 
 /// Fixed part of `{ message: <variable>, signature: XMSSSignature }`.
 pub const SIGNED_PQ_FIXED: usize = 4 + XMSS_SIGNATURE_SIZE;
@@ -198,7 +195,7 @@ impl BeaconBlockBodyPqView {
             SignedExecutionPayloadBidPqView::check_canonical(Self::signed_execution_payload_bid(
                 body,
             )) &&
-            ExecutionRequestsPqView::check_canonical(Self::parent_execution_requests(body))
+            RequestsLayout::Heze.check_canonical(Self::parent_execution_requests(body))
     }
 
     /// Spec `verify_block_body_operation_limits`, `has_valid_signature_counts`
@@ -220,7 +217,7 @@ impl BeaconBlockBodyPqView {
         OperationKind::Attestations
             .check_count(variable_list_len(Self::attestations(body)), MAX_ATTESTATIONS_IZAR)?;
         let positions = Self::check_signature_counts(body)?;
-        ExecutionRequestsPqView::check_counts(Self::parent_execution_requests(body))?;
+        ExecutionRequestsView::check_counts(Self::parent_execution_requests(body))?;
         Ok(positions)
     }
 }
@@ -292,9 +289,8 @@ impl SignedExecutionPayloadEnvelopePqView {
             ExecutionPayloadView::check_canonical_gloas(ExecutionPayloadEnvelopeView::payload(
                 message,
             )) &&
-            ExecutionRequestsPqView::check_canonical(
-                ExecutionPayloadEnvelopeView::execution_requests(message),
-            )
+            RequestsLayout::Heze
+                .check_canonical(ExecutionPayloadEnvelopeView::execution_requests(message))
     }
 }
 
@@ -339,36 +335,5 @@ impl SignedProposerPreferencesPqView {
     #[inline]
     pub fn signature(buf: &[u8; SIGNED_PROPOSER_PREFERENCES_PQ_SIZE]) -> &XMSSSignature {
         fixed(buf, PROPOSER_PREFERENCES_SIZE)
-    }
-}
-
-pub const SET_SWEEP_THRESHOLD_REQUEST_SIZE: usize = 20 + XMSS_PUBKEY_SIZE + 8;
-
-pub struct SetSweepThresholdRequestView;
-
-impl SetSweepThresholdRequestView {
-    pub fn source_address(buf: &[u8; SET_SWEEP_THRESHOLD_REQUEST_SIZE]) -> &[u8; 20] {
-        fixed(buf, 0)
-    }
-
-    pub fn validator_pubkey(buf: &[u8; SET_SWEEP_THRESHOLD_REQUEST_SIZE]) -> &XMSSPubkey {
-        fixed(buf, 20)
-    }
-
-    pub fn threshold(buf: &[u8; SET_SWEEP_THRESHOLD_REQUEST_SIZE]) -> u64 {
-        u64_le(buf, 20 + XMSS_PUBKEY_SIZE)
-    }
-}
-
-pub const VOLUNTARY_EXIT_REQUEST_SIZE: usize = XMSS_PUBKEY_SIZE;
-
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-#[repr(C)]
-pub struct VoluntaryExitRequestView;
-
-impl VoluntaryExitRequestView {
-    #[inline]
-    pub fn pubkey(buf: &[u8; VOLUNTARY_EXIT_REQUEST_SIZE]) -> &XMSSPubkey {
-        buf
     }
 }

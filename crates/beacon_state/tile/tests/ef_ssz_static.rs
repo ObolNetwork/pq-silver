@@ -15,8 +15,7 @@ use silver_beacon_state_data::{
 use silver_common::{
     merkle::FixedContainer,
     ssz_hash::{HashedBody, hash_tree_root_body},
-    ssz_hash_gloas::ExecutionRequestsView,
-    ssz_hash_pq::ExecutionRequestsPqView,
+    ssz_hash_gloas::{ExecutionRequestsView, RequestsLayout},
     ssz_view::{
         AttestationPqView, AttestationView, AttesterSlashingPqView, AttesterSlashingView,
         BEACON_BLOCK_BODY_FIXED, BeaconBlockBodyFuluView, BeaconBlockBodyGloasView,
@@ -54,8 +53,8 @@ fn run_ssz_static(fork: &str, type_name: &str, hash_fn: impl Fn(&[u8]) -> [u8; 3
                             BeaconBlockBodyPqView::check_operation_limits(&ssz).is_ok()
                     }
                     "ExecutionRequests" => {
-                        ExecutionRequestsPqView::check_canonical(&ssz) &&
-                            ExecutionRequestsPqView::check_counts(&ssz).is_ok()
+                        RequestsLayout::Heze.check_canonical(&ssz) &&
+                            ExecutionRequestsView::check_counts(&ssz).is_ok()
                     }
                     _ => panic!("missing Izar limit check for {type_name}"),
                 };
@@ -580,7 +579,7 @@ fn izar_proposer_slashing() {
 
 #[test]
 fn izar_execution_requests() {
-    run_ssz_static("izar", "ExecutionRequests", ExecutionRequestsPqView::hash_tree_root);
+    run_ssz_static("izar", "ExecutionRequests", ExecutionRequestsView::hash_tree_root);
 }
 
 #[test]
@@ -606,6 +605,6 @@ fn izar_execution_payload_envelope() {
     run_ssz_static(
         "izar",
         "ExecutionPayloadEnvelope",
-        ExecutionPayloadEnvelopeView::hash_tree_root_pq,
+        ExecutionPayloadEnvelopeView::hash_tree_root,
     );
 }

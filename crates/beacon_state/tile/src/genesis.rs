@@ -7,7 +7,7 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     block_root_pq,
-    ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ,
+    ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS_HEZE,
     ssz_view::{BEACON_BLOCK_FIXED, SIGNED_PQ_FIXED, VRF_PROOF_SIZE, XMSS_SIGNATURE_SIZE},
 };
 use silver_ssz::block_body::BeaconBlockBodyPq;
@@ -91,7 +91,7 @@ pub fn signed_genesis_block(state: &SlotState, state_root: B256) -> io::Result<V
         attester_slashings: &[],
         attestations: &[],
         signed_execution_payload_bid: &signed_bid,
-        parent_execution_requests: &EMPTY_EXECUTION_REQUESTS_PQ,
+        parent_execution_requests: &EMPTY_EXECUTION_REQUESTS_HEZE,
         tail: pq_variant::genesis_body_tail(),
     };
     let mut signed = vec![0; SIGNED_PQ_FIXED + BEACON_BLOCK_FIXED + body.ssz_len()];

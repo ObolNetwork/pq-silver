@@ -6,8 +6,7 @@ use silver_common::{
     ForkName,
     body_offsets::BodyFork,
     ssz_hash::{hash_beacon_block_header_bytes, hash_tree_root_body},
-    ssz_hash_gloas::{ExecutionRequestsView, RequestsLayout},
-    ssz_hash_pq::ExecutionRequestsPqView,
+    ssz_hash_gloas::RequestsLayout,
     ssz_view::{
         BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView, ExecutionPayloadEnvelopeView,
         ExecutionPayloadView, PROPOSER_PREFERENCES_SIZE, ProposerPreferencesView,
@@ -66,13 +65,8 @@ impl Produced {
                 return Err("envelope malformed");
             }
             let requests = ExecutionPayloadEnvelopeView::execution_requests(envelope);
-            let valid = if fork == BodyFork::Pq {
-                ExecutionRequestsPqView::check_canonical(requests)
-            } else {
-                RequestsLayout::of(requests) ==
-                    Some(RequestsLayout::for_fork(fork == BodyFork::Heze)) &&
-                    ExecutionRequestsView::check_canonical(requests)
-            };
+            let valid = RequestsLayout::for_fork(matches!(fork, BodyFork::Heze | BodyFork::Pq))
+                .check_canonical(requests);
             if !valid {
                 return Err("execution requests do not match the proposal fork");
             }
@@ -418,11 +412,7 @@ impl Proposer {
     ) -> bool {
         let Some(contents) = self.produced.contents() else { return false };
         let envelope = contents.expect("checked when produced").envelope;
-        let root = if domains.spec.is_pq_at_slot(self.slot) {
-            ExecutionPayloadEnvelopeView::hash_tree_root_pq(envelope)
-        } else {
-            ExecutionPayloadEnvelopeView::hash_tree_root(envelope)
-        };
+        let root = ExecutionPayloadEnvelopeView::hash_tree_root(envelope);
         let signing_root = domains.signing_root(DOMAIN_BEACON_BUILDER, self.slot, &root);
         signs.sign(self.slot, SignPurpose::Envelope, validators.pubkey(key), signing_root);
         true

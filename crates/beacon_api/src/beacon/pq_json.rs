@@ -342,10 +342,6 @@ fixed_list!(ValidatorRegistrations {
 fixed_list!(BuilderRegistrations {
     source_address: Bytes<20>, builder_pubkey: Bytes<48>, pq_data: Bytes<XMSS_PUBKEY_SIZE>,
 });
-fixed_list!(SweepThresholds {
-    source_address: Bytes<20>, validator_pubkey: Bytes<XMSS_PUBKEY_SIZE>, threshold: Number,
-});
-fixed_list!(VoluntaryExits { pubkey: Bytes<XMSS_PUBKEY_SIZE> });
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -357,8 +353,6 @@ struct ExecutionRequests {
     builder_exits: BuilderExits,
     validator_pq_registrations: ValidatorRegistrations,
     builder_pq_registrations: BuilderRegistrations,
-    voluntary_exits: VoluntaryExits,
-    sweep_thresholds: SweepThresholds,
 }
 
 impl ExecutionRequests {
@@ -371,8 +365,6 @@ impl ExecutionRequests {
             &self.builder_exits.0,
             &self.validator_pq_registrations.0,
             &self.builder_pq_registrations.0,
-            &self.voluntary_exits.0,
-            &self.sweep_thresholds.0,
         ];
         variable_list(&lists, |list, out| out.extend_from_slice(list))
     }

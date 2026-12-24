@@ -10,7 +10,7 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     SignedBlockLayout,
-    ssz_hash_gloas::RequestsLayout as BlsRequestsLayout,
+    ssz_hash_gloas::{ExecutionRequestsView, RequestsLayout},
     ssz_view::{
         EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
         MAX_WITHDRAWALS_PER_PAYLOAD, SignedExecutionPayloadEnvelopePqView,
@@ -18,7 +18,6 @@ use silver_common::{
     },
 };
 
-use super::parent_payload::RequestsLayout;
 use crate::error::EnvelopeError as E;
 
 /// `layout` is the envelope's block's: it sets the signature scheme and the
@@ -61,14 +60,15 @@ pub fn verify_execution_payload_envelope(
         return Err(E::BidMismatch { field: "block_hash" });
     }
     let requests = ExecutionPayloadEnvelopeView::execution_requests(envelope);
-    let requests_layout = canonical_requests_layout(layout == SignedBlockLayout::Pq, requests);
-    if requests_layout != RequestsLayout::for_fork(rv.epoch.fork_name(rv.imm)) {
+    if RequestsLayout::of(requests) !=
+        Some(RequestsLayout::for_fork(rv.epoch.fork_name(rv.imm).since_heze()))
+    {
         return Err(E::Malformed);
     }
-    if requests_layout.hash_tree_root(requests) != bid.execution_requests_root {
+    if ExecutionRequestsView::hash_tree_root(requests) != bid.execution_requests_root {
         return Err(E::BidMismatch { field: "execution_requests_root" });
     }
-    requests_layout.check_counts(requests)?;
+    ExecutionRequestsView::check_counts(requests)?;
 
     // A checkpoint can advance through empty slots beyond its latest block.
     let block_slot = state.latest_block_header.slot;
@@ -117,20 +117,8 @@ fn verified_message(signed: &[u8]) -> &[u8] {
 
 /// Only for an envelope `verify_execution_payload_envelope` accepted, which
 /// bounds and roots its requests.
-pub(crate) fn envelope_execution_requests(signed: &[u8]) -> (&[u8], RequestsLayout) {
-    let is_pq = SignedExecutionPayloadEnvelopePqView::check_size(signed);
-    let requests = ExecutionPayloadEnvelopeView::execution_requests(verified_message(signed));
-    (requests, canonical_requests_layout(is_pq, requests))
-}
-
-fn canonical_requests_layout(is_pq: bool, requests: &[u8]) -> RequestsLayout {
-    if is_pq {
-        RequestsLayout::Pq
-    } else if BlsRequestsLayout::of(requests) == Some(BlsRequestsLayout::Heze) {
-        RequestsLayout::Heze
-    } else {
-        RequestsLayout::Gloas
-    }
+pub(crate) fn envelope_execution_requests(signed: &[u8]) -> &[u8] {
+    ExecutionPayloadEnvelopeView::execution_requests(verified_message(signed))
 }
 
 pub(crate) fn payload_withdrawals_match_expected(rv: &StateReadView, payload: &[u8]) -> bool {

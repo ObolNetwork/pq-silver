@@ -6,7 +6,7 @@ use silver_beacon_state_data::{ForkName, SLOTS_PER_EPOCH};
 
 use crate::{
     Error, SlotSubnets,
-    ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ,
+    ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS_HEZE,
     ssz_view::{
         ATTESTER_SLASHING_MAX, ATTESTER_SLASHING_MIN, ATTESTER_SLASHING_PQ_MAX,
         ATTESTER_SLASHING_PQ_MIN, AttesterSlashingView, BEACON_BLOCK_BODY_PQ_FIXED,
@@ -368,12 +368,12 @@ impl GossipTopic {
                     return SIGNED_BEACON_BLOCK_PQ_MIN +
                         BEACON_BLOCK_BODY_PQ_FIXED +
                         SIGNED_EXECUTION_PAYLOAD_BID_PQ_MIN +
-                        EMPTY_EXECUTION_REQUESTS_PQ.len()
+                        EMPTY_EXECUTION_REQUESTS_HEZE.len()
                 }
                 Self::ExecutionPayload => {
                     return SIGNED_EXECUTION_PAYLOAD_ENVELOPE_PQ_MIN +
                         EXECUTION_PAYLOAD_FIXED_GLOAS +
-                        EMPTY_EXECUTION_REQUESTS_PQ.len()
+                        EMPTY_EXECUTION_REQUESTS_HEZE.len()
                 }
                 Self::AttesterSlashing => return ATTESTER_SLASHING_PQ_MIN,
                 Self::BeaconAttestation(_) => return SINGLE_ATT_PQ_SIZE,
@@ -711,20 +711,19 @@ mod tests {
     fn pq_payload_rejects_too_many_execution_requests() {
         use crate::{
             ssz_view::{
-                MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD, SET_SWEEP_THRESHOLD_REQUEST_SIZE,
+                BUILDER_PQ_REGISTRATION_REQUEST_SIZE,
+                MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
             },
             test_util::empty_signed_envelope_pq,
         };
 
         let mut signed = empty_signed_envelope_pq(42, [0; 32]);
-        // Sweep thresholds are the last list, so appending one whole request
-        // keeps the SSZ canonical at both sides of the operation limit.
-        let thresholds =
-            MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD * SET_SWEEP_THRESHOLD_REQUEST_SIZE;
-        signed.resize(signed.len() + thresholds, 0);
+        let registrations =
+            MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD * BUILDER_PQ_REGISTRATION_REQUEST_SIZE;
+        signed.resize(signed.len() + registrations, 0);
         let topic = GossipTopic::ExecutionPayload;
         assert!(topic.check_pq_signed_message(&signed).is_ok());
-        signed.extend([0; SET_SWEEP_THRESHOLD_REQUEST_SIZE]);
+        signed.extend([0; BUILDER_PQ_REGISTRATION_REQUEST_SIZE]);
         assert_eq!(
             topic.check_pq_signed_message(&signed),
             Err("PQ execution request count exceeds limit")

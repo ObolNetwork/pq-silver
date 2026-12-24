@@ -94,7 +94,7 @@ impl<'a> SignatureCheck<'a> {
         Some(Self {
             public_key: pubkey,
             signing_root: compute_signing_root(
-                &ExecutionPayloadEnvelopeView::hash_tree_root_pq(envelope),
+                &ExecutionPayloadEnvelopeView::hash_tree_root(envelope),
                 domain,
             ),
             signature: SignedExecutionPayloadEnvelopePqView::signature(signed_envelope),

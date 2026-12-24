@@ -220,8 +220,7 @@ pub(in crate::store) mod fixtures {
         column_util,
         merkle::B256,
         ssz_hash::kzg_commitments_inclusion_proof,
-        ssz_hash_gloas::RequestsLayout,
-        ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ_ROOT,
+        ssz_hash_gloas::{EMPTY_EXECUTION_REQUESTS_ROOT_HEZE, RequestsLayout},
         ssz_view::{
             EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_FIXED_GLOAS,
             ExecutionPayloadEnvelopeView, NUMBER_OF_COLUMNS, SIGNED_BLS_FIXED, SIGNED_PQ_FIXED,
@@ -329,7 +328,7 @@ pub(in crate::store) mod fixtures {
             SignedBlockLayout::Pq => (
                 empty_signed_envelope_pq(slot, [0; 32]),
                 SIGNED_PQ_FIXED,
-                *EMPTY_EXECUTION_REQUESTS_PQ_ROOT,
+                *EMPTY_EXECUTION_REQUESTS_ROOT_HEZE,
             ),
             SignedBlockLayout::Gloas => (
                 empty_signed_envelope(slot, [0; 32]),

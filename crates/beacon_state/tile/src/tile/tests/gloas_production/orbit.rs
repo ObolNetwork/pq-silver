@@ -1,7 +1,7 @@
 use silver_beacon_state_data::{bls, pq::xmss_pubkey};
 use silver_common::{
     ssz_hash::hash_attestation_data,
-    ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ_ROOT,
+    ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS_ROOT_HEZE,
     ssz_view::{
         AttestationPqView, BEACON_BLOCK_FIXED, SIGNED_PQ_FIXED, SINGLE_ATT_PQ_SIZE,
         SignedBeaconBlockPqView, SignedExecutionPayloadBidPqView, XMSS_SIGNATURE_SIZE,
@@ -30,7 +30,10 @@ fn local_payload_wins_and_commits_to_the_envelope() {
     let body = &bytes[BEACON_BLOCK_FIXED..];
     let offsets = BodyOffsets::validated(body, BodyFork::Pq).unwrap();
     assert_eq!(HashedBody::of(&offsets).root, block.body_root);
-    assert_eq!(BeaconBlockBodyPqView::parent_execution_requests(body), EMPTY_EXECUTION_REQUESTS_PQ);
+    assert_eq!(
+        BeaconBlockBodyPqView::parent_execution_requests(body),
+        EMPTY_EXECUTION_REQUESTS_HEZE
+    );
     let signed = offsets.signed_bid().unwrap();
     assert!(SignedExecutionPayloadBidPqView::check_canonical(signed));
     assert_eq!(SignedExecutionPayloadBidPqView::signature(signed), &[0; XMSS_SIGNATURE_SIZE]);
@@ -42,7 +45,7 @@ fn local_payload_wins_and_commits_to_the_envelope() {
     assert_eq!(bid.parent_block_root, rig.proposal.parent_root);
     assert_eq!(bid.parent_block_hash, attrs.head_block_hash);
     assert_eq!(bid.blob_kzg_commitments.as_slice(), &[[0x33; 48]]);
-    assert_eq!(bid.execution_requests_root, *EMPTY_EXECUTION_REQUESTS_PQ_ROOT);
+    assert_eq!(bid.execution_requests_root, *EMPTY_EXECUTION_REQUESTS_ROOT_HEZE);
     let root = hash_tree_root_block_header(&BeaconBlockHeader {
         slot: rig.proposal.slot,
         proposer_index: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
@@ -63,7 +66,7 @@ fn local_payload_wins_and_commits_to_the_envelope() {
     assert_eq!(ExecutionPayloadEnvelopeView::payload(&envelope), frame.execution_payload);
     assert_eq!(
         ExecutionPayloadEnvelopeView::execution_requests(&envelope),
-        EMPTY_EXECUTION_REQUESTS_PQ
+        EMPTY_EXECUTION_REQUESTS_HEZE
     );
 }
 

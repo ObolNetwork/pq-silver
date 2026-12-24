@@ -9,8 +9,7 @@ use tempfile::TempDir;
 /// Raw wiring for fixtures that model missing consumers or custom topologies.
 pub use crate::spine::tcache::reader::TCacheReader as TestReader;
 use crate::{
-    ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS,
-    ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ,
+    ssz_hash_gloas::{EMPTY_EXECUTION_REQUESTS, EMPTY_EXECUTION_REQUESTS_HEZE},
     ssz_view::{EXECUTION_PAYLOAD_FIXED_GLOAS, SIGNED_PQ_FIXED},
 };
 
@@ -38,7 +37,7 @@ pub fn empty_signed_envelope_pq(slot: u64, block_root: [u8; 32]) -> Vec<u8> {
     let mut signed = vec![0; SIGNED_PQ_FIXED];
     signed[..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
     signed.extend_from_slice(message);
-    signed.extend_from_slice(&EMPTY_EXECUTION_REQUESTS_PQ);
+    signed.extend_from_slice(&EMPTY_EXECUTION_REQUESTS_HEZE);
     signed
 }
 

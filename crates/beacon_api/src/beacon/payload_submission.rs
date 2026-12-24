@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn pq_orbit_registration_requests_round_trip_at_the_new_widths() {
-        use silver_common::ssz_hash_pq::ExecutionRequestsPqView;
+        use silver_common::ssz_hash_gloas::ExecutionRequestsView;
 
         let mut signed = signed_json(&empty_signed_envelope_pq(SLOT, [3; 32]));
         let requests = &mut signed["message"]["execution_requests"];
@@ -139,21 +139,15 @@ mod tests {
         requests["builder_pq_registrations"] = serde_json::json!([{
             "source_address": hex(7, 20), "builder_pubkey": hex(8, 48), "pq_data": hex(9, 40),
         }]);
-        requests["sweep_thresholds"] = serde_json::json!([{
-            "source_address": hex(11, 20), "validator_pubkey": hex(12, 40), "threshold": "42000000000",
-        }]);
-        requests["voluntary_exits"] = serde_json::json!([{ "pubkey": hex(10, 40) }]);
         let bytes = crate::beacon::pq_json::envelope(signed.to_string().as_bytes(), false).unwrap();
         GossipTopic::ExecutionPayload.check_pq_signed_message(&bytes).unwrap();
         let message = SignedExecutionPayloadEnvelopePqView::message(&bytes);
-        let sections = ExecutionRequestsPqView::sections(
+        let sections = ExecutionRequestsView::sections(
             ExecutionPayloadEnvelopeView::execution_requests(message),
         );
         assert_eq!(sections[5].len(), 2 * 150);
         assert_eq!(sections[5][150..170], [4; 20]);
         assert_eq!(sections[6].len(), 108);
-        assert_eq!(sections[7], [10; 40]);
-        assert_eq!(sections[8][60..], 42_000_000_000u64.to_le_bytes());
         assert_eq!(signed_json(&bytes), signed);
         for (field, old_width) in
             [("validator_pq_registrations", 72), ("builder_pq_registrations", 36)]

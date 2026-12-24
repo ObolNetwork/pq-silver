@@ -109,6 +109,10 @@ impl RequestsLayout {
         [Self::Gloas, Self::Heze].into_iter().find(|layout| layout.fixed_len() == first_offset)
     }
 
+    pub fn check_canonical(self, data: &[u8]) -> bool {
+        Self::of(data) == Some(self) && ExecutionRequestsView::check_canonical(data)
+    }
+
     /// SSZ `ExecutionRequests()`.
     pub fn empty(self) -> &'static [u8] {
         match self {

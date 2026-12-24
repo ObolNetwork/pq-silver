@@ -5,7 +5,7 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconStateEvent, PreparedPayloadAttributes, ProduceBlockFailure, TCacheProducer, TCacheRead,
-    TProducer, ssz_view::WITHDRAWAL_SIZE,
+    TProducer, ssz_hash_gloas::ExecutionRequestsView, ssz_view::WITHDRAWAL_SIZE,
 };
 
 use super::{BeaconStateTile, Producers, payload_execution_requests::requests_layout_at};
@@ -279,7 +279,7 @@ fn withdrawals_after_parent_payload(
     slot: Slot,
 ) -> Result<PayloadWithdrawals, ProduceBlockFailure> {
     let parent = fork.view.slot.state();
-    if layout.hash_tree_root(requests) !=
+    if ExecutionRequestsView::hash_tree_root(requests) !=
         parent.latest_execution_payload_bid.execution_requests_root
     {
         silver_log::warn!(slot, "parent execution requests unavailable for payload preparation");
@@ -290,7 +290,7 @@ fn withdrawals_after_parent_payload(
     let child_layout = requests_layout_at(spec, slot);
     let converted;
     let requests = if layout != child_layout {
-        converted = child_layout.to_layout(requests);
+        converted = ExecutionRequestsView::to_layout(requests, child_layout);
         &converted[..]
     } else {
         requests

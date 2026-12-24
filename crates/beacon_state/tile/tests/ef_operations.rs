@@ -977,15 +977,6 @@ fn izar_randao() {
 }
 
 #[test]
-fn izar_voluntary_exit_request() {
-    let cfg = pq_config();
-    pq_handler("voluntary_exit_request", "voluntary_exit_request", false, move |s, op| {
-        s.with_view(|view| stf::process_voluntary_exit_requests(view, &cfg, op));
-        true
-    });
-}
-
-#[test]
 fn izar_withdrawal_request() {
     let cfg = pq_config();
     pq_handler("withdrawal_request", "withdrawal_request", false, move |s, op| {

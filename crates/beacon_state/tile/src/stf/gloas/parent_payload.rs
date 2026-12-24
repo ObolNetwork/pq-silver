@@ -1,18 +1,10 @@
 use silver_beacon_state_data::{
-    B256, BodyOffsets, BuilderPendingWithdrawal, EFFECTIVE_BALANCE_INCREMENT, EpochView,
-    FAR_FUTURE_EPOCH, ForkName, MAX_EFFECTIVE_BALANCE_IZAR, SLOTS_PER_EPOCH, Slot, SpecConfig,
-    StateWriterView, pq::xmss_pubkey_padded,
+    BodyOffsets, BuilderPendingWithdrawal, EpochView, ForkName, SLOTS_PER_EPOCH, Slot, SpecConfig,
+    StateWriterView,
 };
 use silver_common::{
-    ssz_hash_gloas::{
-        ExecutionRequestsView, RequestCountOutOfBounds, RequestsLayout as BlsRequestsLayout,
-    },
-    ssz_hash_pq::{
-        EMPTY_EXECUTION_REQUESTS_PQ, EMPTY_EXECUTION_REQUESTS_PQ_ROOT, ExecutionRequestsPqView,
-    },
-    ssz_view::{
-        ExecutionPayloadBidView, SET_SWEEP_THRESHOLD_REQUEST_SIZE, SetSweepThresholdRequestView,
-    },
+    ssz_hash_gloas::{ExecutionRequestsView, RequestsLayout},
+    ssz_view::ExecutionPayloadBidView,
 };
 
 use super::builders::{
@@ -22,12 +14,10 @@ use super::builders::{
 use crate::{
     error::ParentExecutionPayloadError as E,
     stf::{
-        MIN_ACTIVATION_BALANCE,
         heze::{
             process_builder_pq_registration_requests, process_validator_pq_registration_requests,
         },
-        process_consolidation_requests, process_deposit_requests, process_voluntary_exit_requests,
-        process_withdrawal_requests,
+        process_consolidation_requests, process_deposit_requests, process_withdrawal_requests,
     },
 };
 
@@ -49,7 +39,7 @@ pub fn process_parent_execution_payload(
     let bid_parent_block_hash = *ExecutionPayloadBidView::parent_block_hash(bid);
     let parent_bid = &view.slot.state().latest_execution_payload_bid;
 
-    let layout = RequestsLayout::for_fork(epoch.fork_name(view.imm));
+    let layout = RequestsLayout::for_fork(epoch.fork_name(view.imm).since_heze());
     if !layout.check_canonical(requests) {
         return Err(E::Malformed);
     }
@@ -65,121 +55,25 @@ pub fn process_parent_execution_payload(
     // Parent was FULL: the carried requests must match the parent bid's
     // commitment. A bid from before Heze committed to the Gloas container,
     // which the upgrade cannot recompute.
-    let got =
-        if layout == RequestsLayout::Pq && parent_bid.slot / SLOTS_PER_EPOCH < cfg.pq_fork_epoch {
-            if layout.sections(requests)[7..].iter().any(|list| !list.is_empty()) {
-                return Err(E::Malformed);
-            }
-            ExecutionRequestsPqView::compute_pre_fork_execution_requests_root(requests)
-        } else if layout == RequestsLayout::Heze &&
-            parent_bid.slot / SLOTS_PER_EPOCH < cfg.heze_fork_epoch
-        {
-            let [.., validator_pq_registrations, builder_pq_registrations] =
-                ExecutionRequestsView::sections(requests);
-            if !validator_pq_registrations.is_empty() || !builder_pq_registrations.is_empty() {
-                return Err(E::PqRegistrationsBeforeHeze);
-            }
-            ExecutionRequestsView::hash_tree_root_as(requests, BlsRequestsLayout::Gloas)
-        } else {
-            layout.hash_tree_root(requests)
-        };
+    let got = if layout == RequestsLayout::Heze &&
+        parent_bid.slot / SLOTS_PER_EPOCH < cfg.heze_fork_epoch
+    {
+        let [.., validator_pq_registrations, builder_pq_registrations] =
+            ExecutionRequestsView::sections(requests);
+        if !validator_pq_registrations.is_empty() || !builder_pq_registrations.is_empty() {
+            return Err(E::PqRegistrationsBeforeHeze);
+        }
+        ExecutionRequestsView::hash_tree_root_as(requests, RequestsLayout::Gloas)
+    } else {
+        ExecutionRequestsView::hash_tree_root(requests)
+    };
     let expected = parent_bid.execution_requests_root;
     if got != expected {
         return Err(E::RequestsRootMismatch { expected, got });
     }
-    layout.check_counts(requests)?;
+    ExecutionRequestsView::check_counts(requests)?;
     apply_parent_execution_payload(view, epoch, cfg, requests, parent_slot);
     Ok(())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RequestsLayout {
-    Gloas,
-    Heze,
-    Pq,
-}
-
-impl RequestsLayout {
-    pub(crate) fn for_fork(fork: ForkName) -> Self {
-        match fork {
-            ForkName::Pq => Self::Pq,
-            ForkName::Heze => Self::Heze,
-            _ => Self::Gloas,
-        }
-    }
-
-    pub(crate) fn to_layout(self, requests: &[u8]) -> Box<[u8]> {
-        match self {
-            Self::Pq if BlsRequestsLayout::of(requests) == Some(BlsRequestsLayout::Heze) => {
-                let mut out = Vec::with_capacity(requests.len() + 8);
-                for offset in requests[..28].as_chunks::<4>().0 {
-                    out.extend_from_slice(&(u32::from_le_bytes(*offset) + 8).to_le_bytes());
-                }
-                out.extend_from_slice(
-                    [(requests.len() as u32 + 8).to_le_bytes(); 2].as_flattened(),
-                );
-                out.extend_from_slice(&requests[28..]);
-                out.into()
-            }
-            Self::Pq => requests.into(),
-            Self::Gloas | Self::Heze => ExecutionRequestsView::to_layout(
-                requests,
-                BlsRequestsLayout::for_fork(self == Self::Heze),
-            ),
-        }
-    }
-
-    pub(crate) fn hash_tree_root(self, requests: &[u8]) -> B256 {
-        match self {
-            Self::Gloas | Self::Heze => ExecutionRequestsView::hash_tree_root(requests),
-            Self::Pq => ExecutionRequestsPqView::hash_tree_root(requests),
-        }
-    }
-
-    pub(crate) fn empty(self) -> &'static [u8] {
-        match self {
-            Self::Gloas => BlsRequestsLayout::Gloas.empty(),
-            Self::Heze => BlsRequestsLayout::Heze.empty(),
-            Self::Pq => &EMPTY_EXECUTION_REQUESTS_PQ,
-        }
-    }
-
-    pub(crate) fn empty_root(self) -> B256 {
-        match self {
-            Self::Gloas => BlsRequestsLayout::Gloas.empty_root(),
-            Self::Heze => BlsRequestsLayout::Heze.empty_root(),
-            Self::Pq => *EMPTY_EXECUTION_REQUESTS_PQ_ROOT,
-        }
-    }
-
-    pub(crate) fn check_canonical(self, requests: &[u8]) -> bool {
-        match self {
-            Self::Gloas | Self::Heze => {
-                BlsRequestsLayout::of(requests) ==
-                    Some(BlsRequestsLayout::for_fork(self == Self::Heze)) &&
-                    ExecutionRequestsView::check_canonical(requests)
-            }
-            Self::Pq => ExecutionRequestsPqView::check_canonical(requests),
-        }
-    }
-
-    pub(crate) fn check_counts(self, requests: &[u8]) -> Result<(), RequestCountOutOfBounds> {
-        match self {
-            Self::Gloas | Self::Heze => ExecutionRequestsView::check_counts(requests),
-            Self::Pq => ExecutionRequestsPqView::check_counts(requests),
-        }
-    }
-
-    pub(crate) fn sections(self, requests: &[u8]) -> [&[u8]; 9] {
-        match self {
-            Self::Gloas | Self::Heze => {
-                let mut sections: [&[u8]; 9] = [&[]; 9];
-                sections[..7].copy_from_slice(&ExecutionRequestsView::sections(requests));
-                sections
-            }
-            Self::Pq => ExecutionRequestsPqView::sections(requests),
-        }
-    }
 }
 
 pub(crate) fn apply_parent_execution_payload(
@@ -211,8 +105,6 @@ pub(crate) fn apply_parent_execution_payload(
         });
     }
 
-    // The parent's deferred execution requests apply at this (child) slot.
-    let layout = RequestsLayout::for_fork(epoch.fork_name(view.imm));
     let [
         deposits,
         withdrawals,
@@ -221,9 +113,7 @@ pub(crate) fn apply_parent_execution_payload(
         builder_exits,
         validator_registrations,
         builder_registrations,
-        voluntary_exits,
-        sweep_thresholds,
-    ] = layout.sections(requests);
+    ] = ExecutionRequestsView::sections(requests);
     process_deposit_requests(view, deposits);
     process_withdrawal_requests(view, cfg, withdrawals);
     process_consolidation_requests(view, cfg, consolidations);
@@ -242,51 +132,14 @@ pub(crate) fn apply_parent_execution_payload(
             &builder_exits[i * BUILDER_EXIT_SSZ..][..BUILDER_EXIT_SSZ],
         );
     }
-    match layout {
-        RequestsLayout::Pq => {
-            process_voluntary_exit_requests(view, cfg, voluntary_exits);
-            for request in sweep_thresholds.as_chunks::<SET_SWEEP_THRESHOLD_REQUEST_SIZE>().0 {
-                process_set_sweep_threshold_request(view, request);
-            }
-        }
-        RequestsLayout::Heze => {
-            process_validator_pq_registration_requests(view, validator_registrations);
-            process_builder_pq_registration_requests(view, builder_registrations);
-        }
-        RequestsLayout::Gloas => {}
+    if epoch.fork_name(view.imm) == ForkName::Heze {
+        process_validator_pq_registration_requests(view, validator_registrations);
+        process_builder_pq_registration_requests(view, builder_registrations);
     }
 
     let slot = view.slot.state_mut();
     slot.set_payload_available(parent_slot, true);
     slot.latest_block_hash = parent_block_hash;
-}
-
-fn process_set_sweep_threshold_request(
-    view: &mut StateWriterView,
-    request: &[u8; SET_SWEEP_THRESHOLD_REQUEST_SIZE],
-) {
-    let threshold = SetSweepThresholdRequestView::threshold(request);
-    if !(MIN_ACTIVATION_BALANCE..=MAX_EFFECTIVE_BALANCE_IZAR).contains(&threshold) ||
-        !threshold.is_multiple_of(EFFECTIVE_BALANCE_INCREMENT)
-    {
-        return;
-    }
-
-    let validators = view.validators.reader();
-    let pubkey = xmss_pubkey_padded(SetSweepThresholdRequestView::validator_pubkey(request));
-    let Some(index) = validators.find_by_pubkey(&pubkey) else {
-        return;
-    };
-    let ix = index as usize;
-    if validators.execution_address(ix) !=
-        Some(SetSweepThresholdRequestView::source_address(request)) ||
-        validators.exit_epoch(ix) != FAR_FUTURE_EPOCH ||
-        validators.max_effective_balance(ix) == threshold ||
-        threshold < view.balances.get(ix)
-    {
-        return;
-    }
-    view.validators.set_max_effective_balance(index, threshold);
 }
 
 #[cfg(test)]

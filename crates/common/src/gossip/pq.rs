@@ -3,7 +3,7 @@
 use super::GossipTopic;
 use crate::{
     ForkName,
-    ssz_hash_pq::ExecutionRequestsPqView,
+    ssz_hash_gloas::ExecutionRequestsView,
     ssz_view::{
         BeaconBlockBodyPqView, ExecutionPayloadEnvelopeView, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
         PROPOSER_SLASHING_PQ_SIZE, PayloadAttestationMessagePqView,
@@ -40,7 +40,7 @@ impl GossipTopic {
                     return Err("invalid PQ execution payload envelope");
                 }
                 let message = SignedExecutionPayloadEnvelopePqView::message(bytes);
-                return ExecutionRequestsPqView::check_counts(
+                return ExecutionRequestsView::check_counts(
                     ExecutionPayloadEnvelopeView::execution_requests(message),
                 )
                 .map_err(|_| "PQ execution request count exceeds limit");

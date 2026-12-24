@@ -401,7 +401,7 @@ pub(crate) fn write_new_payload_params_gloas(
 
     let requests = ExecutionPayloadEnvelopeView::execution_requests(envelope);
     let types = if pq {
-        &PQ_REQUEST_TYPES[..]
+        &HEZE_REQUEST_TYPES[..]
     } else {
         match RequestsLayout::of(requests) {
             Some(RequestsLayout::Gloas) => &GLOAS_REQUEST_TYPES[..],
@@ -501,12 +501,10 @@ fn write_execution_payload_obj(
 const FULU_REQUEST_TYPES: [u8; 3] = [0, 1, 2];
 const GLOAS_REQUEST_TYPES: [u8; RequestsLayout::Gloas.list_count()] = [0, 1, 2, 3, 4];
 const HEZE_REQUEST_TYPES: [u8; RequestsLayout::Heze.list_count()] = [0, 1, 2, 3, 4, 5, 6];
-const PQ_REQUEST_TYPES: [u8; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
 
 fn request_types(fork: ForkName) -> &'static [u8] {
     match fork {
-        ForkName::Pq => &PQ_REQUEST_TYPES,
-        ForkName::Heze => &HEZE_REQUEST_TYPES,
+        ForkName::Pq | ForkName::Heze => &HEZE_REQUEST_TYPES,
         ForkName::Gloas => &GLOAS_REQUEST_TYPES,
         _ => &FULU_REQUEST_TYPES,
     }
@@ -817,7 +815,7 @@ fn encode_execution_requests(
 ) -> Result<(), crate::EngineError> {
     let invalid = |why: &str| crate::EngineError::Ssz(format!("executionRequests: {why}"));
 
-    let mut data = [""; PQ_REQUEST_TYPES.len()];
+    let mut data = [""; HEZE_REQUEST_TYPES.len()];
     let data = &mut data[..request_types.len()];
     let mut previous_type = None;
     for request in array_items(requests) {
@@ -1511,8 +1509,7 @@ mod tests {
     #[test]
     fn write_new_payload_params_pq_request_types() {
         let payload = make_gloas_payload(&[], &[], 1);
-        let requests: [&[u8]; 9] =
-            [&[0x11], &[], &[], &[], &[0x55], &[0x66], &[0x88], &[0x99], &[0xaa]];
+        let requests: [&[u8]; 7] = [&[0x11], &[], &[], &[], &[0x55], &[0x66], &[0x88]];
         let envelope = signed_envelope(XMSS_SIGNATURE_SIZE, &payload, &requests);
 
         let mut out = Vec::new();
@@ -1521,14 +1518,7 @@ mod tests {
         let val = simd_json::to_borrowed_value(&mut out).unwrap();
         let reqs: Vec<_> =
             val.as_array().unwrap()[3].as_array().unwrap().iter().map(|r| r.as_str()).collect();
-        assert_eq!(reqs, [
-            Some("0x0011"),
-            Some("0x0455"),
-            Some("0x0566"),
-            Some("0x0688"),
-            Some("0x0799"),
-            Some("0x08aa")
-        ]);
+        assert_eq!(reqs, [Some("0x0011"), Some("0x0455"), Some("0x0566"), Some("0x0688"),]);
     }
 
     #[test]
@@ -1810,13 +1800,14 @@ mod tests {
             payload_frame_for_fork(&mut simd_json::to_vec(&root).unwrap(), ForkName::Pq)
         };
 
-        let bytes =
-            pq_requests(simd_json::json!(["0x0011", "0x0555", "0x0666", "0x0733", "0x08aa"]))
-                .unwrap();
+        for request in ["0x0733", "0x08aa"] {
+            assert!(pq_requests(simd_json::json!([request])).is_err());
+        }
+        let bytes = pq_requests(simd_json::json!(["0x0011", "0x0555", "0x0666"])).unwrap();
         let frame = PayloadFrame::parse(&bytes).unwrap();
-        let offsets = [36u32, 37, 37, 37, 37, 37, 38, 39, 40];
+        let offsets = [28u32, 29, 29, 29, 29, 29, 30];
         let mut expected: Vec<u8> = offsets.into_iter().flat_map(u32::to_le_bytes).collect();
-        expected.extend([0x11, 0x55, 0x66, 0x33, 0xaa]);
+        expected.extend([0x11, 0x55, 0x66]);
         assert_eq!(frame.execution_requests, expected);
     }
 

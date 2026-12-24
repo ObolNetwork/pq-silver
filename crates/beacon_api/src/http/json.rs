@@ -10,7 +10,7 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     AGENT_VERSION, PayloadFrame, PreparedPayloadAttributes,
-    ssz_hash_pq::ExecutionRequestsPqView,
+    ssz_hash_gloas::ExecutionRequestsView,
     ssz_view::{
         AttestationPqView, AttestationView, AttesterSlashingPqView, BEACON_BLOCK_FIXED,
         BEACON_BLOCK_HEADER_SIZE, BYTES_PER_BLOB, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF,
@@ -20,13 +20,11 @@ use silver_common::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, IndexedAttestationPqView,
         IndexedAttestationView, PAYLOAD_ATTESTATION_DATA_SIZE, PROPOSER_SLASHING_PQ_SIZE,
         PayloadAttestationDataView, ProposerPreferencesView, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
-        SINGLE_ATT_PQ_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE, SetSweepThresholdRequestView,
-        SignedBeaconBlockPqView, SignedExecutionPayloadBidPqView,
-        SignedExecutionPayloadEnvelopePqView, SignedProposerPreferencesPqView,
-        SingleAttestationPqView, SyncCommitteeContributionView, VRF_NODE_SIZE,
-        ValidatorPqRegistrationRequestView, VoluntaryExitRequestView, WITHDRAWAL_SIZE,
-        WithdrawalRequestView, WithdrawalView, XMSS_SIGNATURE_SIZE, XMSSSignature,
-        variable_list_items,
+        SINGLE_ATT_PQ_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE, SignedBeaconBlockPqView,
+        SignedExecutionPayloadBidPqView, SignedExecutionPayloadEnvelopePqView,
+        SignedProposerPreferencesPqView, SingleAttestationPqView, SyncCommitteeContributionView,
+        VRF_NODE_SIZE, ValidatorPqRegistrationRequestView, WITHDRAWAL_SIZE, WithdrawalRequestView,
+        WithdrawalView, XMSS_SIGNATURE_SIZE, XMSSSignature, variable_list_items,
     },
 };
 
@@ -1048,9 +1046,7 @@ impl Json<'_> {
             builder_exits,
             validator_registrations,
             builder_registrations,
-            voluntary_exits,
-            sweep_thresholds,
-        ] = ExecutionRequestsPqView::sections(ssz);
+        ] = ExecutionRequestsView::sections(ssz);
         self.begin_object();
         self.key("deposits");
         self.objects(deposits, |json, request| {
@@ -1119,20 +1115,6 @@ impl Json<'_> {
                 BuilderPqRegistrationRequestView::builder_pubkey(request),
             );
             json.field_hex("pq_data", BuilderPqRegistrationRequestView::pq_data(request));
-        });
-        self.key("voluntary_exits");
-        self.objects(voluntary_exits, |json, request| {
-            json.field_hex("pubkey", VoluntaryExitRequestView::pubkey(request));
-        });
-        self.key("sweep_thresholds");
-        self.objects(sweep_thresholds, |json, request| {
-            json.field_hex("source_address", SetSweepThresholdRequestView::source_address(request));
-            json.field_hex(
-                "validator_pubkey",
-                SetSweepThresholdRequestView::validator_pubkey(request),
-            );
-            json.key("threshold");
-            json.quoted_u64(SetSweepThresholdRequestView::threshold(request));
         });
         self.end_object();
     }
@@ -1756,7 +1738,7 @@ mod tests {
         assert_eq!(payload["slot_number"], "9");
         assert_eq!(payload["base_fee_per_gas"], "0");
         assert_eq!(keys(payload).len(), 19);
-        assert_eq!(keys(&envelope["execution_requests"]).len(), 9);
+        assert_eq!(keys(&envelope["execution_requests"]).len(), 7);
         assert_eq!(envelope["beacon_block_root"], format!("0x{}", "03".repeat(32)));
         assert_eq!(data["kzg_proofs"].as_array().unwrap().len(), 128);
         assert_eq!(data["blobs"][0], format!("0x{}", "55".repeat(BYTES_PER_BLOB)));

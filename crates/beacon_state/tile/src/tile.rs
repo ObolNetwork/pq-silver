@@ -1424,7 +1424,7 @@ impl BeaconStateTile {
                 );
                 let fork = self.spec.fork_at_slot(slot);
                 if !fork.since_gloas() ||
-                    !stf::RequestsLayout::for_fork(fork).check_canonical(
+                    !stf::RequestsLayout::for_fork(fork.since_heze()).check_canonical(
                         ExecutionPayloadEnvelopeView::execution_requests(message),
                     )
                 {

@@ -7,7 +7,6 @@ use crate::{
     ordered_trie::OrderedTrie,
     rlp::{HEADER_ROOM, RlpList},
     ssz_hash_gloas::ExecutionRequestsView,
-    ssz_hash_pq::{EMPTY_EXECUTION_REQUESTS_PQ, ExecutionRequestsPqView},
     ssz_view::{
         EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadView, WITHDRAWAL_SIZE, WithdrawalView,
     },
@@ -49,13 +48,8 @@ impl<'a> ExecutionBlockHeader<'a> {
         if withdrawals_at > access_list_at || access_list_at > payload.len() {
             return None;
         }
-        // The first SSZ offset identifies the number of request lists. The
-        // older layouts stop at type 0x06, PQ adds types 0x07 through 0x09.
-        let requests_hash = if execution_requests.starts_with(&EMPTY_EXECUTION_REQUESTS_PQ[..4]) {
-            Self::requests_hash(&ExecutionRequestsPqView::sections(execution_requests))
-        } else {
-            Self::requests_hash(&ExecutionRequestsView::sections(execution_requests))
-        };
+        let requests_hash =
+            Self::requests_hash(&ExecutionRequestsView::sections(execution_requests));
         Some(Self {
             payload,
             withdrawals: &payload[withdrawals_at..access_list_at],
@@ -149,13 +143,8 @@ impl<'a> ExecutionBlockHeader<'a> {
 mod tests {
     use std::{fs, path::Path};
 
-    use sha2::{Digest, Sha256};
-
-    use super::{EMPTY_EXECUTION_REQUESTS_PQ, ExecutionBlockHeader};
-    use crate::ssz_view::{
-        BeaconBlockBodyFuluView, EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadView,
-        SET_SWEEP_THRESHOLD_REQUEST_SIZE, SignedBeaconBlockView, VOLUNTARY_EXIT_REQUEST_SIZE,
-    };
+    use super::ExecutionBlockHeader;
+    use crate::ssz_view::{BeaconBlockBodyFuluView, ExecutionPayloadView, SignedBeaconBlockView};
 
     fn fulu_requests(requests: &[u8]) -> [&[u8]; 3] {
         let offset = |at: usize| u32::from_le_bytes(requests[at..at + 4].try_into().unwrap());
@@ -165,27 +154,6 @@ mod tests {
             &requests[bounds[1]..bounds[2]],
             &requests[bounds[2]..bounds[3]],
         ]
-    }
-
-    #[test]
-    fn pq_requests_commit_to_exits_and_sweep_thresholds_in_type_order() {
-        let mut requests = EMPTY_EXECUTION_REQUESTS_PQ.to_vec();
-        let exit = [0x42; VOLUNTARY_EXIT_REQUEST_SIZE];
-        let threshold = [0x13; SET_SWEEP_THRESHOLD_REQUEST_SIZE];
-        let start = (requests.len() + exit.len()) as u32;
-        requests[8 * 4..].copy_from_slice(&start.to_le_bytes());
-        requests.extend_from_slice(&exit);
-        requests.extend_from_slice(&threshold);
-        let payload = [0; EXECUTION_PAYLOAD_FIXED_GLOAS];
-        let header = ExecutionBlockHeader::gloas(&payload, &[0; 32], &requests).unwrap();
-        let typed_exit_hash = Sha256::new().chain_update([7]).chain_update(exit).finalize();
-        let typed_threshold_hash =
-            Sha256::new().chain_update([8]).chain_update(threshold).finalize();
-        let expected = Sha256::new()
-            .chain_update(typed_exit_hash)
-            .chain_update(typed_threshold_hash)
-            .finalize();
-        assert_eq!(header.requests_hash, <[u8; 32]>::from(expected));
     }
 
     #[test]

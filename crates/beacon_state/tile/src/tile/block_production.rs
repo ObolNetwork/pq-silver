@@ -21,6 +21,7 @@ use silver_common::{
     measurement::{self, Packing, ProposalAttempt},
     routes,
     ssz_hash::{BlockFork, HashedBody},
+    ssz_hash_gloas::ExecutionRequestsView,
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_FIXED, BYTES_PER_KZG_COMMITMENT, BuilderBidFuluView,
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, SYNC_AGGREGATE_SIZE,
@@ -1469,7 +1470,7 @@ impl BeaconStateTile {
         let requests = requests_layout_at(&self.spec, proposal.slot);
         if !ExecutionPayloadView::check_canonical_gloas(execution) ||
             !requests.check_canonical(frame.execution_requests) ||
-            requests.check_counts(frame.execution_requests).is_err()
+            ExecutionRequestsView::check_counts(frame.execution_requests).is_err()
         {
             return Err(ProduceBlockFailure::Invalid);
         }
@@ -1499,7 +1500,9 @@ impl BeaconStateTile {
                 .iter()
                 .copied()
                 .collect(),
-            execution_requests_root: requests.hash_tree_root(frame.execution_requests),
+            execution_requests_root: ExecutionRequestsView::hash_tree_root(
+                frame.execution_requests,
+            ),
         };
         let commitment = self.self_build_commitment(&bid, full, frame.block_value, Some(payload));
         Ok((commitment, frame.should_override_builder))
@@ -1575,7 +1578,7 @@ impl BeaconStateTile {
             return layout.empty().into();
         }
         let requests = self.payload_execution_requests.get(parent_root, layout);
-        layout.to_layout(requests)
+        ExecutionRequestsView::to_layout(requests, layout)
     }
 
     #[timed]

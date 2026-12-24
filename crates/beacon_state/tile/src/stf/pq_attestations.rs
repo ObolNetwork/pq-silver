@@ -13,7 +13,7 @@ use silver_beacon_state_data::{
 use silver_ssz::{
     block_body::BeaconBlockBodyPq,
     ssz_hash::BlockFork,
-    ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ,
+    ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS_HEZE,
     ssz_view::{
         ATTESTATION_DATA_SIZE, ATTESTATION_PQ_FIXED, INDEXED_ATTESTATION_PQ_FIXED, VRF_PROOF_SIZE,
         XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE,
@@ -131,7 +131,7 @@ fn body(votes: &[&[u8]], evidence: &[&[u8]]) -> Vec<u8> {
         attester_slashings: &list(evidence),
         attestations: &list(votes),
         signed_execution_payload_bid: &signed,
-        parent_execution_requests: &EMPTY_EXECUTION_REQUESTS_PQ,
+        parent_execution_requests: &EMPTY_EXECUTION_REQUESTS_HEZE,
         tail: &[],
     };
     let mut out = vec![0; body.ssz_len()];

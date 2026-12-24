@@ -3,13 +3,13 @@ use silver_ssz::{
     body_offsets::{BlockBodyError, BodyFork, BodyOffsets, OperationKind},
     merkle::FixedContainer,
     ssz_hash::{BlockFork, HashedBody},
-    ssz_hash_pq::ExecutionRequestsPqView,
+    ssz_hash_gloas::ExecutionRequestsView,
     ssz_view::{
         ATTESTATION_PQ_FIXED, AttestationPqView, AttesterSlashingPqView, BeaconBlockBodyPqView,
         INDEXED_ATTESTATION_PQ_FIXED, IndexedAttestationPqView,
         MAX_ATTESTATION_SIGNATURES_PER_BLOCK, MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
-        PROPOSER_SLASHING_PQ_SIZE, ProposerSlashingPqView, SetSweepThresholdRequestView,
-        SignedExecutionPayloadBidPqView, XMSS_SIGNATURE_SIZE, bitvector_word, variable_list_items,
+        PROPOSER_SLASHING_PQ_SIZE, ProposerSlashingPqView, SignedExecutionPayloadBidPqView,
+        XMSS_SIGNATURE_SIZE, bitvector_word, variable_list_items,
     },
 };
 
@@ -56,16 +56,10 @@ fn signed_execution_payload_bid() {
 
 #[test]
 fn execution_requests() {
-    for (ssz, root) in vectors("SetSweepThresholdRequest") {
-        assert_eq!(SetSweepThresholdRequestView::hash_tree_root(&ssz), root);
-    }
     for (ssz, root) in vectors("ExecutionRequests") {
-        assert!(ExecutionRequestsPqView::check_canonical(&ssz));
-        assert_eq!(ExecutionRequestsPqView::check_counts(&ssz), Ok(()));
-        assert_eq!(ExecutionRequestsPqView::hash_tree_root(&ssz), root);
-    }
-    for (ssz, root) in vectors("PreForkExecutionRequests") {
-        assert_eq!(ExecutionRequestsPqView::compute_pre_fork_execution_requests_root(&ssz), root);
+        assert!(ExecutionRequestsView::check_canonical(&ssz));
+        assert_eq!(ExecutionRequestsView::check_counts(&ssz), Ok(()));
+        assert_eq!(ExecutionRequestsView::hash_tree_root(&ssz), root);
     }
 }
 

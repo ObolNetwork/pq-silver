@@ -11,10 +11,10 @@ mod execution_payload_bid;
 mod execution_requests;
 mod payload_attestation;
 mod proposer_preferences;
-pub(crate) mod request_lists;
 
 pub(crate) use block_body::{gloas_body_canonical, gloas_body_root};
 pub use execution_requests::{
     EMPTY_EXECUTION_REQUESTS, EMPTY_EXECUTION_REQUESTS_HEZE, EMPTY_EXECUTION_REQUESTS_ROOT,
-    ExecutionRequestsView, MAX_REQUEST_LISTS, RequestCountOutOfBounds, RequestsLayout,
+    EMPTY_EXECUTION_REQUESTS_ROOT_HEZE, ExecutionRequestsView, MAX_REQUEST_LISTS,
+    RequestCountOutOfBounds, RequestsLayout,
 };

@@ -7,9 +7,9 @@ use silver_common::{
     PayloadFrame,
     ssz_hash::HashedBody,
     ssz_hash_gloas::{
-        EMPTY_EXECUTION_REQUESTS, EMPTY_EXECUTION_REQUESTS_ROOT, ExecutionRequestsView,
+        EMPTY_EXECUTION_REQUESTS, EMPTY_EXECUTION_REQUESTS_HEZE, EMPTY_EXECUTION_REQUESTS_ROOT,
+        ExecutionRequestsView,
     },
-    ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ,
     ssz_view::{
         BYTES_PER_BLOB, BeaconBlockBodyGloasView, BeaconBlockBodyPqView,
         EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
@@ -167,7 +167,7 @@ impl ProductionRig {
         let end = payload.len() as u32;
         payload[528..532].copy_from_slice(&end.to_le_bytes());
         let requests: &[u8] = if self.tile.spec.is_pq_at_slot(self.proposal.slot) {
-            &EMPTY_EXECUTION_REQUESTS_PQ
+            &EMPTY_EXECUTION_REQUESTS_HEZE
         } else {
             &EMPTY_EXECUTION_REQUESTS
         };

@@ -1189,7 +1189,7 @@ mod tests {
 
         harness.accept(publish[0].0, BeaconRequest::PublishBlock(silver_common::ForkName::Pq));
         let signing = harness.signing();
-        let envelope_root = ExecutionPayloadEnvelopeView::hash_tree_root_pq(&envelope);
+        let envelope_root = ExecutionPayloadEnvelopeView::hash_tree_root(&envelope);
         assert_eq!(signing[0].work, KeyWork::Sign {
             signing_root: signing_root(DOMAIN_BEACON_BUILDER, &envelope_root)
         });

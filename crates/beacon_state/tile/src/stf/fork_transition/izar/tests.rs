@@ -522,7 +522,7 @@ fn first_signed_izar_block_on_a_heze_parent() {
     use silver_common::ssz_hash::HashedBody;
     use silver_ssz::{
         block_body::BeaconBlockBodyPq,
-        ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ,
+        ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS_HEZE,
         ssz_view::{BEACON_BLOCK_FIXED, SIGNED_PQ_FIXED, VRF_PROOF_SIZE, XMSS_SIGNATURE_SIZE},
     };
 
@@ -588,7 +588,7 @@ fn first_signed_izar_block_on_a_heze_parent() {
         attester_slashings: &[],
         attestations: &[],
         signed_execution_payload_bid: &bid,
-        parent_execution_requests: &EMPTY_EXECUTION_REQUESTS_PQ,
+        parent_execution_requests: &EMPTY_EXECUTION_REQUESTS_HEZE,
         tail: &[],
     };
     let mut bytes = vec![0; body.ssz_len()];

@@ -1,9 +1,9 @@
 use flux_profiler::timed;
 
-use super::ExecutionRequestsPqView;
 use crate::{
     merkle::{B256, FixedContainer, MerkleStack, ZERO_HASH, hash_fixed_bytes, hash_vector},
     progressive::{ProgressiveContainer, ProgressiveHasher, active_fields},
+    ssz_hash_gloas::ExecutionRequestsView,
     ssz_view::{
         AttestationPqView, AttesterSlashingPqView, BODY_WIDTH, BeaconBlockBodyPqView,
         ProposerSlashingPqView, SignedExecutionPayloadBidPqView, VRF_NODE_SIZE, VRF_TREE_DEPTH,
@@ -42,7 +42,7 @@ impl BeaconBlockBodyPqView {
             SignedExecutionPayloadBidPqView::hash_tree_root(Self::signed_execution_payload_bid(
                 body,
             )),
-            ExecutionRequestsPqView::hash_tree_root(Self::parent_execution_requests(body)),
+            ExecutionRequestsView::hash_tree_root(Self::parent_execution_requests(body)),
         ])
     }
 }

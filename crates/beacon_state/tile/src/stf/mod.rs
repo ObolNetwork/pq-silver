@@ -43,7 +43,7 @@ pub(crate) use fork_transition::build_ptc_window;
 pub use fork_transition::{upgrade_to_gloas, upgrade_to_heze, upgrade_to_izar};
 pub use gloas::*;
 pub(crate) use gloas::{
-    RequestsLayout, apply_parent_execution_payload, get_expected_withdrawals_gloas, get_ptc,
+    apply_parent_execution_payload, get_expected_withdrawals_gloas, get_ptc,
     hash_payload_attestation_data, payload_withdrawals_match_expected,
 };
 pub use heze::*;
@@ -51,8 +51,9 @@ pub(crate) use operations::process_execution_requests;
 pub use operations::{
     collect_sigs_bls_to_execution_changes, collect_sigs_voluntary_exits,
     process_bls_to_execution_changes, process_consolidation_requests, process_deposit_requests,
-    process_voluntary_exit_requests, process_voluntary_exits, process_withdrawal_requests,
+    process_voluntary_exits, process_withdrawal_requests,
 };
+pub(crate) use silver_common::ssz_hash_gloas::RequestsLayout;
 pub use slashings::{
     attester_slashing_names_unseen, collect_sigs_attester_slashings,
     collect_sigs_proposer_slashings, process_attester_slashings, process_proposer_slashings,

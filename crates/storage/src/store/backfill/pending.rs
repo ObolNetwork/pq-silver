@@ -13,7 +13,6 @@ use silver_common::{
     column_util::{self, KzgBatchEntry, KzgScratch},
     merkle::B256,
     ssz_hash_gloas::{ExecutionRequestsView, RequestsLayout},
-    ssz_hash_pq::ExecutionRequestsPqView,
     ssz_view::{
         BYTES_PER_KZG_COMMITMENT, DataColumnSidecarFuluView, DataColumnSidecarGloasView,
         EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadBidView, ExecutionPayloadEnvelopeView,
@@ -155,11 +154,10 @@ impl Bid {
             return false;
         }
         let requests = ExecutionPayloadEnvelopeView::execution_requests(envelope);
-        let requests_root = if layout == SignedBlockLayout::Pq {
+        if layout == SignedBlockLayout::Pq {
             if GossipTopic::ExecutionPayload.check_pq_signed_message(signed).is_err() {
                 return false;
             }
-            ExecutionRequestsPqView::hash_tree_root(requests)
         } else {
             let expected = RequestsLayout::for_fork(layout == SignedBlockLayout::Heze);
             if !SignedExecutionPayloadEnvelopeView::check_canonical(signed) ||
@@ -168,8 +166,8 @@ impl Bid {
             {
                 return false;
             }
-            ExecutionRequestsView::hash_tree_root(requests)
-        };
+        }
+        let requests_root = ExecutionRequestsView::hash_tree_root(requests);
         if requests_root != self.requests_root ||
             !ExecutionBlockHeader::gloas(payload, &self.parent_beacon_root, requests)
                 .is_some_and(|header| header.hash() == self.block_hash)

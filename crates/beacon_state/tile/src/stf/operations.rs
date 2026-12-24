@@ -8,13 +8,12 @@ use silver_beacon_state_data::{
     PendingPartialWithdrawal, PendingWriteView, SLOTS_PER_EPOCH, SpecConfig, StateWriterView,
     ValidatorsView, ValidatorsWriteView, Withdrawals,
     bls::{self, SigBatch},
-    pq::{KeyScheme, xmss_pubkey_padded},
+    pq::KeyScheme,
 };
 use silver_common::ssz_view::{
     CONSOLIDATION_REQUEST_SIZE, ConsolidationRequestView, DEPOSIT_REQUEST_SIZE, DepositRequestView,
     SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE, SignedBlsToExecutionChangeView,
-    SignedVoluntaryExitView, VOLUNTARY_EXIT_REQUEST_SIZE, VoluntaryExitRequestView,
-    WITHDRAWAL_REQUEST_SIZE, WithdrawalRequestView,
+    SignedVoluntaryExitView, WITHDRAWAL_REQUEST_SIZE, WithdrawalRequestView,
 };
 
 use crate::{
@@ -369,26 +368,6 @@ fn process_consolidation_request(
     });
 }
 
-/// Spec `process_voluntary_exit_request`: the system contract verified each
-/// exit's signature, so a request that fails a check is dropped.
-#[timed]
-pub fn process_voluntary_exit_requests(view: &mut StateWriterView, cfg: &SpecConfig, data: &[u8]) {
-    let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
-    for request in data.as_chunks::<VOLUNTARY_EXIT_REQUEST_SIZE>().0 {
-        let pubkey = xmss_pubkey_padded(VoluntaryExitRequestView::pubkey(request));
-        let Some(vi) = view.validators.find_by_pubkey(&pubkey) else {
-            continue;
-        };
-        let validators = view.validators.reader();
-        if validate::validate_exit_eligibility(cfg, &validators, vi as u64, current_epoch).is_err() ||
-            get_pending_balance_to_withdraw(&view.pending.reader(), vi) != 0
-        {
-            continue;
-        }
-        initiate_validator_exit(cfg, view, vi, current_epoch);
-    }
-}
-
 /// Pass 1 — push bls_to_execution_change sigs. Signer is the validator's
 /// BLS withdrawal key (the `from_bls_pubkey` in the message itself) — not
 /// the signing key cached on `ValidatorsState` (`pubkey_decompressed`), so we
@@ -505,7 +484,7 @@ mod tests {
     use silver_beacon_state_data::{
         BeaconState, Builder, BuilderPqRegistration, Checkpoint, EpochState, EpochStateFinalized,
         FAR_FUTURE_EPOCH, FinalizedValidators, HashFormat, ValSeed, ValidatorPqRegistration,
-        ValidatorsGroup,
+        ValidatorsGroup, pq::xmss_pubkey_padded,
     };
     use silver_ssz::ssz_view::{BUILDER_PQ_DATA_SIZE, VALIDATOR_PQ_DATA_SIZE, XMSS_PUBKEY_SIZE};
 
@@ -608,7 +587,7 @@ mod tests {
     }
 
     #[test]
-    fn pq_exits_keep_registrations() {
+    fn pq_builder_exits_keep_registrations() {
         let cfg = SpecConfig {
             gloas_fork_epoch: 0,
             heze_fork_epoch: 0,
@@ -630,20 +609,6 @@ mod tests {
             }],
         );
         let (mut view, ..) = state.view();
-        let validator = ValidatorPqRegistration::own(0, [7; VALIDATOR_PQ_DATA_SIZE], 0, 0);
-        view.pq_registrations.validators.register(validator);
-        view.pending.partial_withdrawals.push(PendingPartialWithdrawal {
-            index: 0,
-            amount: 1,
-            withdrawable_epoch: epoch + 1,
-        });
-        process_voluntary_exit_requests(&mut view, &cfg, &key);
-        assert_eq!(view.validators.exit_epoch(0), FAR_FUTURE_EPOCH);
-        view.pending.partial_withdrawals.drain(1);
-        process_voluntary_exit_requests(&mut view, &cfg, &key.repeat(2));
-        assert_eq!(view.validators.exit_epoch(0), epoch + 1 + cfg.max_seed_lookahead);
-        assert!(view.pq_registrations.validators.reader().iter().eq([validator]));
-
         let builder = BuilderPqRegistration {
             builder_pubkey: xmss_pubkey_padded(&[8; XMSS_PUBKEY_SIZE]),
             pq_data: [8; BUILDER_PQ_DATA_SIZE],
