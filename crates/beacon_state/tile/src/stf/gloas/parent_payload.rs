@@ -39,7 +39,8 @@ pub fn process_parent_execution_payload(
     let bid_parent_block_hash = *ExecutionPayloadBidView::parent_block_hash(bid);
     let parent_bid = &view.slot.state().latest_execution_payload_bid;
 
-    let layout = RequestsLayout::for_fork(epoch.fork_name(view.imm).since_heze());
+    let fork = epoch.fork_name(view.imm);
+    let layout = RequestsLayout::for_fork(fork.since_heze());
     if !layout.check_canonical(requests) {
         return Err(E::Malformed);
     }
@@ -55,9 +56,7 @@ pub fn process_parent_execution_payload(
     // Parent was FULL: the carried requests must match the parent bid's
     // commitment. A bid from before Heze committed to the Gloas container,
     // which the upgrade cannot recompute.
-    let got = if layout == RequestsLayout::Heze &&
-        parent_bid.slot / SLOTS_PER_EPOCH < cfg.heze_fork_epoch
-    {
+    let got = if fork == ForkName::Heze && parent_bid.slot / SLOTS_PER_EPOCH < cfg.heze_fork_epoch {
         let [.., validator_pq_registrations, builder_pq_registrations] =
             ExecutionRequestsView::sections(requests);
         if !validator_pq_registrations.is_empty() || !builder_pq_registrations.is_empty() {

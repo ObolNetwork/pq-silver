@@ -35,15 +35,14 @@ fn state(pq_fork_epoch: u64) -> BeaconState {
 
 fn process(
     fork: &mut ForkWriter,
-    parent_block_hash: B256,
+    heze_fork_epoch: u64,
     execution_requests_root: B256,
     requests: &[u8],
 ) -> Result<(), E> {
     let mut cfg = SpecConfig::reference();
     cfg.gloas_fork_epoch = 0;
-    cfg.heze_fork_epoch = 0;
+    cfg.heze_fork_epoch = heze_fork_epoch;
     cfg.pq_fork_epoch = fork.view.imm.pq_fork_epoch;
-    cfg.shard_committee_period = 1;
     fork.view.slot.state_mut().latest_execution_payload_bid = ExecutionPayloadBid {
         block_hash: PARENT_HASH,
         slot: PARENT_SLOT,
@@ -51,8 +50,12 @@ fn process(
         ..Default::default()
     };
     let mut bid = Vec::new();
-    ExecutionPayloadBid { parent_block_hash, slot: PARENT_SLOT + 1, ..Default::default() }
-        .write_signed_ssz(&[0; XMSS_SIGNATURE_SIZE], &mut bid);
+    ExecutionPayloadBid {
+        parent_block_hash: PARENT_HASH,
+        slot: PARENT_SLOT + 1,
+        ..Default::default()
+    }
+    .write_signed_ssz(&[0; XMSS_SIGNATURE_SIZE], &mut bid);
     let body = BeaconBlockBodyPq {
         randao_reveal: &[0; VRF_PROOF_SIZE],
         graffiti: &[0; 32],
@@ -91,8 +94,16 @@ fn heze_registrations_are_carried_without_replaying_them_at_izar() {
         let mut state = state(fork_epoch);
         let mut fork = state.fresh_fork_writer();
         let root = ExecutionRequestsView::hash_tree_root(&requests);
-        process(&mut fork, PARENT_HASH, root, &requests).unwrap();
+        process(&mut fork, 0, root, &requests).unwrap();
         assert!(fork.view.pq_registrations.validators.reader().is_empty());
         assert!(fork.view.pq_registrations.builders.reader().is_empty());
     }
+}
+
+#[test]
+fn izar_genesis_without_a_heze_epoch_uses_the_seven_list_root() {
+    let mut state = state(0);
+    let mut fork = state.fresh_fork_writer();
+    let requests = RequestsLayout::Heze;
+    process(&mut fork, u64::MAX, requests.empty_root(), requests.empty()).unwrap();
 }
