@@ -91,24 +91,32 @@ impl BeaconBlockBodyPqView {
     }
 
     pub(crate) fn check_signature_counts(body: &[u8]) -> Result<usize, BlockBodyError> {
-        let slashings = variable_list_items(Self::attester_slashings(body))
-            .map(AttesterSlashingPqView::signature_count)
-            .sum::<usize>();
+        let mut slashings = 0;
+        for evidence in variable_list_items(Self::attester_slashings(body)) {
+            for indexed in [
+                AttesterSlashingPqView::attestation_1(evidence),
+                AttesterSlashingPqView::attestation_2(evidence),
+            ] {
+                let indices = IndexedAttestationPqView::indices(indexed).len();
+                if indices != IndexedAttestationPqView::signatures(indexed).len() {
+                    return Err(BlockBodyError::SignatureCountMismatch);
+                }
+                slashings += indices;
+            }
+        }
         OperationKind::AttesterSlashingSignatures
             .check_count(slashings, MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK)?;
-        // On invalid input the signature list can disagree with the participation bits.
-        // Only the latter determine the consensus budget.
-        let (votes, positions) = variable_list_items(Self::attestations(body))
-            .map(|vote| {
-                (
-                    AttestationPqView::signature_count(vote),
-                    AttestationPqView::signatures(vote).len(),
-                )
-            })
-            .fold((0, 0), |(v, p), (bits, signatures)| (v + bits, p + signatures));
+        let mut votes = 0;
+        for vote in variable_list_items(Self::attestations(body)) {
+            let participants = AttestationPqView::signature_count(vote);
+            if participants != AttestationPqView::signatures(vote).len() {
+                return Err(BlockBodyError::SignatureCountMismatch);
+            }
+            votes += participants;
+        }
         OperationKind::AttestationSignatures
             .check_count(slashings + votes, MAX_ATTESTATION_SIGNATURES_PER_BLOCK)?;
-        Ok(positions)
+        Ok(votes)
     }
 
     pub(crate) fn hash_with_tail(_body: &[u8], common: [B256; 7]) -> B256 {
@@ -162,8 +170,6 @@ impl AttestationPqView {
     }
 
     /// Count the participating bits, excluding the bitlist length delimiter.
-    /// The supplied signature list is checked against actual participants
-    /// later.
     pub fn signature_count(buf: &[u8]) -> usize {
         Self::aggregation_bits(buf).iter().map(|b| b.count_ones() as usize).sum::<usize>() - 1
     }

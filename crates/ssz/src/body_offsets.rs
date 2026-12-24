@@ -57,6 +57,8 @@ impl core::fmt::Display for OperationKind {
 
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 pub enum BlockBodyError {
+    #[error("attestation signature count differs from participant count")]
+    SignatureCountMismatch,
     #[error("block body too short: len={len} min={min}")]
     BodyTooShort { len: usize, min: usize },
     #[error("execution payload too short: len={len} min={min}")]

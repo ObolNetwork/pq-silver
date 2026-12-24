@@ -177,18 +177,17 @@ fn signature_budget_counts_both_sides_and_excludes_the_bitlist_delimiter() {
         attestations.resize(4 + ATTESTATION_PQ_FIXED, 0);
         attestations.resize(4 + sig_offset - 1, u8::MAX);
         attestations.push(u8::MAX >> (7 - votes % 8));
-        // No signatures supplied. The stateless check must still count all
-        // aggregation bits and both lists of indices before verification.
+        attestations.resize(attestations.len() + votes * XMSS_SIGNATURE_SIZE, 0);
         let mut slashings = 4u32.to_le_bytes().to_vec();
         slashings.extend_from_slice(&8u32.to_le_bytes());
-        let second_at = 8 + INDEXED_ATTESTATION_PQ_FIXED + 8 * first;
+        let second_at = 8 + INDEXED_ATTESTATION_PQ_FIXED + (8 + XMSS_SIGNATURE_SIZE) * first;
         slashings.extend_from_slice(&(second_at as u32).to_le_bytes());
         for n in [first, second] {
             slashings.extend_from_slice(&(INDEXED_ATTESTATION_PQ_FIXED as u32).to_le_bytes());
             slashings.extend_from_slice(&[0; 128]);
             let signatures_at = INDEXED_ATTESTATION_PQ_FIXED + n * 8;
             slashings.extend_from_slice(&(signatures_at as u32).to_le_bytes());
-            slashings.resize(slashings.len() + n * 8, 0);
+            slashings.resize(slashings.len() + n * (8 + XMSS_SIGNATURE_SIZE), 0);
         }
         let body = BeaconBlockBodyPq {
             randao_reveal: BeaconBlockBodyPqView::randao_reveal(&empty_body),
