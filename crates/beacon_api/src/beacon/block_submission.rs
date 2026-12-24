@@ -85,15 +85,13 @@ pub(crate) fn post_block_v2(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response
         return resp.error(400, "PQ block slot precedes the PQ fork");
     }
     let block_body = SignedBeaconBlockPqView::body(body);
-    let Ok(offsets) = BodyOffsets::validated(block_body, BodyFork::Pq) else {
+    let Ok(offsets) = BodyOffsets::new(block_body, BodyFork::Pq) else {
         return resp.error(400, "invalid block body");
     };
     if !variable_list_items(BeaconBlockBodyPqView::attester_slashings(block_body))
         .all(super::operations::valid_slashing_indices) ||
-        !variable_list_items(BeaconBlockBodyPqView::attestations(block_body)).all(|vote| {
-            let signatures = AttestationPqView::signatures(vote);
-            !signatures.is_empty() && signatures.len() == AttestationPqView::signature_count(vote)
-        })
+        variable_list_items(BeaconBlockBodyPqView::attestations(block_body))
+            .any(|vote| AttestationPqView::signatures(vote).is_empty())
     {
         return resp.error(400, "expected one signature per participating validator");
     }

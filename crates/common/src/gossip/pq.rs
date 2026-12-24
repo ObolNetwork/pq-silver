@@ -1,5 +1,7 @@
 //! Structural validation shared by the gossip, RPC and local submission paths.
 //! A successful decode still requires state-dependent consensus verification.
+use silver_ssz::body_offsets::BlockBodyError;
+
 use super::GossipTopic;
 use crate::{
     ForkName,
@@ -28,8 +30,14 @@ impl GossipTopic {
                 if !BeaconBlockBodyPqView::check_canonical(body) {
                     return Err("invalid PQ block body");
                 }
-                return BeaconBlockBodyPqView::check_operation_limits(body)
-                    .map_err(|_| "PQ block operation count exceeds limit");
+                return BeaconBlockBodyPqView::check_operation_limits(body).map_err(
+                    |err| match err {
+                        BlockBodyError::SignatureCountMismatch => {
+                            "expected one signature per participating validator"
+                        }
+                        _ => "PQ block operation count exceeds limit",
+                    },
+                );
             }
             Self::BeaconAttestation(_) => bytes.len() == SINGLE_ATT_PQ_SIZE,
             Self::AttesterSlashing => self.check_variant_message(bytes),

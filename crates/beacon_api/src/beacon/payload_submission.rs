@@ -72,6 +72,7 @@ mod tests {
     use silver_beacon_state_data::SLOTS_PER_EPOCH;
     use silver_common::{
         BroadcastValidation, TCache, TCacheId, TCacheProducer,
+        ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS_HEZE,
         ssz_view::{BYTES_PER_BLOB, BYTES_PER_KZG_PROOF, NUMBER_OF_COLUMNS, SIGNED_PQ_FIXED},
         test_util::{empty_signed_envelope, empty_signed_envelope_pq},
     };
@@ -304,7 +305,7 @@ mod tests {
             payload + 504,
             payload + 508,
             payload + 528,
-            valid.len() - 32,
+            valid.len() - EMPTY_EXECUTION_REQUESTS_HEZE.len(),
         ] {
             let mut signed = valid.clone();
             signed[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
