@@ -1,4 +1,4 @@
-//! Izar parameters from consensus-specs v1.7.2.
+//! Izar parameters from consensus-specs v1.7.3.
 use crate::MAX_COMMITTEES_PER_SLOT;
 
 pub const MAX_COMMITTEES_PER_SLOT_PQ: usize = MAX_COMMITTEES_PER_SLOT;

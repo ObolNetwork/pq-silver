@@ -1,4 +1,4 @@
-PQ_COMMIT := b0ed6f5e2ab2394043b97d2c45f70fc1d4f79dc5
+PQ_COMMIT := f6c5571616b2e22b1975a7da6757a026f909c49b
 PQ_SPEC_REPO ?= https://github.com/ethereum/consensus-specs.git
 PQ_SPEC := $(CURDIR)/target/consensus-specs-$(PQ_COMMIT)
 PQ_TESTS := $(abspath $(OUTPUT_DIR))/tests

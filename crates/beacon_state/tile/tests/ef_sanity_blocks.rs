@@ -86,6 +86,20 @@ fn izar_genesis_round_trip() {
     let sid = bs.roll_fresh();
     let rv = bs.read_view(sid);
     assert_eq!(rv.slot.state().slot, 0);
+    assert_eq!((cfg.gloas_fork_epoch, cfg.heze_fork_epoch, cfg.pq_fork_epoch), (0, 0, 0));
+    assert_eq!(cfg.fork_at(0), ForkName::Pq);
+    assert_eq!(rv.epoch.fork().previous_version, cfg.heze_fork_version);
+    assert_eq!(rv.epoch.fork().current_version, cfg.pq_fork_version);
+    let digest = match silver_preset::PRESET_BASE {
+        "minimal" => [0x0c, 0xad, 0x16, 0xd0],
+        "mainnet" => [0x9e, 0xbb, 0x6e, 0x7d],
+        preset => panic!("no genesis digest for {preset}"),
+    };
+    assert_eq!(cfg.fork_digest_at(0, &rv.imm.genesis_validators_root), digest);
+    assert_eq!(
+        rv.slot.state().latest_execution_payload_bid.execution_requests_root,
+        ef_common::parse_root("0b80410cfa53bcf5287d3c0fe0a5aed81982300c242b365a7bb2ee5af2a5c661")
+    );
     assert_eq!(rv.validators.count(), 24_000);
     let tail = rv.epoch.pq_tail();
     assert_eq!(tail.core_entry_balance, 0);

@@ -582,6 +582,24 @@ mod tests {
     }
 
     #[test]
+    fn izar_genesis_fetches_epoch_zero_duties_before_the_first_head() {
+        let validators = validators();
+        let mut schedule = DutySchedule::new(true);
+        let mut requests = BeaconRequests::default();
+        schedule.roll(0);
+        schedule.request_due(0, &validators, &mut requests);
+        let fetches = sent(&mut requests);
+        let attester = duties_json(1, &[(A, 7, 0, 0)]);
+        let slot = proposers_json(1, &[(B, 9, 1)]);
+        schedule.on_duties(fetches[0].0, &AttesterDuties(attester.as_bytes()), &validators, 0);
+        schedule.on_proposer_duties(fetches[1].0, &SlotDuties(slot.as_bytes()), &validators, 0);
+        schedule.on_ptc_duties(fetches[2].0, &SlotDuties(slot.as_bytes()), &validators, 0);
+        assert_eq!(schedule.attesters_at(0)[0].validator_index, 7);
+        assert_eq!(schedule.proposer_at(1).unwrap().validator_index, 9);
+        assert_eq!(schedule.ptc_at(1)[0].validator_index, 9);
+    }
+
+    #[test]
     fn izar_duties_retry_within_the_first_slot() {
         let validators = validators();
         let mut schedule = DutySchedule::new(true);

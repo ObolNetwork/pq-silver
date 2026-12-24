@@ -73,11 +73,12 @@ def mixed_block(spec, genesis_state):
                 signature=spec.get_attestation_signature(state, data, seed(index), 0),
             )
         )
+    spec.process_slots(state, spec.Slot(3))
     block = build_empty_block(spec, state, spec.Slot(3))
     (attestation,) = spec.compute_block_attestations(state, singles, [])
     assert len(attestation.signature) == 2
     block.body.attestations.append(attestation)
-    block.state_root = spec.compute_new_state_root(state, block)
+    block.state_root = spec.compute_new_state_root(genesis_state, block)
     signed = spec.SignedBeaconBlock(
         message=block, signature=spec.get_block_signature(state, block, seed(block.proposer_index), 1)
     )

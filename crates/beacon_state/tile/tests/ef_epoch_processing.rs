@@ -243,7 +243,7 @@ fn heze_pending_consolidations() {
 fn izar_pending_consolidations() {
     // The upstream Electra generator skips Izar because it writes withdrawal
     // credentials. Run the same transfer on Orbit genesis, using the post-state
-    // roots from process_pending_consolidations in pyspec v1.7.2.
+    // roots from process_pending_consolidations in pyspec v1.7.3.
     let path =
         preset_tests_dir().join("pq/sanity/blocks/orb_devnet_0/late_mixed_vote/pre.ssz_snappy");
     let mut state = loader_for("izar")(&path);
@@ -257,8 +257,8 @@ fn izar_pending_consolidations() {
         stf::process_pending_consolidations(view);
     });
     let expected = match silver_preset::PRESET_BASE {
-        "minimal" => "294f2aa3af4c50eb0e09a7bd249868280bca5c4ce09c0bdd6475736649c04b1e",
-        "mainnet" => "49166dd480812089c7dc8f2679c976ef7c6b94af5d0da3453c73f572bcbe7d78",
+        "minimal" => "3fe7c818b1fe817a283db95cf1970066cff36dd930bb29ffdfe7f5fe5998d804",
+        "mainnet" => "9f72ef5dd9ed2c92adc57d7de0d30c12bafeeef55838b1d011f33e952488202a",
         preset => panic!("no consolidation root for {preset}"),
     };
     assert_eq!(state.state_root(), ef_common::parse_root(expected));

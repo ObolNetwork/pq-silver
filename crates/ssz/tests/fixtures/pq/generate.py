@@ -1,4 +1,4 @@
-"""Run with the built consensus-specs v1.7.2 Python environment."""
+"""Run with the built consensus-specs v1.7.3 Python environment."""
 
 from pathlib import Path
 from random import Random
