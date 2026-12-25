@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use buffa::Message;
 use silver_common::{
@@ -28,6 +28,8 @@ use crate::{
     },
 };
 
+const FIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Default)]
 #[allow(clippy::large_enum_variant)]
 pub enum StreamState {
@@ -49,6 +51,11 @@ pub enum StreamState {
     },
     IncomingIdentify(WriteIdentifyResponse),
     OutgoingIdentify(ReadIdentifyResponse),
+    /// The response is complete but its FIN is not here yet. Stopping the
+    /// stream now would send STOP_SENDING for data already sent in full.
+    AwaitingFin {
+        deadline: Instant,
+    },
     #[default]
     Finished,
 }
@@ -102,6 +109,7 @@ impl StreamState {
             StreamState::OutgoingRpc { .. } => "OutgoingRpc",
             StreamState::IncomingIdentify(_) => "IncomingIdentify",
             StreamState::OutgoingIdentify(_) => "OutgoingIdentify",
+            StreamState::AwaitingFin { .. } => "AwaitingFin",
             StreamState::Finished => "Finished",
         }
     }
@@ -123,7 +131,7 @@ impl StreamState {
             StreamState::Cluster { read, write } => {
                 matches!(read, ClusterRead::Closed) && matches!(write, ClusterWrite::Idle)
             }
-            StreamState::Finished => true,
+            StreamState::AwaitingFin { .. } | StreamState::Finished => true,
         }
     }
 
@@ -190,6 +198,7 @@ impl StreamState {
             StreamState::Cluster { read: ClusterRead::ReadingBody { last_read, .. }, .. } => {
                 Some(*last_read + BODY_STALL_TIMEOUT)
             }
+            StreamState::AwaitingFin { deadline } => Some(*deadline),
             _ => None,
         }
     }
@@ -217,7 +226,7 @@ impl StreamState {
             StreamState::IncomingIdentify(_) => false,
             StreamState::OutgoingIdentify(_) => true,
             StreamState::Cluster { .. } => false,
-            StreamState::Finished => true,
+            StreamState::AwaitingFin { .. } | StreamState::Finished => true,
         }
     }
 
@@ -536,7 +545,7 @@ impl StreamState {
                                     )));
                                     if terminal {
                                         io.close_write(id.stream_id())?;
-                                        return Ok(Self::Finished);
+                                        return Ok(Self::await_fin(io, id, now, now + FIN_TIMEOUT));
                                     }
                                     // Loop: the next chunk may already be buffered
                                     // in quinn with no further Readable coming.
@@ -572,12 +581,23 @@ impl StreamState {
                     ReadIdentifyResponse::Complete { identify } => {
                         io.close_write(id.stream_id())?;
                         emit(NetEvent::PeerIdentify { peer: id.peer(), identify });
-                        Ok(Self::Finished)
+                        Ok(Self::await_fin(io, id, now, now + FIN_TIMEOUT))
                     }
                     other => Ok(Self::OutgoingIdentify(other)),
                 }
             }
+            StreamState::AwaitingFin { deadline } => Ok(Self::await_fin(io, id, now, deadline)),
             StreamState::Finished => Err(StreamError::StreamClosed),
         }
+    }
+
+    fn await_fin<S: StreamIo>(
+        io: &mut S,
+        id: &P2pStreamId,
+        now: Instant,
+        deadline: Instant,
+    ) -> Self {
+        let blocked = matches!(io.read_from_stream(id.stream_id(), &mut [0; 1]), Ok(0));
+        if blocked && now < deadline { Self::AwaitingFin { deadline } } else { Self::Finished }
     }
 }
