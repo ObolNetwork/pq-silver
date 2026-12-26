@@ -16,6 +16,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use flux::communication::cleanup_shmem;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use silver_beacon_state_data::bls::DOMAIN_BEACON_ATTESTER;
@@ -415,12 +416,19 @@ fn dv_dir(dir: &Path, pubkey: &str) -> PathBuf {
     dv
 }
 
-struct Killed(Child);
+/// A killed client leaves its spine, about 32 MiB, in `/dev/shm`. Its
+/// shared-memory links sit under its own `XDG_DATA_HOME`, so they are
+/// unlinked from there.
+struct Killed {
+    client: Child,
+    data_home: PathBuf,
+}
 
 impl Drop for Killed {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.client.kill();
+        let _ = self.client.wait();
+        cleanup_shmem(&self.data_home);
     }
 }
 
@@ -490,6 +498,7 @@ fn run_in(dir: &Path, scenario: Scenario) -> Outcome {
     }
 
     let dv = dv_dir(dir, &pubkey);
+    let data_home = dir.join("xdg");
     let mut command = Command::new(env!("CARGO_BIN_EXE_silver-vc"));
     command
         .arg(format!("--network={}", chain.dir.display()))
@@ -500,13 +509,14 @@ fn run_in(dir: &Path, scenario: Scenario) -> Outcome {
         .arg("--init-leaf-records")
         .arg("--signer-tiles=1")
         .env("LOG_PATH", dir.join("logs"))
+        .env("XDG_DATA_HOME", &data_home)
         .env("RUST_LOG", "warn")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     if scenario.proof_only {
         command.arg("--dv-proof-only");
     }
-    let vc = Killed(command.spawn().unwrap());
+    let vc = Killed { client: command.spawn().unwrap(), data_home };
 
     let past_the_duty = UNIX_EPOCH +
         Duration::from_secs(chain.genesis_time) +
