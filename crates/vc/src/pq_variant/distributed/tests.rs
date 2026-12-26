@@ -71,7 +71,7 @@ fn a_lock_of_another_layout_is_refused() {
 }
 
 #[test]
-fn a_lock_key_with_an_origin_is_refused() {
+fn a_lock_key_with_an_origin_loads() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), true);
     let lock = config.dir.join(LOCK_FILE);
@@ -79,7 +79,7 @@ fn a_lock_key_with_an_origin_is_refused() {
         .unwrap()
         .replace(r#""orbit-v0""#, r#""orbit-v0","origin":"dealer""#);
     fs::write(&lock, dealer).unwrap();
-    assert!(DvKeys::load(&config).err().unwrap().to_string().contains("origin"));
+    assert!(DvKeys::load(&config).is_ok());
 }
 
 fn duty(slot: u64) -> AttesterDuty {

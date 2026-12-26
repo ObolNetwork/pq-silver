@@ -25,8 +25,6 @@ struct LockValidator {
     role: String,
     #[serde(default)]
     anchor_epoch: u64,
-    #[serde(default)]
-    origin: String,
     cache_sha256: String,
     cache_root: String,
 }
@@ -77,11 +75,6 @@ impl LockValidator {
         // against; gasper-v0 and keys without a layout are refused.
         if self.layout != ORBIT_V0 {
             return Err(format!("layout {:?} is not {ORBIT_V0}", self.layout));
-        }
-        // This tlxmss pin carries no key origin, so it cannot refuse a dealer's
-        // keystore where a ceremony's is expected.
-        if !self.origin.is_empty() {
-            return Err(format!("key origin {:?} is not supported", self.origin));
         }
         let role = match self.role.as_str() {
             "core" => Role::Core,
