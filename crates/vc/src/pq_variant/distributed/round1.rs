@@ -10,7 +10,7 @@ use crate::{
 
 /// The slot of epoch E at which the next epoch's shares are posted.
 const ROUND1_POST_SLOT: u64 = 20;
-/// Round-0 posts per key and leaf that ask again for a missing proof.
+/// Replays of a key's entry that ask again for a missing proof.
 const PROOF_REFETCH_MAX: u32 = 2;
 
 #[derive(Clone, Copy)]
@@ -35,7 +35,7 @@ enum Round1 {
     Moved,
 }
 
-/// A proof-only share's commitment proof for the leaf.
+/// The share's commitment proof for the leaf.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Proof {
     Held,
@@ -55,8 +55,9 @@ struct InFlight {
 
 /// Each attestation's round-1 shares, posted to the middleware once per key
 /// and epoch: an epoch ahead from slot 20, and at once for the rest of the
-/// current epoch after a start. Round-0 posts for single duties go alongside
-/// the batch: after a selection without ρ, and to refetch a missing proof.
+/// current epoch after a start. A missing proof is asked for again by
+/// replaying the identical entry: the shares are deterministic, so the replay
+/// releases nothing new.
 pub struct Round1Posts {
     keys: Arc<DvKeys>,
     epochs: HashMap<(XMSSPubkey, u64), Round1>,
@@ -142,9 +143,7 @@ impl Round1Posts {
     }
 
     fn bind(&mut self, posted: &Posted, slot: u64) {
-        let key = self.keys.get(&posted.pubkey).expect("posted for a loaded key");
-        let wanted = Proof::Wanted { refetches: 0, posted_in: slot, answered: false };
-        let proof = if key.needs_proofs() { wanted } else { Proof::Held };
+        let proof = Proof::Wanted { refetches: 0, posted_in: slot, answered: false };
         let validator_index = posted.validator_index;
         self.epochs
             .entry((posted.pubkey, posted.epoch))
@@ -158,60 +157,42 @@ impl Round1Posts {
             .or_insert(Round1::Posted { slot: posted.slot, validator_index, proof });
     }
 
-    /// Posts round 0 alone for each duty whose leaf is still bound to it.
-    /// Its shares are the batch's round 0, byte for byte.
-    pub fn post_round0(
-        &mut self,
-        slot: u64,
-        duties: &[AttesterDuty],
-        pubkey_of: impl Fn(usize) -> XMSSPubkey,
-        requests: &mut BeaconRequests,
-    ) -> Option<RequestId> {
-        let duties =
-            duties.iter().map(|duty| (pubkey_of(duty.key), duty.validator_index, duty.slot));
-        self.post_round0_of(slot, duties, requests)
-    }
-
-    fn post_round0_of(
+    /// Posts the identical entry again for each duty whose leaf is still
+    /// bound to it, to ask for its proof.
+    fn replay(
         &mut self,
         slot: u64,
         duties: impl Iterator<Item = (XMSSPubkey, u64, u64)>,
         requests: &mut BeaconRequests,
-    ) -> Option<RequestId> {
+    ) {
         let mut entries = Vec::new();
         let mut posting = Vec::new();
         for (pubkey, validator_index, duty_slot) in duties {
             let epoch = duty_slot / SLOTS_PER_EPOCH;
-            match self.epochs.get(&(pubkey, epoch)) {
-                None => {}
-                Some(Round1::Posted { slot: bound, .. }) if *bound == duty_slot => {}
-                Some(_) => continue,
-            }
             let Some(key) = self.keys.get(&pubkey) else { continue };
-            match key.attestation_shares(validator_index, duty_slot, 0) {
+            match key.attestation_shares(validator_index, duty_slot, self.keys.attester_rounds) {
                 Ok(entry) => {
                     let leaf = entry.leaf;
                     posting.push(Posted { pubkey, validator_index, epoch, slot: duty_slot, leaf });
                     entries.push(entry);
                 }
                 Err(error) => {
-                    silver_log::warn!(slot = duty_slot, error, "DV round-0 share refused")
+                    silver_log::warn!(slot = duty_slot, error, "DV round-1 replay refused")
                 }
             }
         }
         if entries.is_empty() {
-            return None;
+            return;
         }
         for posted in &posting {
             self.bind(posted, slot);
         }
         let id = requests.dv_selections(&entries);
         self.in_flight.push(InFlight { id, batch: false, posted: posting });
-        Some(id)
     }
 
-    /// A proof-only share without its leaf's proof asks again from the slot
-    /// after its last post, up to the duty's slot.
+    /// A share without its leaf's proof asks again from the slot after its
+    /// last post, up to the duty's slot.
     fn refetch_due(&mut self, slot: u64, requests: &mut BeaconRequests) {
         let mut due = Vec::new();
         for (&(pubkey, _), round1) in &mut self.epochs {
@@ -226,7 +207,7 @@ impl Round1Posts {
         }
         if !due.is_empty() {
             silver_log::info!(slot, entries = due.len(), "refetching DV commitment proofs");
-            self.post_round0_of(slot, due.into_iter(), requests);
+            self.replay(slot, due.into_iter(), requests);
         }
     }
 
@@ -295,7 +276,7 @@ impl Round1Posts {
     }
 
     /// Unsent or unanswered batch entries are posted again from the next
-    /// slot. A round-0 post is not repeated, but a refetch may follow.
+    /// slot. A replay is not repeated, but a later refetch may follow.
     pub fn on_failed(&mut self, id: RequestId, slot: u64) {
         let Some(InFlight { batch, posted, .. }) = self.take_in_flight(id) else { return };
         for entry in posted {

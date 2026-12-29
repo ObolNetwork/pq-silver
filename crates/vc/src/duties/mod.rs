@@ -157,12 +157,7 @@ impl Duties {
                 self.on_failed(id, request, slot, signs)
             }
             BeaconEvent::NoContent { id, request } => match request {
-                BeaconRequest::AttestationData => {
-                    self.attestations.on_no_data(id);
-                    if let Some(distributed) = &mut self.distributed {
-                        distributed.on_retry_fetch_failed(id);
-                    }
-                }
+                BeaconRequest::AttestationData => self.attestations.on_no_data(id),
                 BeaconRequest::PayloadAttestationData => self.payload_attestations.on_no_data(id),
                 _ => self.on_failed(id, request, slot, signs),
             },
@@ -500,12 +495,7 @@ impl Duties {
             BeaconRequest::ProposerDuties |
             BeaconRequest::PtcDuties => self.schedule.on_failed(id, slot),
             BeaconRequest::CommitteeSubscriptions => self.schedule.on_subscription_failed(id, slot),
-            BeaconRequest::AttestationData => {
-                self.attestations.on_fetch_failed(id);
-                if let Some(distributed) = &mut self.distributed {
-                    distributed.on_retry_fetch_failed(id);
-                }
-            }
+            BeaconRequest::AttestationData => self.attestations.on_fetch_failed(id),
             BeaconRequest::PayloadAttestationData => self.payload_attestations.on_fetch_failed(id),
             BeaconRequest::DvSelections => {
                 if let Some(distributed) = &mut self.distributed {
@@ -567,18 +557,6 @@ impl Duties {
             };
             Ok((served, data_root, *view.beacon_block_root()))
         };
-
-        if let Some(distributed) = distributed.as_mut().filter(|d| d.is_retry_fetch(id)) {
-            let signed = data.parse().and_then(|(data, _)| {
-                let slot = AttestationDataView::new(&data).slot();
-                let (data, ..) = served(slot, &data)?;
-                distributed.sign_retry(&data, pubkey_of, signs)
-            });
-            if let Err(error) = signed {
-                silver_log::warn!(error, "DV attestation refetch: attestation missed");
-            }
-            return;
-        }
 
         attestations.on_data(id, data.parse(), |slot, data| {
             let (data, data_root, block_root) = served(slot, data)?;

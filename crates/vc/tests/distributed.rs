@@ -82,10 +82,11 @@ struct Middleware {
     /// The first post, counting from 1, whose reply carries proofs.
     proofs_from_post: Option<usize>,
     posts: usize,
-    /// Forms ρ only once a round-0 post arrives. charon instead forms it
-    /// from its peers' round 0, and answers the post with a DUPLICATE.
+    /// Never forms ρ, as charon does when the decided COMMITs carry no
+    /// complete quorum's shares.
     withhold_rho: bool,
-    round0: Option<Vec<u8>>,
+    /// The first post's round-1 shares, which every replay repeats.
+    round1: Option<Vec<u8>>,
     rho: Option<Digest>,
     posted_entries: usize,
     data_calls: usize,
@@ -98,8 +99,8 @@ impl Middleware {
         &self.others.iter().find(|(id, _)| *id == operator).unwrap().1
     }
 
-    /// Stores the round-0 shares of the duty and forms ρ in `QUORUM` with
-    /// operators 0 and 2, as charon does from the decided round.
+    /// Stores the duty's round-1 shares of QBFT round 1 and forms ρ in
+    /// `QUORUM` with operators 0 and 2, as charon does from the decided round.
     fn selections(&mut self, body: &[u8]) -> Value {
         let entries: Vec<Value> = serde_json::from_slice(body).unwrap();
         self.posted_entries += entries.len();
@@ -112,27 +113,27 @@ impl Middleware {
             assert_eq!(entry["duty"], "ATTESTATION");
             assert_eq!((slot, leaf), (self.duty.slot, self.duty.leaf), "the layout's leaf");
             let rounds = entry["randomness_shares"].as_array().unwrap();
-            let round0 = unhex(rounds[0].as_str().unwrap());
-            assert_eq!(round0.len(), 3 * N, "one share per quorum of operator 1");
-            match rounds.len() {
-                4 => self.round0 = Some(round0.clone()),
-                1 => assert_eq!(self.round0.as_ref(), Some(&round0), "the batch's round 0"),
-                rounds => panic!("{rounds} rounds: neither 0..=3 nor round 0 alone"),
+            assert_eq!(rounds.len(), 3, "QBFT rounds 1 to 3");
+            let round1 = unhex(rounds[0].as_str().unwrap());
+            assert_eq!(round1.len(), 3 * N, "one share per quorum of operator 1");
+            match &self.round1 {
+                None => self.round1 = Some(round1.clone()),
+                Some(first) => assert_eq!(first, &round1, "a replay repeats the first post"),
             }
 
             // Operator 1's quorums ascend: 7, 11, 14.
-            let context = round1_context(&self.pubkey, slot, 0);
+            let context = round1_context(&self.pubkey, slot, 1);
             let shares = members(QUORUM)
                 .into_iter()
                 .map(|operator| match operator {
-                    OPERATOR => round0[..N].try_into().unwrap(),
+                    OPERATOR => round1[..N].try_into().unwrap(),
                     other => {
                         let signer = self.other(other);
                         signer.round1_share(leaf, &members(QUORUM), &context).unwrap()
                     }
                 })
                 .collect::<Vec<_>>();
-            if !self.withhold_rho || rounds.len() == 1 {
+            if !self.withhold_rho {
                 let rho = self.combiner.combine_round1(leaf, &members(QUORUM), &shares).unwrap();
                 self.rho = Some(rho);
             }
@@ -229,7 +230,6 @@ struct Scenario {
     start_slot: u64,
     duty_slot: u64,
     source_epoch: u64,
-    proof_only: bool,
     proofs_from_post: Option<usize>,
     withhold_rho: bool,
 }
@@ -240,8 +240,7 @@ impl Default for Scenario {
             start_slot: 33,
             duty_slot: 36,
             source_epoch: 0,
-            proof_only: false,
-            proofs_from_post: None,
+            proofs_from_post: Some(1),
             withhold_rho: false,
         }
     }
@@ -397,7 +396,6 @@ fn dv_dir(dir: &Path) -> PathBuf {
     fs::create_dir_all(&validator).unwrap();
     let keystore = format!("{FIXTURES}/keystore-{OPERATOR}.json");
     fs::copy(&keystore, validator.join("keystore.json")).unwrap();
-    fs::copy(format!("{FIXTURES}/cache.ssz"), validator.join("cache.ssz")).unwrap();
     fs::write(validator.join("keystore.txt"), PASSWORD).unwrap();
     dv
 }
@@ -462,7 +460,7 @@ fn run_in(dir: &Path, scenario: Scenario) -> Outcome {
         proofs_from_post: scenario.proofs_from_post,
         posts: 0,
         withhold_rho: scenario.withhold_rho,
-        round0: None,
+        round1: None,
         rho: None,
         posted_entries: 0,
         data_calls: 0,
@@ -499,9 +497,6 @@ fn run_in(dir: &Path, scenario: Scenario) -> Outcome {
         .env("RUST_LOG", "warn")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
-    if scenario.proof_only {
-        command.arg("--dv-proof-only");
-    }
     let vc = Killed { client: command.spawn().unwrap(), data_home };
 
     let past_the_duty = UNIX_EPOCH +
@@ -545,32 +540,22 @@ fn assert_signed_once(outcome: Outcome) {
 }
 
 #[test]
-fn a_full_share_signs_through_the_middleware() {
+fn a_share_signs_through_the_middleware() {
     assert_signed_once(run(Scenario::default()));
 }
 
 #[test]
-fn a_proof_only_share_signs_through_the_middleware() {
-    assert_signed_once(run(Scenario {
-        proof_only: true,
-        proofs_from_post: Some(1),
-        ..Scenario::default()
-    }));
-}
-
-#[test]
-fn a_proof_only_share_refetches_a_missing_proof() {
-    let refetch = Scenario { proof_only: true, proofs_from_post: Some(2), ..Scenario::default() };
-    let outcome = run(refetch);
+fn a_share_refetches_a_missing_proof() {
+    let outcome = run(Scenario { proofs_from_post: Some(2), ..Scenario::default() });
     assert_signed(&outcome);
-    assert_eq!(outcome.posted_entries, 2, "the batch entry, then round 0 alone");
+    assert_eq!(outcome.posted_entries, 2, "the batch entry, then its identical replay");
     assert_eq!(outcome.data_calls, 1);
 }
 
 #[test]
-fn a_proof_only_share_releases_nothing_without_a_proof() {
-    let outcome = run(Scenario { proof_only: true, ..Scenario::default() });
-    assert_eq!(outcome.posted_entries, 3, "the batch entry, then two refetches");
+fn a_share_releases_nothing_without_a_proof() {
+    let outcome = run(Scenario { proofs_from_post: None, ..Scenario::default() });
+    assert_eq!(outcome.posted_entries, 3, "the batch entry, then two replays");
     assert_eq!((outcome.partials, outcome.signed), (0, false));
 }
 
@@ -590,9 +575,10 @@ fn a_restarted_client_refuses_a_surrounding_vote() {
 }
 
 #[test]
-fn a_selection_without_rho_posts_round_0_then_fetches_again() {
+fn a_selection_without_rho_is_a_missed_attestation() {
     let outcome = run(Scenario { withhold_rho: true, ..Scenario::default() });
-    assert_signed(&outcome);
-    assert_eq!(outcome.posted_entries, 2, "the batch entry, then round 0 alone");
-    assert_eq!(outcome.data_calls, 2);
+    assert_eq!(outcome.posted_entries, 1, "nothing is posted again");
+    assert_eq!(outcome.data_calls, 1, "nor fetched again");
+    assert_eq!((outcome.partials, outcome.signed), (0, false));
+    assert!(outcome.log.contains("attestation missed"), "logged as missed");
 }

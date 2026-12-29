@@ -40,15 +40,14 @@ use self::{
 
 const KEYSTORE_FILE: &str = "keystore.json";
 const PASSWORD_FILE: &str = "keystore.txt";
-const CACHE_FILE: &str = "cache.ssz";
 
 #[derive(Clone, Debug)]
 pub struct DvConfig {
-    /// One `validator_*/` directory per key, from charon's PQ ceremony.
-    pub dir: PathBuf,
-    /// Opens the shares without `cache.ssz`, taking each leaf's commitment
+    /// One `validator_*/` directory per key, as charon publishes them after
+    /// the ceremony's lock is agreed: `keystore.json` and `keystore.txt`.
+    /// The shares open without the public cache: each leaf's commitment comes
     /// by proof against the keystore's `cache.hash_tree_root`.
-    pub proof_only: bool,
+    pub dir: PathBuf,
     /// The anchor epoch of the orbit-v0 layout: the network's PQ fork epoch,
     /// which every cluster of the network uses.
     pub anchor_epoch: u64,
@@ -143,12 +142,7 @@ impl DvKey {
                 ));
             }
         };
-        let signer = if config.proof_only {
-            Signer::open_proved(&keystore_path, password, &records, &pin, mode)?
-        } else {
-            let cache = dir.join(CACHE_FILE);
-            Signer::open_pinned(&keystore_path, password, &cache, &records, Some(&pin), mode)?
-        };
+        let signer = Signer::open_proved(&keystore_path, password, &records, &pin, mode)?;
         // Beside the leaf records, which tlxmss owns.
         let votes = config.records_dir.join(format!("0x{}.votes", hex::encode(pubkey)));
         let votes = VoteRecord::open(&votes, pubkey, mode == Mode::Provision)?;
@@ -159,7 +153,6 @@ impl DvKey {
             operator,
             threshold = share.threshold(),
             operators = share.operators(),
-            proof_only = signer.proved(),
             ?mode,
             "DV key share"
         );
@@ -223,7 +216,7 @@ impl DvKey {
     }
 
     /// The round-1 shares of the attestation at `slot`, for QBFT rounds
-    /// 0..=`rounds`: round 0 alone for `rounds` 0.
+    /// 1..=`rounds`, round `r` at index `r - 1`.
     pub fn attestation_shares(
         &self,
         validator_index: u64,
@@ -233,7 +226,7 @@ impl DvKey {
         let epoch = slot / SLOTS_PER_EPOCH;
         let leaf = self.attestation_leaf(epoch)?;
         self.votes().check_target(epoch)?;
-        let rounds = (0..=rounds)
+        let rounds = (1..=rounds)
             .map(|round| {
                 let context = round1_context(&self.pubkey, DUTY_ATTESTATION, slot, round);
                 let mut shares = Vec::with_capacity(N * self.quorums.len());
@@ -250,16 +243,8 @@ impl DvKey {
         Ok(SharesEntry { validator_index, slot, leaf, rounds })
     }
 
-    pub fn needs_proofs(&self) -> bool {
-        self.signer.proved()
-    }
-
-    /// Takes a leaf's commitment proof from a selections reply. A share that
-    /// reads the cache has the commitment already.
+    /// Takes a leaf's commitment proof from a selections reply.
     pub fn add_proof(&self, leaf: u32, proof: &[u8]) -> Result<(), String> {
-        if !self.signer.proved() {
-            return Ok(());
-        }
         self.signer.add_proof(leaf, proof).map_err(|e| e.to_string())
     }
 

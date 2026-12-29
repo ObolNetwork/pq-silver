@@ -152,8 +152,9 @@ impl Selections {
     }
 }
 
-/// One entry of a selections POST: the round-1 shares of one duty, round `r`
-/// at index `r`, each the shares of every quorum of the operator in order.
+/// One entry of a selections POST: the round-1 shares of one duty for QBFT
+/// rounds 1..=K, round `r` at index `r - 1`, each the shares of every quorum
+/// of the operator in order.
 pub struct SharesEntry {
     pub validator_index: u64,
     pub slot: u64,

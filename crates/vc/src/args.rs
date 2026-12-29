@@ -107,16 +107,13 @@ pub struct Args {
         ]
     )]
     distributed: bool,
-    /// One `validator_*/` per key from charon's PQ ceremony, with
-    /// `keystore.json`, `keystore.txt` and, unless --dv-proof-only,
-    /// `cache.ssz`. Leaf records go under `<data_dir>/dv/`.
+    /// One `validator_*/` per key with `keystore.json` and `keystore.txt`, as
+    /// charon publishes them after its PQ ceremony's lock is agreed. Shares
+    /// open without the public cache: each leaf's commitment comes by proof
+    /// against the keystore's `cache.hash_tree_root`. Leaf records go under
+    /// `<data_dir>/dv/`.
     #[arg(long, group = "keys", requires = "distributed", conflicts_with_all = ["keys_dir", "keystores_dir", "mnemonic_file"])]
     dv_keys: Option<PathBuf>,
-    /// Open the key shares without `cache.ssz`: each leaf's commitment comes
-    /// by proof, against the keystore's `cache.hash_tree_root`, in the
-    /// middleware's reply.
-    #[arg(long, requires = "distributed")]
-    dv_proof_only: bool,
     /// The QBFT rounds whose round-1 shares ride on COMMITs; the middleware
     /// refuses any other count.
     #[arg(long, requires = "distributed", default_value_t = 3)]
@@ -173,7 +170,6 @@ impl Args {
         };
         let distributed = self.dv_keys.map(|dir| DvConfig {
             dir,
-            proof_only: self.dv_proof_only,
             anchor_epoch: spec.pq_fork_epoch,
             records_dir: self.data_dir.join("dv"),
             init_leaf_records: self.init_leaf_records,
@@ -334,11 +330,9 @@ mod tests {
         assert!(parse(&["--distributed", "--dv-keys=/pq", fee]).is_err());
 
         let distributed =
-            configured(parse(&["--distributed", "--dv-keys=/pq", "--dv-proof-only"]).unwrap())
-                .distributed
-                .unwrap();
+            configured(parse(&["--distributed", "--dv-keys=/pq"]).unwrap()).distributed.unwrap();
         assert_eq!(distributed.dir, std::path::Path::new("/pq"));
-        assert!(distributed.proof_only && !distributed.init_leaf_records);
+        assert!(!distributed.init_leaf_records);
         assert_eq!(distributed.records_dir, std::path::Path::new("/data/dv"));
         assert_eq!(distributed.attester_rounds, 3);
         assert!(config(&[]).distributed.is_none());

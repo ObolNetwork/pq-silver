@@ -16,13 +16,13 @@ const OPERATOR: usize = 1;
 /// Operators 0, 1 and 2.
 const QUORUM: u16 = 0b0111;
 
-/// charon's ceremony output for `OPERATOR`, as `--dv-keys` reads it.
+/// The VC tree charon publishes for `OPERATOR`, as `--dv-keys` reads it:
+/// no public cache.
 fn ceremony_output(dir: &Path) -> PathBuf {
     let validator = dir.join("pq/validator_0");
     fs::create_dir_all(&validator).unwrap();
     let keystore = format!("{FIXTURES}/keystore-{OPERATOR}.json");
     fs::copy(&keystore, validator.join(KEYSTORE_FILE)).unwrap();
-    fs::copy(format!("{FIXTURES}/cache.ssz"), validator.join(CACHE_FILE)).unwrap();
     fs::write(validator.join(PASSWORD_FILE), format!("{PASSWORD}\n")).unwrap();
     dir.join("pq")
 }
@@ -38,7 +38,6 @@ fn edit_keystore(config: &DvConfig, edit: impl FnOnce(&mut Value)) {
 fn config(dir: &Path, init_leaf_records: bool) -> DvConfig {
     DvConfig {
         dir: ceremony_output(dir),
-        proof_only: false,
         anchor_epoch: 0,
         records_dir: dir.join("data/dv"),
         init_leaf_records,
@@ -114,6 +113,28 @@ fn post(round1: &mut Round1Posts, slot: u64, next: AttesterDuty) -> Vec<(Request
     sent
 }
 
+/// A selections reply carrying the commitment proof of `leaf`.
+fn proof_reply(validator_index: u64, leaf: u32) -> Vec<u8> {
+    let combiner = Combiner::open(
+        Path::new(&format!("{FIXTURES}/keystore-0.json")),
+        Path::new(&format!("{FIXTURES}/cache.ssz")),
+    )
+    .unwrap();
+    let proof = combiner.commitment_proof(leaf).unwrap();
+    let hex0x = |bytes: &[u8]| format!("0x{}", hex::encode(bytes));
+    json!({"data": [{
+        "validator_index": validator_index.to_string(),
+        "leaf_index": leaf.to_string(),
+        "commitment": hex0x(&proof[..N]),
+        "proof": {
+            "rows_root": hex0x(&proof[N..N + 32]),
+            "branch": proof[N + 32..].chunks(32).map(hex0x).collect::<Vec<_>>(),
+        },
+    }]})
+    .to_string()
+    .into_bytes()
+}
+
 #[test]
 fn shares_post_once_per_key_and_epoch() {
     let dir = tempfile::tempdir().unwrap();
@@ -127,8 +148,8 @@ fn shares_post_once_per_key_and_epoch() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["slot"], "36");
     assert_eq!(entries[0]["leaf_index"], ((1 << 24) + 1).to_string());
-    assert_eq!(entries[0]["randomness_shares"].as_array().unwrap().len(), 4);
-    round1.on_reply(*id, br#"{"data":[]}"#);
+    assert_eq!(entries[0]["randomness_shares"].as_array().unwrap().len(), 3, "rounds 1 to 3");
+    round1.on_reply(*id, &proof_reply(7, (1 << 24) + 1));
     assert!(post(&mut round1, 34, next).is_empty(), "posted once");
     assert!(post(&mut round1, 51, next).is_empty(), "epoch 2 waits for slot 52");
 
@@ -138,34 +159,9 @@ fn shares_post_once_per_key_and_epoch() {
     assert!(post(&mut round1, 52, next).is_empty(), "retried from the next slot");
     let sent = post(&mut round1, 53, next);
     assert_eq!(sent.len(), 1, "posted again after a failure");
-    round1.on_reply(sent[0].0, br#"{"data":[]}"#);
+    round1.on_reply(sent[0].0, &proof_reply(7, (1 << 24) + 2));
 
     assert!(post(&mut round1, 54, duty(71)).is_empty(), "the leaf stays bound to slot 70");
-}
-
-#[test]
-fn a_round_zero_post_repeats_the_batch_round_zero() {
-    let dir = tempfile::tempdir().unwrap();
-    let keys = Arc::new(DvKeys::load(&config(dir.path(), true)).unwrap());
-    let pubkey = keys.keys[0].pubkey;
-    let mut round1 = Round1Posts::new(keys);
-    let batch = post(&mut round1, 33, duty(70));
-    round1.on_reply(batch[0].0, br#"{"data":[]}"#);
-
-    let mut requests = BeaconRequests::default();
-    let id = round1.post_round0(34, &[duty(36), duty(37)], |_| pubkey, &mut requests);
-    let mut sent = Vec::new();
-    requests.drain(|sent_id, _, _, body| {
-        sent.push((sent_id, serde_json::from_slice::<Vec<Value>>(body).unwrap()))
-    });
-    let [(sent_id, entries)] = sent.as_slice() else { panic!("one request: {sent:?}") };
-    assert_eq!(Some(*sent_id), id);
-    assert_eq!(entries.len(), 1, "slot 37 is not the leaf's bound slot");
-    assert_eq!(entries[0]["slot"], "36");
-    assert_eq!(entries[0]["randomness_shares"], json!([batch[0].1[0]["randomness_shares"][0]]));
-
-    round1.on_failed(*sent_id, 36);
-    assert!(post(&mut round1, 36, duty(70)).is_empty(), "a failed round-0 post keeps the batch");
 }
 
 #[test]
@@ -183,7 +179,7 @@ fn round_two_refuses_a_bad_selection_and_a_second_root() {
     .unwrap();
 
     let entry = key.attestation_shares(7, slot, 3).unwrap();
-    let context = round1_context(&key.pubkey, DUTY_ATTESTATION, slot, 0);
+    let context = round1_context(&key.pubkey, DUTY_ATTESTATION, slot, 1);
     let ours = entry.rounds[0][..N].try_into().unwrap();
     let theirs = others
         .each_ref()
@@ -203,6 +199,9 @@ fn round_two_refuses_a_bad_selection_and_a_second_root() {
     let selection =
         key.attestation_selection(epoch, Some(&header(leaf, Some(rho)))).unwrap().unwrap();
     assert_eq!(selection.quorums(), [QUORUM, 11, 14], "13 lacks operator 1");
+    let before = key.attestation_partials(slot, 0, &[0xa1; 32], &selection).unwrap_err();
+    assert!(before.contains("no verified commitment"), "nothing before its proof: {before}");
+    key.add_proof(leaf, &combiner.commitment_proof(leaf).unwrap()).unwrap();
 
     let mut wrong = selection;
     wrong.rho[0] ^= 1;
@@ -239,14 +238,16 @@ impl Peers {
         Self { others: [other(dir, 0), other(dir, 2)], combiner }
     }
 
-    /// Takes the key's round-0 share past its vote record, as a share
-    /// posted before a later vote would have been.
+    /// Takes the key's round-1 share past its vote record, as a share
+    /// posted before a later vote would have been, and gives it the leaf's
+    /// proof.
     fn selection(&self, key: &DvKey, slot: u64) -> DvSelection {
         let leaf = key.attestation_leaf(slot / SLOTS_PER_EPOCH).unwrap();
-        let context = round1_context(&key.pubkey, DUTY_ATTESTATION, slot, 0);
+        let context = round1_context(&key.pubkey, DUTY_ATTESTATION, slot, 1);
         let share =
             |signer: &Signer| signer.round1_share(leaf, &members(QUORUM), &context).unwrap();
         let shares = [share(&self.others[0]), share(&key.signer), share(&self.others[1])];
+        key.add_proof(leaf, &self.combiner.commitment_proof(leaf).unwrap()).unwrap();
         let rho = self.combiner.combine_round1(leaf, &members(QUORUM), &shares).unwrap();
         let mut quorums = [0; MAX_DV_QUORUMS];
         quorums[0] = QUORUM;
@@ -300,7 +301,7 @@ fn a_start_without_a_vote_record_is_refused() {
     assert!(refused.to_string().contains("no vote record"), "not re-made on resume: {refused}");
 }
 
-/// The round-0 entries `round1` posts at `slot`, for no new duties.
+/// The entries `round1` replays at `slot`, for no new duties.
 fn refetched(round1: &mut Round1Posts, slot: u64) -> Vec<(RequestId, Vec<Value>)> {
     let pubkey = round1.keys().keys[0].pubkey;
     let mut requests = BeaconRequests::default();
@@ -313,8 +314,7 @@ fn refetched(round1: &mut Round1Posts, slot: u64) -> Vec<(RequestId, Vec<Value>)
 #[test]
 fn a_missing_proof_is_refetched_twice_until_the_duty() {
     let dir = tempfile::tempdir().unwrap();
-    let config = DvConfig { proof_only: true, ..config(dir.path(), true) };
-    let keys = Arc::new(DvKeys::load(&config).unwrap());
+    let keys = Arc::new(DvKeys::load(&config(dir.path(), true)).unwrap());
     let mut round1 = Round1Posts::new(Arc::clone(&keys));
     let no_proof = br#"{"data":[]}"#;
 
@@ -326,38 +326,21 @@ fn a_missing_proof_is_refetched_twice_until_the_duty() {
         let sent = refetched(&mut round1, slot);
         let [(id, entries)] = sent.as_slice() else { panic!("one refetch: {sent:?}") };
         assert_eq!(entries[0]["slot"], "36");
-        assert_eq!(entries[0]["randomness_shares"].as_array().unwrap().len(), 1);
+        assert_eq!(entries[0], batch[0].1[0], "a refetch replays the identical entry");
         round1.on_reply(*id, no_proof);
     }
     assert!(refetched(&mut round1, 36).is_empty(), "two refetches at most");
 
     let mut round1 = Round1Posts::new(keys);
     let batch = post(&mut round1, 33, duty(70));
-    let combiner = Combiner::open(
-        Path::new(&format!("{FIXTURES}/keystore-0.json")),
-        Path::new(&format!("{FIXTURES}/cache.ssz")),
-    )
-    .unwrap();
-    let leaf = (1 << 24) + 1;
-    let proof = combiner.commitment_proof(leaf).unwrap();
-    let hex0x = |bytes: &[u8]| format!("0x{}", hex::encode(bytes));
-    let reply = json!({"data": [{
-        "validator_index": "7",
-        "leaf_index": leaf.to_string(),
-        "commitment": hex0x(&proof[..N]),
-        "proof": {
-            "rows_root": hex0x(&proof[N..N + 32]),
-            "branch": proof[N + 32..].chunks(32).map(hex0x).collect::<Vec<_>>(),
-        },
-    }]});
-    round1.on_reply(batch[0].0, reply.to_string().as_bytes());
+    round1.on_reply(batch[0].0, &proof_reply(7, (1 << 24) + 1));
     assert!(refetched(&mut round1, 34).is_empty(), "the proof is held");
 }
 
 #[test]
 fn no_proof_is_refetched_after_the_duty_slot() {
     let dir = tempfile::tempdir().unwrap();
-    let keys = DvKeys::load(&DvConfig { proof_only: true, ..config(dir.path(), true) }).unwrap();
+    let keys = DvKeys::load(&config(dir.path(), true)).unwrap();
     let pubkey = keys.keys[0].pubkey;
     let mut round1 = Round1Posts::new(Arc::new(keys));
     let mut requests = BeaconRequests::default();
