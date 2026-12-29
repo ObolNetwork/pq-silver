@@ -58,7 +58,7 @@ fn members(quorum: u16) -> Vec<usize> {
 /// As charon's `pqdv.Round1Context`.
 fn round1_context(pubkey: &[u8], slot: u64, round: u32) -> [u8; 32] {
     Sha256::new()
-        .chain_update(b"eth-dv/prawns/round1/v1")
+        .chain_update(b"threshold-leanxmss/v1")
         .chain_update(pubkey)
         .chain_update([1u8])
         .chain_update(slot.to_le_bytes())

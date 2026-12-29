@@ -10,7 +10,7 @@ use tlxmss::wots::N;
 pub const HEADER_SELECTIONS: &str = "Eth-DV-Selections";
 pub const SELECTIONS_PATH: &str = "/eth/v1/validator/distributed_validator_selections";
 pub const DUTY_ATTESTATION: u8 = 1;
-const ROUND1_DOMAIN: &[u8] = b"eth-dv/prawns/round1/v1";
+const ROUND1_DOMAIN: &[u8] = b"threshold-leanxmss/v1";
 
 /// 0xFFFFFFFF, a leaf no key of the profile holds, then ASCII `PQDV`.
 const PARTIAL_MARKER: [u8; 8] = [0xff, 0xff, 0xff, 0xff, b'P', b'Q', b'D', b'V'];
@@ -247,16 +247,17 @@ pub fn hex_array<const N: usize>(text: &str, field: &str) -> Result<[u8; N], Str
 mod tests {
     use super::*;
 
-    /// Printed by charon's `pqdv.Round1Context`, `pqdv.Quorums` and
-    /// `pqdv.EncodePartial` at charon commit 1b667d413.
+    /// Printed by charon's `pqdv.Quorums` and `pqdv.EncodePartial` at charon
+    /// commit 1b667d413, and `pqdv.Round1Context` at 58da16ab8 (the
+    /// `threshold-leanxmss/v1` tag).
     #[test]
     fn encodings_match_charon() {
         let pubkey = core::array::from_fn(|i| i as u8);
         let context =
             |round| hex::encode(round1_context(&pubkey, DUTY_ATTESTATION, 1205763, round));
-        assert_eq!(context(0), "bdf3bd3a1eb844b37630f21533d03a589814050d5c6060c6518dcf95a19a4e7b");
-        assert_eq!(context(1), "51e29525569f28d1ecd8e92f243edf023b01d1051a2881f5b980cc2368216805");
-        assert_eq!(context(3), "705c16c09af855bb298a33a22d8b273e78bdbd83c2faa750e06032b1dad2b00e");
+        assert_eq!(context(0), "3195c62166fe6f8a7160bfcb3f571bde8b6fe237f96d9c51d7c88e0d4efa3b01");
+        assert_eq!(context(1), "58f5810dcb38ae4260fa6cf3b2c101d8b26fa121bba7b9230a924c0adddf88be");
+        assert_eq!(context(3), "38f2e153021df9cece1495383d39295cae43386f67458d185a4e5804b2c10317");
         assert_eq!(quorums(5, 3, 2), [7, 13, 14, 21, 22, 28]);
 
         let chains = 46;
