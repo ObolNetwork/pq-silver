@@ -3,7 +3,6 @@
 //! combines the partials. Attestations only: every other duty is refused.
 
 mod attestations;
-mod lock;
 mod round1;
 mod signer;
 mod votes;
@@ -22,8 +21,8 @@ use silver_common::{
 };
 use tlxmss::{
     keystore::Keystore,
-    layout::{Layout, ORBIT_V0},
-    steps::{Mode, Signer, StepError},
+    layout::{Layout, ORBIT_V0, Role},
+    steps::{Mode, Pin, Signer, StepError},
     wots::N,
 };
 
@@ -32,7 +31,6 @@ pub use self::{
     signer::DvSigner,
 };
 use self::{
-    lock::{ClusterLock, hex_array},
     round1::Round1Posts,
     votes::VoteRecord,
     wire::{
@@ -40,19 +38,20 @@ use self::{
     },
 };
 
-const LOCK_FILE: &str = "cluster-lock.json";
 const KEYSTORE_FILE: &str = "keystore.json";
 const PASSWORD_FILE: &str = "keystore.txt";
 const CACHE_FILE: &str = "cache.ssz";
 
 #[derive(Clone, Debug)]
 pub struct DvConfig {
-    /// charon's PQ ceremony output: `cluster-lock.json` and one
-    /// `validator_*/` directory per key.
+    /// One `validator_*/` directory per key, from charon's PQ ceremony.
     pub dir: PathBuf,
     /// Opens the shares without `cache.ssz`, taking each leaf's commitment
-    /// by proof against the lock's `cache_root`.
+    /// by proof against the keystore's `cache.hash_tree_root`.
     pub proof_only: bool,
+    /// The anchor epoch of the orbit-v0 layout: the network's PQ fork epoch,
+    /// which every cluster of the network uses.
+    pub anchor_epoch: u64,
     pub records_dir: PathBuf,
     pub init_leaf_records: bool,
     /// K: QBFT rounds 1..=K ride on COMMITs. charon refuses any other count.
@@ -69,7 +68,6 @@ pub struct DvKeys {
 
 impl DvKeys {
     pub fn load(config: &DvConfig) -> Result<Self, Error> {
-        let lock = ClusterLock::read(&config.dir.join(LOCK_FILE))?;
         let mut dirs = fs::read_dir(&config.dir)?
             .map(|entry| entry.map(|entry| entry.path()))
             .filter(|path| path.as_ref().map_or(true, |path| path.join(KEYSTORE_FILE).exists()))
@@ -78,7 +76,7 @@ impl DvKeys {
         let mut keys = dirs
             .iter()
             .map(|dir| {
-                DvKey::open(dir, &lock, config).map_err(|error| {
+                DvKey::open(dir, config).map_err(|error| {
                     Error::ConfigError(format!("DV key {}: {error}", dir.display()))
                 })
             })
@@ -118,14 +116,18 @@ pub struct DvKey {
 }
 
 impl DvKey {
-    fn open(dir: &Path, lock: &ClusterLock, config: &DvConfig) -> Result<Self, String> {
+    fn open(dir: &Path, config: &DvConfig) -> Result<Self, String> {
         let keystore_path = dir.join(KEYSTORE_FILE);
         let keystore = Keystore::read(&keystore_path)?;
-        let pubkey: XMSSPubkey = hex_array(&keystore.pubkey, "keystore pubkey")?;
-        let pinned = lock.key(&pubkey).ok_or("its pubkey is not in the cluster lock")?;
         if keystore.layout.as_deref() != Some(ORBIT_V0) {
             return Err(format!("keystore layout {:?} is not {ORBIT_V0}", keystore.layout));
         }
+        // The keystore pins itself: charon checks the cluster lock, and this
+        // client trusts what its own ceremony wrote. A keystore that differs
+        // from charon's lock fails closed: charon's commitment proofs don't
+        // verify against its cache.hash_tree_root.
+        let pin = Pin::from_keystore(&keystore)?;
+        let pubkey: XMSSPubkey = pin.public_key;
         let password = fs::read_to_string(dir.join(PASSWORD_FILE)).map_err(|e| e.to_string())?;
         let password = password.trim_end_matches(['\n', '\r']);
 
@@ -142,17 +144,10 @@ impl DvKey {
             }
         };
         let signer = if config.proof_only {
-            Signer::open_proved(&keystore_path, password, &records, &pinned.pin, mode)?
+            Signer::open_proved(&keystore_path, password, &records, &pin, mode)?
         } else {
             let cache = dir.join(CACHE_FILE);
-            Signer::open_pinned(
-                &keystore_path,
-                password,
-                &cache,
-                &records,
-                Some(&pinned.pin),
-                mode,
-            )?
+            Signer::open_pinned(&keystore_path, password, &cache, &records, Some(&pin), mode)?
         };
         // Beside the leaf records, which tlxmss owns.
         let votes = config.records_dir.join(format!("0x{}.votes", hex::encode(pubkey)));
@@ -172,7 +167,11 @@ impl DvKey {
             pubkey,
             quorums: quorums(share.operators(), share.threshold(), operator),
             operator,
-            layout: pinned.layout,
+            // Attestation leaves are A + (epoch - anchor) for either role, and
+            // the lifetime sizes only rare-duty classes, which this client
+            // never signs. An anchor other than charon's fails closed: this
+            // client refuses the selection of another leaf.
+            layout: Layout::orbit_v0(config.anchor_epoch, Role::Core, 0),
             signer,
             votes: Mutex::new(votes),
         })

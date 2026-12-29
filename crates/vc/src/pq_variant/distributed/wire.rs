@@ -7,8 +7,6 @@ use sha2::{Digest, Sha256};
 use silver_common::ssz_view::{XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE, XMSSSignature};
 use tlxmss::wots::N;
 
-use super::lock::hex_array;
-
 pub const HEADER_SELECTIONS: &str = "Eth-DV-Selections";
 pub const SELECTIONS_PATH: &str = "/eth/v1/validator/distributed_validator_selections";
 pub const DUTY_ATTESTATION: u8 = 1;
@@ -235,6 +233,14 @@ impl SharesReply {
             .collect::<Result<_, String>>()?;
         Ok(Self { results, failures: json.failures })
     }
+}
+
+/// `N` bytes of `0x`-prefixed (or bare) hex.
+pub fn hex_array<const N: usize>(text: &str, field: &str) -> Result<[u8; N], String> {
+    let mut bytes = [0; N];
+    hex::decode_to_slice(text.strip_prefix("0x").unwrap_or(text), &mut bytes)
+        .map_err(|_| format!("{field} is not {N} bytes of hex"))?;
+    Ok(bytes)
 }
 
 #[cfg(test)]

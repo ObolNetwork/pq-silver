@@ -107,13 +107,14 @@ pub struct Args {
         ]
     )]
     distributed: bool,
-    /// charon's PQ ceremony output: `cluster-lock.json`, and per key a
-    /// `validator_*/` with `keystore.json`, `keystore.txt` and `cache.ssz`.
-    /// Leaf records go under `<data_dir>/dv/`.
+    /// One `validator_*/` per key from charon's PQ ceremony, with
+    /// `keystore.json`, `keystore.txt` and, unless --dv-proof-only,
+    /// `cache.ssz`. Leaf records go under `<data_dir>/dv/`.
     #[arg(long, group = "keys", requires = "distributed", conflicts_with_all = ["keys_dir", "keystores_dir", "mnemonic_file"])]
     dv_keys: Option<PathBuf>,
     /// Open the key shares without `cache.ssz`: each leaf's commitment comes
-    /// by proof, against the lock's `cache_root`, in the middleware's reply.
+    /// by proof, against the keystore's `cache.hash_tree_root`, in the
+    /// middleware's reply.
     #[arg(long, requires = "distributed")]
     dv_proof_only: bool,
     /// The QBFT rounds whose round-1 shares ride on COMMITs; the middleware
@@ -173,6 +174,7 @@ impl Args {
         let distributed = self.dv_keys.map(|dir| DvConfig {
             dir,
             proof_only: self.dv_proof_only,
+            anchor_epoch: spec.pq_fork_epoch,
             records_dir: self.data_dir.join("dv"),
             init_leaf_records: self.init_leaf_records,
             attester_rounds: self.dv_attester_rounds,

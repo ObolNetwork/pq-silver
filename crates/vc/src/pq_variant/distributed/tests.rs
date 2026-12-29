@@ -24,20 +24,22 @@ fn ceremony_output(dir: &Path) -> PathBuf {
     fs::copy(&keystore, validator.join(KEYSTORE_FILE)).unwrap();
     fs::copy(format!("{FIXTURES}/cache.ssz"), validator.join(CACHE_FILE)).unwrap();
     fs::write(validator.join(PASSWORD_FILE), format!("{PASSWORD}\n")).unwrap();
-    let ks: Value = serde_json::from_str(&fs::read_to_string(keystore).unwrap()).unwrap();
-    let lock = json!({"distributed_validators": [{
-        "scheme": ks["scheme"], "t": 3, "n": 4, "xmss_pubkey": ks["pubkey"],
-        "leaves": ks["leaves"], "layout": "orbit-v0", "role": "orbit", "anchor_epoch": 0,
-        "cache_sha256": ks["cache"]["sha256"], "cache_root": ks["cache"]["hash_tree_root"],
-    }]});
-    fs::write(dir.join("pq").join(LOCK_FILE), lock.to_string()).unwrap();
     dir.join("pq")
+}
+
+/// Rewrites the keystore of the ceremony output with `edit`.
+fn edit_keystore(config: &DvConfig, edit: impl FnOnce(&mut Value)) {
+    let path = config.dir.join("validator_0").join(KEYSTORE_FILE);
+    let mut keystore: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    edit(&mut keystore);
+    fs::write(&path, keystore.to_string()).unwrap();
 }
 
 fn config(dir: &Path, init_leaf_records: bool) -> DvConfig {
     DvConfig {
         dir: ceremony_output(dir),
         proof_only: false,
+        anchor_epoch: 0,
         records_dir: dir.join("data/dv"),
         init_leaf_records,
         attester_rounds: 3,
@@ -61,25 +63,30 @@ fn records_are_provisioned_once_then_resumed() {
 }
 
 #[test]
-fn a_lock_of_another_layout_is_refused() {
+fn a_keystore_of_another_layout_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), true);
-    let lock = config.dir.join(LOCK_FILE);
-    let gasper = fs::read_to_string(&lock).unwrap().replace("orbit-v0", "gasper-v0");
-    fs::write(&lock, gasper).unwrap();
+    edit_keystore(&config, |keystore| keystore["layout"] = json!("gasper-v0"));
     assert!(DvKeys::load(&config).err().unwrap().to_string().contains("orbit-v0"));
 }
 
 #[test]
-fn a_lock_key_with_an_origin_loads() {
+fn a_keystore_with_an_origin_loads() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), true);
-    let lock = config.dir.join(LOCK_FILE);
-    let dealer = fs::read_to_string(&lock)
-        .unwrap()
-        .replace(r#""orbit-v0""#, r#""orbit-v0","origin":"dealer""#);
-    fs::write(&lock, dealer).unwrap();
+    edit_keystore(&config, |keystore| keystore["origin"] = json!("dealer"));
     assert!(DvKeys::load(&config).is_ok());
+}
+
+#[test]
+fn a_keystore_without_its_cache_root_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), true);
+    edit_keystore(&config, |keystore| {
+        keystore["cache"].as_object_mut().unwrap().remove("hash_tree_root");
+    });
+    let refused = DvKeys::load(&config).err().unwrap().to_string();
+    assert!(refused.contains("hash_tree_root"), "{refused}");
 }
 
 fn duty(slot: u64) -> AttesterDuty {

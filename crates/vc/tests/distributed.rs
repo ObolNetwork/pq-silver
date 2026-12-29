@@ -391,7 +391,7 @@ fn serve(stream: TcpStream, middleware: Arc<Mutex<Middleware>>, chain: Arc<Chain
 }
 
 /// The ceremony output charon writes, for operator `OPERATOR`.
-fn dv_dir(dir: &Path, pubkey: &str) -> PathBuf {
+fn dv_dir(dir: &Path) -> PathBuf {
     let dv = dir.join("pq");
     let validator = dv.join("validator_0");
     fs::create_dir_all(&validator).unwrap();
@@ -399,20 +399,6 @@ fn dv_dir(dir: &Path, pubkey: &str) -> PathBuf {
     fs::copy(&keystore, validator.join("keystore.json")).unwrap();
     fs::copy(format!("{FIXTURES}/cache.ssz"), validator.join("cache.ssz")).unwrap();
     fs::write(validator.join("keystore.txt"), PASSWORD).unwrap();
-    let ks: Value = serde_json::from_str(&fs::read_to_string(keystore).unwrap()).unwrap();
-    let lock = json!({"distributed_validators": [{
-        "scheme": ks["scheme"],
-        "t": 3,
-        "n": 4,
-        "xmss_pubkey": pubkey,
-        "leaves": ks["leaves"],
-        "layout": "orbit-v0",
-        "role": "core",
-        "anchor_epoch": 0,
-        "cache_sha256": ks["cache"]["sha256"],
-        "cache_root": ks["cache"]["hash_tree_root"],
-    }]});
-    fs::write(dv.join("cluster-lock.json"), lock.to_string()).unwrap();
     dv
 }
 
@@ -497,7 +483,7 @@ fn run_in(dir: &Path, scenario: Scenario) -> Outcome {
         });
     }
 
-    let dv = dv_dir(dir, &pubkey);
+    let dv = dv_dir(dir);
     let data_home = dir.join("xdg");
     let mut command = Command::new(env!("CARGO_BIN_EXE_silver-vc"));
     command
