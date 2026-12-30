@@ -389,15 +389,15 @@ fn serve(stream: TcpStream, middleware: Arc<Mutex<Middleware>>, chain: Arc<Chain
     }
 }
 
-/// The ceremony output charon writes, for operator `OPERATOR`.
+/// The VC tree charon publishes for operator `OPERATOR`:
+/// `keystore-<i>.json` with its password in `keystore-<i>.txt`.
 fn dv_dir(dir: &Path) -> PathBuf {
-    let dv = dir.join("pq");
-    let validator = dv.join("validator_0");
-    fs::create_dir_all(&validator).unwrap();
+    let keys = dir.join("validator_keys");
+    fs::create_dir_all(&keys).unwrap();
     let keystore = format!("{FIXTURES}/keystore-{OPERATOR}.json");
-    fs::copy(&keystore, validator.join("keystore.json")).unwrap();
-    fs::write(validator.join("keystore.txt"), PASSWORD).unwrap();
-    dv
+    fs::copy(&keystore, keys.join("keystore-0.json")).unwrap();
+    fs::write(keys.join("keystore-0.txt"), PASSWORD).unwrap();
+    keys
 }
 
 /// A killed client leaves its spine, about 32 MiB, in `/dev/shm`. Its
@@ -488,7 +488,7 @@ fn run_in(dir: &Path, scenario: Scenario) -> Outcome {
         .arg(format!("--network={}", chain.dir.display()))
         .arg(format!("--beacon-node={url}"))
         .arg("--distributed")
-        .arg(format!("--dv-keys={}", dv.display()))
+        .arg(format!("--keystores-dir={}", dv.display()))
         .arg(format!("--data-dir={}", dir.join("data").display()))
         .arg("--init-leaf-records")
         .arg("--signer-tiles=1")

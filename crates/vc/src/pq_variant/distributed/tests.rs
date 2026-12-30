@@ -16,20 +16,21 @@ const OPERATOR: usize = 1;
 /// Operators 0, 1 and 2.
 const QUORUM: u16 = 0b0111;
 
-/// The VC tree charon publishes for `OPERATOR`, as `--dv-keys` reads it:
-/// no public cache.
+/// The VC tree charon publishes for `OPERATOR`, as `--keystores-dir` reads
+/// it with `--distributed`: `keystore-<i>.json` and its password in
+/// `keystore-<i>.txt`, no public cache.
 fn ceremony_output(dir: &Path) -> PathBuf {
-    let validator = dir.join("pq/validator_0");
-    fs::create_dir_all(&validator).unwrap();
+    let keys = dir.join("validator_keys");
+    fs::create_dir_all(&keys).unwrap();
     let keystore = format!("{FIXTURES}/keystore-{OPERATOR}.json");
-    fs::copy(&keystore, validator.join(KEYSTORE_FILE)).unwrap();
-    fs::write(validator.join(PASSWORD_FILE), format!("{PASSWORD}\n")).unwrap();
-    dir.join("pq")
+    fs::copy(&keystore, keys.join("keystore-0.json")).unwrap();
+    fs::write(keys.join("keystore-0.txt"), format!("{PASSWORD}\n")).unwrap();
+    keys
 }
 
 /// Rewrites the keystore of the ceremony output with `edit`.
 fn edit_keystore(config: &DvConfig, edit: impl FnOnce(&mut Value)) {
-    let path = config.dir.join("validator_0").join(KEYSTORE_FILE);
+    let path = config.dir.join("keystore-0.json");
     let mut keystore: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     edit(&mut keystore);
     fs::write(&path, keystore.to_string()).unwrap();
@@ -67,6 +68,27 @@ fn a_keystore_of_another_layout_is_refused() {
     let config = config(dir.path(), true);
     edit_keystore(&config, |keystore| keystore["layout"] = json!("gasper-v0"));
     assert!(DvKeys::load(&config).err().unwrap().to_string().contains("orbit-v0"));
+}
+
+#[test]
+fn a_whole_key_keystore_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), true);
+    edit_keystore(&config, |keystore| keystore["scheme"] = json!("leanxmss"));
+    let error = DvKeys::load(&config).err().unwrap().to_string();
+    assert!(error.contains("--distributed loads only threshold"), "{error}");
+}
+
+#[test]
+fn validator_directories_load_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path(), true);
+    let validator = dir.path().join("pq/validator_0");
+    fs::create_dir_all(&validator).unwrap();
+    fs::rename(config.dir.join("keystore-0.json"), validator.join(KEYSTORE_FILE)).unwrap();
+    fs::rename(config.dir.join("keystore-0.txt"), validator.join(PASSWORD_FILE)).unwrap();
+    config.dir = dir.path().join("pq");
+    assert_eq!(DvKeys::load(&config).unwrap().shard(0, 1).count(), 1);
 }
 
 #[test]

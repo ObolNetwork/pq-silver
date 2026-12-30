@@ -64,6 +64,13 @@ pub fn load(
     Ok(keys)
 }
 
+/// Just enough of any keystore to tell a threshold share from a whole key.
+#[derive(Deserialize)]
+struct Header {
+    #[serde(default)]
+    scheme: String,
+}
+
 #[derive(Deserialize)]
 struct Keystore {
     crypto: Crypto,
@@ -116,6 +123,10 @@ fn open(
     chain_id: u64,
 ) -> Result<(ValidatorKey, bool), String> {
     let text = fs::read(keystore_path).map_err(|e| e.to_string())?;
+    let header: Header = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+    if header.scheme == tlxmss::keystore::SCHEME {
+        return Err("a threshold leanXMSS share; load it with --distributed".into());
+    }
     let keystore: Keystore = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
     match keystore.version {
         VERSION => {}
@@ -361,6 +372,10 @@ mod tests {
         assert!(refusal(bls, MAINNET).contains("BLS keystore"));
         let scheme = keystore_dirs(|text| text.replace(r#""leanxmss""#, r#""sphincs""#));
         assert!(refusal(scheme, MAINNET).contains("scheme"));
+        let share = keystore_dirs(|text| {
+            text.replace(r#""leanxmss""#, &format!("{:?}", tlxmss::keystore::SCHEME))
+        });
+        assert!(refusal(share, MAINNET).contains("--distributed"));
 
         let unknown_path = keystore_dirs(|text| text.replace("m/5326/3600/1/0/0", ""));
         assert_eq!(load_dirs(&unknown_path, 560048).unwrap().len(), 1, "an empty path is unknown");

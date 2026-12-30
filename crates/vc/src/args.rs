@@ -37,11 +37,14 @@ pub struct Args {
     keys_dir: Option<PathBuf>,
     /// ERC-8519 leanXMSS keystores, `*.json` or
     /// `<0xpubkey>/voting-keystore.json`, each holding an ERC-8517 account
-    /// seed.
-    #[arg(long, group = "keys", requires = "secrets_dir")]
+    /// seed. With --distributed, threshold keystores instead: `*.json`, each
+    /// with its password in the sibling `.txt`, as charon publishes them after
+    /// its ceremony's lock is agreed.
+    #[arg(long, group = "keys")]
     keystores_dir: Option<PathBuf>,
     /// The keystores' passwords, one file per `0x`-prefixed leanXMSS pubkey.
-    #[arg(long, requires = "keystores_dir")]
+    /// Not used with --distributed.
+    #[arg(long, requires = "keystores_dir", conflicts_with = "distributed")]
     secrets_dir: Option<PathBuf>,
     /// A BIP-39 mnemonic, with no passphrase, whose ERC-8517 validator
     /// accounts on the network's `DEPOSIT_CHAIN_ID` are the keys. Readable by
@@ -91,12 +94,17 @@ pub struct Args {
     #[arg(long)]
     signer_tiles: Option<NonZeroUsize>,
     /// Sign as one operator of threshold leanXMSS distributed validators
-    /// behind a DV middleware (charon). Attestations only: proposals, PTC
-    /// votes and preferences are refused.
+    /// behind a DV middleware (charon), with the shares in --keystores-dir.
+    /// Shares open without the public cache: each leaf's commitment comes by
+    /// proof against the keystore's `cache.hash_tree_root`. Leaf records go
+    /// under `<data_dir>/dv/`. Attestations only: proposals, PTC votes and
+    /// preferences are refused.
     #[arg(
         long,
-        requires = "dv_keys",
+        requires = "keystores_dir",
         conflicts_with_all = [
+            "keys_dir",
+            "mnemonic_file",
             "suggested_fee_recipient",
             "pq_registrations",
             "key_ranges",
@@ -107,13 +115,6 @@ pub struct Args {
         ]
     )]
     distributed: bool,
-    /// One `validator_*/` per key with `keystore.json` and `keystore.txt`, as
-    /// charon publishes them after its PQ ceremony's lock is agreed. Shares
-    /// open without the public cache: each leaf's commitment comes by proof
-    /// against the keystore's `cache.hash_tree_root`. Leaf records go under
-    /// `<data_dir>/dv/`.
-    #[arg(long, group = "keys", requires = "distributed", conflicts_with_all = ["keys_dir", "keystores_dir", "mnemonic_file"])]
-    dv_keys: Option<PathBuf>,
     /// The QBFT rounds whose round-1 shares ride on COMMITs; the middleware
     /// refuses any other count.
     #[arg(long, requires = "distributed", default_value_t = 3)]
@@ -143,6 +144,9 @@ impl Args {
         if self.distributed && spec.pq_fork_epoch != 0 {
             return Err(Error::ConfigError("--distributed needs an Izar genesis".into()));
         }
+        if self.keystores_dir.is_some() && !self.distributed && self.secrets_dir.is_none() {
+            return Err(Error::ConfigError("--keystores-dir needs --secrets-dir".into()));
+        }
         let identities = match (&self.validator_map, spec.pq_fork_epoch) {
             (None, 0) => Default::default(),
             (Some(_), 0) => {
@@ -168,7 +172,9 @@ impl Args {
         } else {
             None
         };
-        let distributed = self.dv_keys.map(|dir| DvConfig {
+        let (keystores_dir, distributed) =
+            if self.distributed { (None, self.keystores_dir) } else { (self.keystores_dir, None) };
+        let distributed = distributed.map(|dir| DvConfig {
             dir,
             anchor_epoch: spec.pq_fork_epoch,
             records_dir: self.data_dir.join("dv"),
@@ -185,7 +191,7 @@ impl Args {
                 bls_secrets_dir: self.bls_secrets_dir,
                 pq_fork_epoch: spec.pq_fork_epoch,
                 keys_dir: self.keys_dir,
-                keystores_dir: self.keystores_dir,
+                keystores_dir,
                 secrets_dir: self.secrets_dir,
                 mnemonic_file: self.mnemonic_file,
                 accounts: self.accounts.unwrap_or_default(),
@@ -248,7 +254,11 @@ mod tests {
     const REQUIRED: [&str; 4] =
         ["silver-vc", "--beacon-node=http://bn:5052", "--keys-dir=/keys", "--data-dir=/data"];
 
-    fn configured(mut args: Args) -> Config {
+    fn configured(args: Args) -> Config {
+        try_configured(args).unwrap()
+    }
+
+    fn try_configured(mut args: Args) -> Result<Config, Error> {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("config.yaml"),
@@ -257,7 +267,7 @@ mod tests {
         .unwrap();
         fs::write(dir.path().join("genesis.ssz"), [0u8; 40]).unwrap();
         args.network = Network::Devnet(dir.path().into());
-        args.config().unwrap()
+        args.config()
     }
 
     fn config(extra: &[&str]) -> Config {
@@ -311,7 +321,7 @@ mod tests {
     #[test]
     fn keystores_need_their_secrets() {
         let keystores = [REQUIRED[0], REQUIRED[1], REQUIRED[3], "--keystores-dir=/k"];
-        assert!(Args::try_parse_from(keystores).is_err());
+        assert!(try_configured(Args::try_parse_from(keystores).unwrap()).is_err());
         let config = configured(
             Args::try_parse_from([&keystores[..], &["--secrets-dir=/s"]].concat()).unwrap(),
         );
@@ -320,17 +330,18 @@ mod tests {
     }
 
     #[test]
-    fn distributed_mode_takes_dv_keys_and_never_proposes() {
+    fn distributed_mode_takes_keystores_and_never_proposes() {
         let base = [REQUIRED[0], REQUIRED[1], REQUIRED[3]];
         let parse = |extra: &[&str]| Args::try_parse_from([&base[..], extra].concat());
-        assert!(parse(&["--distributed"]).is_err(), "no --dv-keys");
-        assert!(parse(&["--dv-keys=/pq"]).is_err(), "no --distributed");
-        assert!(parse(&["--distributed", "--dv-keys=/pq", "--keys-dir=/k"]).is_err());
+        assert!(parse(&["--distributed"]).is_err(), "no --keystores-dir");
+        assert!(parse(&["--distributed", "--keystores-dir=/pq", "--keys-dir=/k"]).is_err());
+        assert!(parse(&["--distributed", "--keystores-dir=/pq", "--secrets-dir=/s"]).is_err());
         let fee = "--suggested-fee-recipient=0x1111111111111111111111111111111111111111";
-        assert!(parse(&["--distributed", "--dv-keys=/pq", fee]).is_err());
+        assert!(parse(&["--distributed", "--keystores-dir=/pq", fee]).is_err());
 
-        let distributed =
-            configured(parse(&["--distributed", "--dv-keys=/pq"]).unwrap()).distributed.unwrap();
+        let dv = configured(parse(&["--distributed", "--keystores-dir=/pq"]).unwrap());
+        assert_eq!(dv.signer.keystores_dir, None, "shares never reach the solo loader");
+        let distributed = dv.distributed.unwrap();
         assert_eq!(distributed.dir, std::path::Path::new("/pq"));
         assert!(!distributed.init_leaf_records);
         assert_eq!(distributed.records_dir, std::path::Path::new("/data/dv"));

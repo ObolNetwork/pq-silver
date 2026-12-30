@@ -43,10 +43,12 @@ const PASSWORD_FILE: &str = "keystore.txt";
 
 #[derive(Clone, Debug)]
 pub struct DvConfig {
-    /// One `validator_*/` directory per key, as charon publishes them after
-    /// the ceremony's lock is agreed: `keystore.json` and `keystore.txt`.
-    /// The shares open without the public cache: each leaf's commitment comes
-    /// by proof against the keystore's `cache.hash_tree_root`.
+    /// The threshold keystores, as charon publishes them after the ceremony's
+    /// lock is agreed: `*.json`, each with its password in the sibling
+    /// `.txt`, or one `validator_*/` directory per key holding `keystore.json`
+    /// and `keystore.txt`. The shares open without the public cache: each
+    /// leaf's commitment comes by proof against the keystore's
+    /// `cache.hash_tree_root`.
     pub dir: PathBuf,
     /// The anchor epoch of the orbit-v0 layout: the network's PQ fork epoch,
     /// which every cluster of the network uses.
@@ -67,22 +69,24 @@ pub struct DvKeys {
 
 impl DvKeys {
     pub fn load(config: &DvConfig) -> Result<Self, Error> {
-        let mut dirs = fs::read_dir(&config.dir)?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .filter(|path| path.as_ref().map_or(true, |path| path.join(KEYSTORE_FILE).exists()))
-            .collect::<Result<Vec<_>, _>>()?;
-        dirs.sort_unstable();
-        let mut keys = dirs
+        let mut files = fs::read_dir(&config.dir)?
+            .map(|entry| entry.map(|entry| keystore_files(&entry.path())))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        files.sort_unstable();
+        let mut keys = files
             .iter()
-            .map(|dir| {
-                DvKey::open(dir, config).map_err(|error| {
-                    Error::ConfigError(format!("DV key {}: {error}", dir.display()))
+            .map(|(keystore, password)| {
+                DvKey::open(keystore, password, config).map_err(|error| {
+                    Error::ConfigError(format!("DV keystore {}: {error}", keystore.display()))
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
         if keys.is_empty() {
             return Err(Error::ConfigError(format!(
-                "{} holds no validator_*/{KEYSTORE_FILE}",
+                "{} holds no threshold keystore (*.json or validator_*/{KEYSTORE_FILE})",
                 config.dir.display()
             )));
         }
@@ -114,10 +118,24 @@ pub struct DvKey {
     votes: Mutex<VoteRecord>,
 }
 
+/// A keystore and its password file: `name.json` with `name.txt`, or a
+/// `validator_*/` directory with `keystore.json` and `keystore.txt`.
+fn keystore_files(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    if path.is_dir() {
+        let keystore = path.join(KEYSTORE_FILE);
+        keystore.is_file().then(|| (keystore, path.join(PASSWORD_FILE)))
+    } else if path.extension().is_some_and(|extension| extension == "json") {
+        Some((path.to_path_buf(), path.with_extension("txt")))
+    } else {
+        None
+    }
+}
+
 impl DvKey {
-    fn open(dir: &Path, config: &DvConfig) -> Result<Self, String> {
-        let keystore_path = dir.join(KEYSTORE_FILE);
-        let keystore = Keystore::read(&keystore_path)?;
+    fn open(keystore_path: &Path, password_path: &Path, config: &DvConfig) -> Result<Self, String> {
+        let keystore = Keystore::read(keystore_path).map_err(|error| {
+            format!("{error}; --distributed loads only threshold leanXMSS keystores")
+        })?;
         if keystore.layout.as_deref() != Some(ORBIT_V0) {
             return Err(format!("keystore layout {:?} is not {ORBIT_V0}", keystore.layout));
         }
@@ -127,7 +145,8 @@ impl DvKey {
         // verify against its cache.hash_tree_root.
         let pin = Pin::from_keystore(&keystore)?;
         let pubkey: XMSSPubkey = pin.public_key;
-        let password = fs::read_to_string(dir.join(PASSWORD_FILE)).map_err(|e| e.to_string())?;
+        let password = fs::read_to_string(password_path)
+            .map_err(|e| format!("password {}: {e}", password_path.display()))?;
         let password = password.trim_end_matches(['\n', '\r']);
 
         let records = config.records_dir.join(format!("0x{}", hex::encode(pubkey)));
@@ -142,7 +161,7 @@ impl DvKey {
                 ));
             }
         };
-        let signer = Signer::open_proved(&keystore_path, password, &records, &pin, mode)?;
+        let signer = Signer::open_proved(keystore_path, password, &records, &pin, mode)?;
         // Beside the leaf records, which tlxmss owns.
         let votes = config.records_dir.join(format!("0x{}.votes", hex::encode(pubkey)));
         let votes = VoteRecord::open(&votes, pubkey, mode == Mode::Provision)?;
