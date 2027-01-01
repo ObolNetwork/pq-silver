@@ -7,7 +7,7 @@ use silver_config::{BootSource, Network};
 use crate::{
     config::{Config, DutyTelemetry, Identity, ProposalConfig, SignerConfig},
     keys::HARDENED_OFFSET,
-    pq_variant::distributed::DvConfig,
+    pq_variant::distributed::{DvConfig, remote::RemoteSigner},
 };
 
 /// Silver validator client.
@@ -101,7 +101,6 @@ pub struct Args {
     /// preferences are refused.
     #[arg(
         long,
-        requires = "keystores_dir",
         conflicts_with_all = [
             "keys_dir",
             "mnemonic_file",
@@ -115,6 +114,20 @@ pub struct Args {
         ]
     )]
     distributed: bool,
+    /// With --distributed, hold no share: forward round 1 and round 2 to
+    /// this remote signer (the threshold extension of the remote signing
+    /// API), in place of --keystores-dir.
+    #[arg(
+        long,
+        group = "keys",
+        requires_all = ["distributed", "dv_share_index"],
+        conflicts_with = "keystores_dir"
+    )]
+    remote_signer_url: Option<String>,
+    /// This operator's zero-based share index, which a group key does not
+    /// reveal. Keyless clusters are 3-of-4.
+    #[arg(long, requires = "remote_signer_url", value_parser = clap::value_parser!(u8).range(0..4))]
+    dv_share_index: Option<u8>,
     /// The QBFT rounds whose round-1 shares ride on COMMITs; the middleware
     /// refuses any other count.
     #[arg(long, requires = "distributed", default_value_t = 3)]
@@ -143,6 +156,11 @@ impl Args {
         let spec = self.network.spec()?;
         if self.distributed && spec.pq_fork_epoch != 0 {
             return Err(Error::ConfigError("--distributed needs an Izar genesis".into()));
+        }
+        if self.distributed && self.keystores_dir.is_none() && self.remote_signer_url.is_none() {
+            return Err(Error::ConfigError(
+                "--distributed needs --keystores-dir or --remote-signer-url".into(),
+            ));
         }
         if self.keystores_dir.is_some() && !self.distributed && self.secrets_dir.is_none() {
             return Err(Error::ConfigError("--keystores-dir needs --secrets-dir".into()));
@@ -174,18 +192,28 @@ impl Args {
         };
         let (keystores_dir, distributed) =
             if self.distributed { (None, self.keystores_dir) } else { (self.keystores_dir, None) };
-        let distributed = distributed.map(|dir| DvConfig {
-            dir,
+        let genesis_validators_root = self.network.genesis_validators_root()?;
+        let remote = self.remote_signer_url.map(|url| RemoteSigner {
+            url,
+            share_index: self.dv_share_index.map_or(0, usize::from),
+            fork_previous_version: spec.fork_version_at(spec.pq_fork_epoch.saturating_sub(1)),
+            fork_current_version: spec.pq_fork_version,
+            fork_epoch: spec.pq_fork_epoch,
+            genesis_validators_root,
+        });
+        let distributed = (self.distributed).then(|| DvConfig {
+            dir: distributed.unwrap_or_default(),
             anchor_epoch: spec.pq_fork_epoch,
             records_dir: self.data_dir.join("dv"),
             init_leaf_records: self.init_leaf_records,
             attester_rounds: self.dv_attester_rounds,
             chain_id: spec.deposit_chain_id,
+            remote,
         });
         Ok(Config {
             distributed,
             telemetry,
-            genesis_validators_root: self.network.genesis_validators_root()?,
+            genesis_validators_root,
             beacon_node: self.beacon_node,
             signer: SignerConfig {
                 identities,
@@ -348,7 +376,24 @@ mod tests {
         assert_eq!(distributed.records_dir, std::path::Path::new("/data/dv"));
         assert_eq!(distributed.attester_rounds, 3);
         assert_eq!(distributed.chain_id, 1);
+        assert!(distributed.remote.is_none());
         assert!(config(&[]).distributed.is_none());
+    }
+
+    #[test]
+    fn a_keyless_client_names_its_signer_and_share_index() {
+        let base = [REQUIRED[0], REQUIRED[1], REQUIRED[3]];
+        let parse = |extra: &[&str]| Args::try_parse_from([&base[..], extra].concat());
+        let (url, index) = ("--remote-signer-url=http://signer:9000", "--dv-share-index=1");
+        assert!(parse(&["--distributed", url]).is_err(), "no share index");
+        assert!(parse(&[url, index]).is_err(), "not --distributed");
+        assert!(parse(&["--distributed", url, index, "--keystores-dir=/pq"]).is_err());
+        assert!(parse(&["--distributed", url, "--dv-share-index=4"]).is_err(), "3-of-4");
+
+        let dv = configured(parse(&["--distributed", url, index]).unwrap());
+        let remote = dv.distributed.unwrap().remote.unwrap();
+        assert_eq!((remote.url.as_str(), remote.share_index), ("http://signer:9000", 1));
+        assert_eq!(remote.fork_epoch, 0);
     }
 
     #[test]

@@ -1,8 +1,10 @@
-//! `--distributed`: this client holds one operator's share of a threshold
+//! `--distributed`: this client signs as one operator of a threshold
 //! leanXMSS key behind a DV middleware (charon) that decides the duty data and
-//! combines the partials. Attestations only: every other duty is refused.
+//! combines the partials. The share is in a keystore here, or in a remote
+//! signer (`remote`). Attestations only: every other duty is refused.
 
 mod attestations;
+pub mod remote;
 mod round1;
 mod signer;
 mod votes;
@@ -11,12 +13,12 @@ pub mod wire;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use silver_common::{
     Error, SLOTS_PER_EPOCH,
-    ssz_view::{XMSSPubkey, XMSSSignature, padded_signing_root},
+    ssz_view::{ATTESTATION_DATA_SIZE, XMSSPubkey, XMSSSignature, padded_signing_root},
     vc_spine::{DvSelection, MAX_DV_QUORUMS},
 };
 use tlxmss::{
@@ -31,6 +33,7 @@ pub use self::{
     signer::DvSigner,
 };
 use self::{
+    remote::{Client, Opened, RemoteError, RemoteKey, RemoteSigner, Reserved},
     round1::Round1Posts,
     votes::VoteRecord,
     wire::{
@@ -59,6 +62,8 @@ pub struct DvConfig {
     pub attester_rounds: u32,
     /// The network's `DEPOSIT_CHAIN_ID`, which every keystore must name.
     pub chain_id: u64,
+    /// Keyless: the shares are in this signer, and `dir` is unused.
+    pub remote: Option<RemoteSigner>,
 }
 
 /// The shares, sorted by pubkey. Shared by the duty tile, which posts round 1
@@ -67,10 +72,14 @@ pub struct DvConfig {
 pub struct DvKeys {
     keys: Box<[DvKey]>,
     pub attester_rounds: u32,
+    remote: Option<Arc<Client>>,
 }
 
 impl DvKeys {
     pub fn load(config: &DvConfig) -> Result<Self, Error> {
+        if let Some(remote) = &config.remote {
+            return Self::discover(remote, config);
+        }
         let mut files = fs::read_dir(&config.dir)?
             .map(|entry| entry.map(|entry| keystore_files(&entry.path())))
             .collect::<Result<Vec<_>, _>>()?
@@ -96,7 +105,47 @@ impl DvKeys {
         if keys.windows(2).any(|pair| pair[0].pubkey == pair[1].pubkey) {
             return Err(Error::ConfigError("a DV key is listed twice".into()));
         }
-        Ok(Self { keys: keys.into(), attester_rounds: config.attester_rounds })
+        Ok(Self { keys: keys.into(), attester_rounds: config.attester_rounds, remote: None })
+    }
+
+    fn discover(remote: &RemoteSigner, config: &DvConfig) -> Result<Self, Error> {
+        let client = Arc::new(Client::new(remote.clone()));
+        let mut pubkeys = client.public_keys().map_err(Error::ConfigError)?;
+        if pubkeys.is_empty() {
+            return Err(Error::ConfigError(format!(
+                "the remote signer lists no {} key",
+                remote::SCHEME
+            )));
+        }
+        pubkeys.sort_unstable();
+        pubkeys.dedup();
+        let operator = client.share_index();
+        let keys = pubkeys
+            .into_iter()
+            .map(|pubkey| {
+                silver_log::info!(pubkey = %hex::encode(pubkey), operator, "DV key in the remote signer");
+                DvKey {
+                    pubkey,
+                    share: Share::Remote(RemoteKey::new(), Arc::clone(&client)),
+                    layout: Layout::orbit_v0(config.anchor_epoch, Role::Core, 0),
+                    operator,
+                    quorums: quorums(remote::OPERATORS, remote::THRESHOLD, operator),
+                }
+            })
+            .collect::<Vec<_>>();
+        Ok(Self {
+            keys: keys.into(),
+            attester_rounds: config.attester_rounds,
+            remote: Some(client),
+        })
+    }
+
+    /// Keeps the attestation data of `slot` for a remote signer's typed
+    /// requests.
+    pub fn serve(&self, slot: u64, data: &[u8; ATTESTATION_DATA_SIZE]) {
+        if let Some(client) = &self.remote {
+            client.serve(slot, data);
+        }
     }
 
     pub fn get(&self, pubkey: &XMSSPubkey) -> Option<&DvKey> {
@@ -112,12 +161,20 @@ impl DvKeys {
 
 pub struct DvKey {
     pub pubkey: XMSSPubkey,
-    signer: Signer,
+    share: Share,
     layout: Layout,
     operator: usize,
     /// Every quorum holding this operator, ascending.
     quorums: Vec<u16>,
-    votes: Mutex<VoteRecord>,
+}
+
+enum Share {
+    Local {
+        signer: Box<Signer>,
+        votes: Mutex<VoteRecord>,
+    },
+    /// The remote signer keeps the leaf records and slashing protection.
+    Remote(RemoteKey, Arc<Client>),
 }
 
 /// A keystore and its password file: `name.json` with `name.txt`, or a
@@ -192,13 +249,13 @@ impl DvKey {
             // never signs. An anchor other than charon's fails closed: this
             // client refuses the selection of another leaf.
             layout: Layout::orbit_v0(config.anchor_epoch, Role::Core, 0),
-            signer,
-            votes: Mutex::new(votes),
+            share: Share::Local { signer: Box::new(signer), votes: Mutex::new(votes) },
         })
     }
 
-    fn votes(&self) -> MutexGuard<'_, VoteRecord> {
-        self.votes.lock().expect("no panic while the vote record is held")
+    fn local(&self) -> Option<(&Signer, MutexGuard<'_, VoteRecord>)> {
+        let Share::Local { signer, votes } = &self.share else { return None };
+        Some((signer, votes.lock().expect("no panic while the vote record is held")))
     }
 
     fn holds_quorum(&self, quorum: u16) -> bool {
@@ -209,7 +266,9 @@ impl DvKey {
     /// must hold.
     pub fn attestation_leaf(&self, epoch: u64) -> Result<u32, String> {
         let leaf = self.layout.attestation_leaf(epoch)?;
-        if !self.signer.key().covers(leaf) {
+        if let Share::Local { signer, .. } = &self.share &&
+            !signer.key().covers(leaf)
+        {
             return Err(format!("the key has no leaf {leaf} for epoch {epoch}"));
         }
         Ok(leaf)
@@ -243,36 +302,66 @@ impl DvKey {
     }
 
     /// The round-1 shares of the attestation at `slot`, for QBFT rounds
-    /// 1..=`rounds`, round `r` at index `r - 1`.
+    /// 1..=`rounds`, round `r` at index `r - 1`. `None` when a remote signer
+    /// asks to try again later.
     pub fn attestation_shares(
         &self,
         validator_index: u64,
         slot: u64,
         rounds: u32,
-    ) -> Result<SharesEntry, String> {
+    ) -> Result<Option<SharesEntry>, String> {
         let epoch = slot / SLOTS_PER_EPOCH;
         let leaf = self.attestation_leaf(epoch)?;
-        self.votes().check_target(epoch)?;
-        let rounds = (1..=rounds)
+        let rounds = match &self.share {
+            Share::Local { .. } => self.local_shares(leaf, slot, rounds)?,
+            Share::Remote(_, client) => match client.reserve(&self.pubkey, slot, rounds) {
+                Ok(Reserved { leaf: reserved, shares }) => {
+                    if reserved != leaf {
+                        return Err(format!("the signer reserved leaf {reserved}, not {leaf}"));
+                    }
+                    let expected = N * self.quorums.len();
+                    if shares.len() != rounds as usize ||
+                        shares.iter().any(|share| share.len() != expected)
+                    {
+                        return Err("the signer's round-1 shares have the wrong shape".into());
+                    }
+                    shares
+                }
+                Err(RemoteError::NotYet) => return Ok(None),
+                Err(RemoteError::Failed(error)) => return Err(error),
+            },
+        };
+        Ok(Some(SharesEntry { validator_index, slot, leaf, rounds }))
+    }
+
+    fn local_shares(&self, leaf: u32, slot: u64, rounds: u32) -> Result<Vec<Vec<u8>>, String> {
+        let (signer, votes) = self.local().expect("a local share");
+        votes.check_target(slot / SLOTS_PER_EPOCH)?;
+        drop(votes);
+        (1..=rounds)
             .map(|round| {
                 let context = round1_context(&self.pubkey, DUTY_ATTESTATION, slot, round);
                 let mut shares = Vec::with_capacity(N * self.quorums.len());
                 for &quorum in &self.quorums {
-                    let share = self
-                        .signer
+                    let share = signer
                         .round1_share(leaf, &members(quorum), &context)
                         .map_err(|e| e.to_string())?;
                     shares.extend_from_slice(&share);
                 }
                 Ok(shares)
             })
-            .collect::<Result<_, String>>()?;
-        Ok(SharesEntry { validator_index, slot, leaf, rounds })
+            .collect()
     }
 
     /// Takes a leaf's commitment proof from a selections reply.
     pub fn add_proof(&self, leaf: u32, proof: &[u8]) -> Result<(), String> {
-        self.signer.add_proof(leaf, proof).map_err(|e| e.to_string())
+        match &self.share {
+            Share::Local { signer, .. } => signer.add_proof(leaf, proof).map_err(|e| e.to_string()),
+            Share::Remote(key, _) => {
+                key.add_proof(leaf, proof);
+                Ok(())
+            }
+        }
     }
 
     /// The partials of the attestation at `slot` over `signing_root`: every
@@ -294,25 +383,59 @@ impl DvKey {
         if let Some(quorum) = selection.quorums().iter().find(|&&q| !self.holds_quorum(q)) {
             return Err(format!("quorum {quorum} does not hold operator {}", self.operator));
         }
-        self.votes().record(source_epoch, epoch, signing_root)?;
+        let blocks = match &self.share {
+            Share::Local { .. } => {
+                self.local_blocks(epoch, source_epoch, signing_root, selection)?
+            }
+            Share::Remote(key, client) => {
+                let proof = key.proof(leaf);
+                let Opened { leaf: opened, blocks } = client.sign(
+                    &self.pubkey,
+                    slot,
+                    &selection.rho,
+                    proof.as_deref(),
+                    selection.quorums(),
+                )?;
+                if opened != leaf {
+                    return Err(format!("the signer opened leaf {opened}, not {leaf}"));
+                }
+                blocks
+            }
+        };
+        let Some((_, first)) = blocks.first() else { return Err("no quorum selected".into()) };
+        let chains = first.len() / N;
+        if blocks.iter().any(|(_, block)| block.len() != first.len() || block.len() % N != 0) {
+            return Err("the quorum blocks differ in size".into());
+        }
+        Ok(PartialBlocks { operator: self.operator as u8, leaf, chains, blocks: &blocks }.encode())
+    }
 
+    fn local_blocks(
+        &self,
+        epoch: u64,
+        source_epoch: u64,
+        signing_root: &[u8; 32],
+        selection: &DvSelection,
+    ) -> Result<Vec<(u16, Vec<u8>)>, String> {
+        let (signer, mut votes) = self.local().expect("a local share");
+        votes.record(source_epoch, epoch, signing_root)?;
+        drop(votes);
+
+        let leaf = selection.leaf;
         let root = padded_signing_root(signing_root);
         let mut blocks = Vec::with_capacity(selection.quorums().len());
         for &quorum in selection.quorums() {
-            let shares = self
-                .signer
+            let shares = signer
                 .round2_shares(leaf, &root, &members(quorum), &selection.rho)
                 .map_err(|error| match error {
-                StepError::NoCommitment(_) => {
-                    format!("no verified commitment for leaf {leaf} yet")
-                }
-                error => error.to_string(),
-            })?;
+                    StepError::NoCommitment(_) => {
+                        format!("no verified commitment for leaf {leaf} yet")
+                    }
+                    error => error.to_string(),
+                })?;
             blocks.push((quorum, shares));
         }
-        let Some((_, first)) = blocks.first() else { return Err("no quorum selected".into()) };
-        let chains = first.len() / N;
-        Ok(PartialBlocks { operator: self.operator as u8, leaf, chains, blocks: &blocks }.encode())
+        Ok(blocks)
     }
 }
 

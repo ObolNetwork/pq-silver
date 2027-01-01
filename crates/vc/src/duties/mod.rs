@@ -551,6 +551,7 @@ impl Duties {
             let signing_root = domains.signing_root(DOMAIN_BEACON_ATTESTER, slot, &data_root);
             let served = ServedData {
                 slot,
+                data: *data,
                 source_epoch: view.source_epoch(),
                 signing_root,
                 header: selections,

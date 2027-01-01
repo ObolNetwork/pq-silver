@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use silver_common::{
     SLOTS_PER_EPOCH,
-    ssz_view::{XMSSPubkey, padded_signing_root},
+    ssz_view::{ATTESTATION_DATA_SIZE, XMSSPubkey, padded_signing_root},
     vc_spine::SignPurpose,
 };
 
@@ -24,6 +24,7 @@ pub struct DvAttestations {
 /// One attestation data, as checked against the slot.
 pub struct ServedData<'a> {
     pub slot: u64,
+    pub data: [u8; ATTESTATION_DATA_SIZE],
     pub source_epoch: u64,
     pub signing_root: [u8; 32],
     pub header: Option<&'a [u8]>,
@@ -77,6 +78,7 @@ impl DvAttestations {
         signs: &mut SignRequests,
     ) -> Result<(), &'static str> {
         let selections = data.selections()?;
+        self.round1.keys().serve(data.slot, &data.data);
         let without_rho = self.request_partials(data, &selections, attesters, pubkey_of, signs);
         if without_rho > 0 {
             silver_log::warn!(

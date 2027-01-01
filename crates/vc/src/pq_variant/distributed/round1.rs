@@ -114,7 +114,8 @@ impl Round1Posts {
                 let Some(key) = self.keys.get(&pubkey) else { continue };
                 let rounds = self.keys.attester_rounds;
                 match key.attestation_shares(duty.validator_index, duty.slot, rounds) {
-                    Ok(entry) => {
+                    Ok(None) => {}
+                    Ok(Some(entry)) => {
                         posting.push(Posted {
                             pubkey,
                             validator_index: duty.validator_index,
@@ -171,7 +172,8 @@ impl Round1Posts {
             let epoch = duty_slot / SLOTS_PER_EPOCH;
             let Some(key) = self.keys.get(&pubkey) else { continue };
             match key.attestation_shares(validator_index, duty_slot, self.keys.attester_rounds) {
-                Ok(entry) => {
+                Ok(None) => {}
+                Ok(Some(entry)) => {
                     let leaf = entry.leaf;
                     posting.push(Posted { pubkey, validator_index, epoch, slot: duty_slot, leaf });
                     entries.push(entry);

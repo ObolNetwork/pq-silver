@@ -47,6 +47,7 @@ fn config(dir: &Path, init_leaf_records: bool) -> DvConfig {
         init_leaf_records,
         attester_rounds: 3,
         chain_id: 1,
+        remote: None,
     }
 }
 
@@ -216,7 +217,7 @@ fn round_two_refuses_a_bad_selection_and_a_second_root() {
     )
     .unwrap();
 
-    let entry = key.attestation_shares(7, slot, 3).unwrap();
+    let entry = key.attestation_shares(7, slot, 3).unwrap().unwrap();
     let context = round1_context(&key.pubkey, DUTY_ATTESTATION, slot, 1);
     let ours = entry.rounds[0][..N].try_into().unwrap();
     let theirs = others
@@ -285,7 +286,8 @@ impl Peers {
         let context = round1_context(&key.pubkey, DUTY_ATTESTATION, slot, 1);
         let share =
             |signer: &Signer| signer.round1_share(leaf, &members(QUORUM), &context).unwrap();
-        let shares = [share(&self.others[0]), share(&key.signer), share(&self.others[1])];
+        let Share::Local { signer, .. } = &key.share else { panic!("a local share") };
+        let shares = [share(&self.others[0]), share(signer), share(&self.others[1])];
         key.add_proof(leaf, &self.combiner.commitment_proof(leaf).unwrap()).unwrap();
         let rho = self.combiner.combine_round1(leaf, &members(QUORUM), &shares).unwrap();
         let mut quorums = [0; MAX_DV_QUORUMS];
