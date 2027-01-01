@@ -65,6 +65,10 @@ impl DvAttestations {
         self.round1.on_reply(id, body);
     }
 
+    pub fn repost(&mut self) {
+        self.round1.repost();
+    }
+
     pub fn on_failed(&mut self, id: RequestId, slot: u64) {
         self.round1.on_failed(id, slot);
     }

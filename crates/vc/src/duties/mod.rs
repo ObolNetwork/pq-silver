@@ -168,6 +168,11 @@ impl Duties {
                     self.payload_attestations.due(slot);
                 }
             }
+            BeaconEvent::Reopened => {
+                if let Some(distributed) = &mut self.distributed {
+                    distributed.repost();
+                }
+            }
             BeaconEvent::Head(head) => {
                 silver_log::debug!(slot = head.slot, block = %hex::encode(head.block), "head");
                 self.schedule.on_head(&head);

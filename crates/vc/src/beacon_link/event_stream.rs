@@ -32,12 +32,16 @@ pub enum ChainEvent {
     PayloadAvailable {
         slot: u64,
     },
+    /// The stream opened again after a drop: the node behind it may be a new
+    /// process that lost what it was sent before.
+    Reopened,
 }
 
 pub struct EventStream {
     sse: Sse,
     /// The refusal last logged, so a node that keeps refusing logs once.
     refused_with: Option<u16>,
+    dropped: bool,
 }
 
 impl EventStream {
@@ -54,7 +58,7 @@ impl EventStream {
             Some(host) => sse.connect_tls(net, host),
             None => sse.connect(net),
         }
-        Self { sse, refused_with: None }
+        Self { sse, refused_with: None, dropped: false }
     }
 
     pub fn on_event(&mut self, event: &NetworkEvent<'_>) -> bool {
@@ -68,10 +72,14 @@ impl EventStream {
         mut on_event: impl FnMut(ChainEvent),
     ) {
         let refused_with = &mut self.refused_with;
+        let dropped = &mut self.dropped;
         self.sse.drive(net, |event| match event {
             SseEvent::Open => {
                 *refused_with = None;
                 silver_log::info!(url, "event stream open");
+                if std::mem::take(dropped) {
+                    on_event(ChainEvent::Reopened);
+                }
             }
             SseEvent::Message { kind: "head", data } => match serde_json::from_slice(data) {
                 Ok(head) => on_event(ChainEvent::Head(head)),
@@ -87,6 +95,7 @@ impl EventStream {
             }
             SseEvent::Message { .. } => {}
             SseEvent::Gap => {
+                *dropped = true;
                 silver_log::warn!(url, "event stream dropped; its events until reopen are lost")
             }
             SseEvent::Status(status) => {

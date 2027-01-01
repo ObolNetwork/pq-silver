@@ -81,6 +81,8 @@ pub enum BeaconEvent<'a> {
     PayloadAvailable {
         slot: u64,
     },
+    /// The event stream reopened after a drop.
+    Reopened,
 }
 
 pub struct ValidatorIndices<'a>(pub(crate) &'a [u8]);

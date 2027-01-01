@@ -395,3 +395,32 @@ fn no_proof_is_refetched_after_the_duty_slot() {
     round1.on_reply(sent[0].0, br#"{"data":[]}"#);
     assert!(refetched(&mut round1, 35).is_empty(), "past the duty's slot");
 }
+
+#[test]
+fn a_reopened_middleware_gets_the_identical_entries_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = Arc::new(DvKeys::load(&config(dir.path(), true)).unwrap());
+    let mut round1 = Round1Posts::new(keys);
+
+    // Slot 52 posts epoch 1's duty (slot 36 is past, so only epoch 2's at 70).
+    let batch = post(&mut round1, 33, duty(70));
+    round1.on_reply(batch[0].0, &proof_reply(7, (1 << 24) + 1));
+    let next = post(&mut round1, 52, duty(70));
+    round1.on_reply(next[0].0, &proof_reply(7, (1 << 24) + 2));
+    assert!(refetched(&mut round1, 53).is_empty(), "nothing due");
+
+    // The middleware restarts: its event stream reopens. The next slot replays
+    // every duty still ahead, identical, at the slot its leaf is bound to.
+    round1.repost();
+    let sent = refetched(&mut round1, 53);
+    let [(_, entries)] = sent.as_slice() else { panic!("one replay: {sent:?}") };
+    assert_eq!(entries.len(), 1, "slot 36 is past: only the duty at 70");
+    assert_eq!(entries[0], next[0].1[0], "the identical entry");
+    assert!(refetched(&mut round1, 54).is_empty(), "once per reopen");
+
+    // A reorg moving the duty after the reopen still finds the leaf bound.
+    round1.repost();
+    assert!(
+        post(&mut round1, 55, duty(71)).iter().all(|(_, e)| e.iter().all(|e| e["slot"] == "70"))
+    );
+}

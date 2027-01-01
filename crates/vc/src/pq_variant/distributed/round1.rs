@@ -63,15 +63,28 @@ pub struct Round1Posts {
     epochs: HashMap<(XMSSPubkey, u64), Round1>,
     in_flight: Vec<InFlight>,
     retry_from: u64,
+    /// The middleware's event stream reopened: replay what it was sent.
+    repost: bool,
 }
 
 impl Round1Posts {
     pub fn new(keys: Arc<DvKeys>) -> Self {
-        Self { keys, epochs: HashMap::new(), in_flight: Vec::new(), retry_from: 0 }
+        Self { keys, epochs: HashMap::new(), in_flight: Vec::new(), retry_from: 0, repost: false }
     }
 
     pub fn keys(&self) -> &DvKeys {
         &self.keys
+    }
+
+    /// The middleware may be a new process holding none of the shares posted
+    /// to its predecessor: the next `post_due` replays the identical entry of
+    /// each duty still ahead, at the slot its leaf is bound to. The shares are
+    /// deterministic, so this releases nothing new; a refused or moved leaf
+    /// stays as it is.
+    pub fn repost(&mut self) {
+        self.repost = true;
+        self.in_flight.retain(|post| !post.batch);
+        self.retry_from = 0;
     }
 
     /// `epochs` are the current and next epoch with their fetched duties.
@@ -84,6 +97,15 @@ impl Round1Posts {
     ) {
         let current = slot / SLOTS_PER_EPOCH;
         self.epochs.retain(|&(_, epoch), _| epoch >= current);
+        if std::mem::take(&mut self.repost) {
+            let due: Vec<_> = self.reposts(slot);
+            silver_log::info!(
+                slot,
+                entries = due.len(),
+                "middleware event stream reopened: posting DV round-1 shares again"
+            );
+            self.replay(slot, due.into_iter(), requests);
+        }
         self.refetch_due(slot, requests);
         if self.in_flight.iter().any(|post| post.batch) || slot < self.retry_from {
             return;
@@ -191,6 +213,23 @@ impl Round1Posts {
         }
         let id = requests.dv_selections(&entries);
         self.in_flight.push(InFlight { id, batch: false, posted: posting });
+    }
+
+    /// Each posted duty still ahead of `slot`, at the slot its leaf is bound
+    /// to.
+    fn reposts(&self, slot: u64) -> Vec<(XMSSPubkey, u64, u64)> {
+        let mut due: Vec<_> = self
+            .epochs
+            .iter()
+            .filter_map(|(&(pubkey, _), round1)| match round1 {
+                Round1::Posted { slot: duty_slot, validator_index, .. } if *duty_slot >= slot => {
+                    Some((pubkey, *validator_index, *duty_slot))
+                }
+                _ => None,
+            })
+            .collect();
+        due.sort_by_key(|&(_, index, duty_slot)| (duty_slot, index));
+        due
     }
 
     /// A share without its leaf's proof asks again from the slot after its

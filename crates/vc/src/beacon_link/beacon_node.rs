@@ -252,6 +252,7 @@ fn drive_event_stream(
             on_event(match event {
                 ChainEvent::Head(head) => BeaconEvent::Head(head),
                 ChainEvent::PayloadAvailable { slot } => BeaconEvent::PayloadAvailable { slot },
+                ChainEvent::Reopened => BeaconEvent::Reopened,
             });
         }
     });
