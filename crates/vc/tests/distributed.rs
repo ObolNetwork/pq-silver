@@ -27,6 +27,7 @@ use silver_common::{
 use silver_config::Network;
 use silver_crypto_simd::xmss;
 use tlxmss::{
+    keystore::Origin,
     signer::Signature,
     steps::{Combiner, Mode, Signer},
     wots::{Digest, N},
@@ -446,12 +447,24 @@ fn run_in(dir: &Path, scenario: Scenario) -> Outcome {
             let keystore = PathBuf::from(format!("{FIXTURES}/keystore-{operator}.json"));
             (
                 operator,
-                Signer::open(&keystore, PASSWORD, &cache, &records, Mode::Provision).unwrap(),
+                Signer::open_expecting(
+                    &keystore,
+                    PASSWORD,
+                    &cache,
+                    &records,
+                    Origin::Dealer,
+                    Mode::Provision,
+                )
+                .unwrap(),
             )
         })
         .into();
-    let combiner =
-        Combiner::open(Path::new(&format!("{FIXTURES}/keystore-0.json")), &cache).unwrap();
+    let combiner = Combiner::open_expecting(
+        Path::new(&format!("{FIXTURES}/keystore-0.json")),
+        &cache,
+        Origin::Dealer,
+    )
+    .unwrap();
     let middleware = Arc::new(Mutex::new(Middleware {
         pubkey: unhex(&pubkey),
         combiner,

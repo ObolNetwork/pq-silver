@@ -122,7 +122,7 @@ flux-profiler = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c575
 keccak256 = { git = "https://github.com/leanEthereum/leanVM", tag = "bindings-v0.25.0" }
 lean_vrf = { git = "https://github.com/leanEthereum/leanVM", tag = "bindings-v0.25.0" }
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM", tag = "bindings-v0.25.0" }
-tlxmss = { git = "https://github.com/ObolNetwork/tlxmss", rev = "468f1798cdc719d568e7a8ea9806ee83d9a3fb46" }
+tlxmss = { git = "https://github.com/ObolNetwork/tlxmss", rev = "de94d563719100a734536ddcb6de87e599362dcb" }
 type-hash = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
 type-hash-derive = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
 

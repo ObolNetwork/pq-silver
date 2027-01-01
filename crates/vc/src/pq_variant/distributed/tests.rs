@@ -2,7 +2,10 @@ use std::{fs, path::Path, sync::Arc};
 
 use serde_json::{Value, json};
 use silver_common::vc_spine::{DvSelection, MAX_DV_QUORUMS};
-use tlxmss::steps::{Combiner, Mode, Signer};
+use tlxmss::{
+    keystore::Origin,
+    steps::{Combiner, Mode, Signer},
+};
 
 use super::*;
 use crate::{
@@ -43,6 +46,7 @@ fn config(dir: &Path, init_leaf_records: bool) -> DvConfig {
         records_dir: dir.join("data/dv"),
         init_leaf_records,
         attester_rounds: 3,
+        chain_id: 1,
     }
 }
 
@@ -50,7 +54,8 @@ fn other(dir: &Path, operator: usize) -> Signer {
     let keystore = PathBuf::from(format!("{FIXTURES}/keystore-{operator}.json"));
     let records = dir.join(format!("other-{operator}"));
     let cache = PathBuf::from(format!("{FIXTURES}/cache.ssz"));
-    Signer::open(&keystore, PASSWORD, &cache, &records, Mode::Provision).unwrap()
+    Signer::open_expecting(&keystore, PASSWORD, &cache, &records, Origin::Dealer, Mode::Provision)
+        .unwrap()
 }
 
 #[test]
@@ -68,6 +73,15 @@ fn a_keystore_of_another_layout_is_refused() {
     let config = config(dir.path(), true);
     edit_keystore(&config, |keystore| keystore["layout"] = json!("gasper-v0"));
     assert!(DvKeys::load(&config).err().unwrap().to_string().contains("orbit-v0"));
+}
+
+#[test]
+fn a_keystore_of_another_chain_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path(), true);
+    config.chain_id = 17000;
+    let error = DvKeys::load(&config).err().unwrap().to_string();
+    assert!(error.contains("chain_id 1"), "{error}");
 }
 
 #[test]
@@ -137,9 +151,10 @@ fn post(round1: &mut Round1Posts, slot: u64, next: AttesterDuty) -> Vec<(Request
 
 /// A selections reply carrying the commitment proof of `leaf`.
 fn proof_reply(validator_index: u64, leaf: u32) -> Vec<u8> {
-    let combiner = Combiner::open(
+    let combiner = Combiner::open_expecting(
         Path::new(&format!("{FIXTURES}/keystore-0.json")),
         Path::new(&format!("{FIXTURES}/cache.ssz")),
+        Origin::Dealer,
     )
     .unwrap();
     let proof = combiner.commitment_proof(leaf).unwrap();
@@ -194,9 +209,10 @@ fn round_two_refuses_a_bad_selection_and_a_second_root() {
     let (slot, epoch) = (36, 1);
     let leaf = key.attestation_leaf(epoch).unwrap();
     let others = [other(dir.path(), 0), other(dir.path(), 2)];
-    let combiner = Combiner::open(
+    let combiner = Combiner::open_expecting(
         Path::new(&format!("{FIXTURES}/keystore-0.json")),
         Path::new(&format!("{FIXTURES}/cache.ssz")),
+        Origin::Dealer,
     )
     .unwrap();
 
@@ -252,9 +268,10 @@ struct Peers {
 
 impl Peers {
     fn new(dir: &Path) -> Self {
-        let combiner = Combiner::open(
+        let combiner = Combiner::open_expecting(
             Path::new(&format!("{FIXTURES}/keystore-0.json")),
             Path::new(&format!("{FIXTURES}/cache.ssz")),
+            Origin::Dealer,
         )
         .unwrap();
         Self { others: [other(dir, 0), other(dir, 2)], combiner }

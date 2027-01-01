@@ -57,6 +57,8 @@ pub struct DvConfig {
     pub init_leaf_records: bool,
     /// K: QBFT rounds 1..=K ride on COMMITs. charon refuses any other count.
     pub attester_rounds: u32,
+    /// The network's `DEPOSIT_CHAIN_ID`, which every keystore must name.
+    pub chain_id: u64,
 }
 
 /// The shares, sorted by pubkey. Shared by the duty tile, which posts round 1
@@ -138,6 +140,12 @@ impl DvKey {
         })?;
         if keystore.layout.as_deref() != Some(ORBIT_V0) {
             return Err(format!("keystore layout {:?} is not {ORBIT_V0}", keystore.layout));
+        }
+        if u64::from(keystore.chain_id) != config.chain_id || keystore.role != 0 {
+            return Err(format!(
+                "keystore chain_id {} and role {} are not this network's {} and 0",
+                keystore.chain_id, keystore.role, config.chain_id
+            ));
         }
         // The keystore pins itself: charon checks the cluster lock, and this
         // client trusts what its own ceremony wrote. A keystore that differs

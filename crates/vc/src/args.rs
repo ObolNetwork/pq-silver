@@ -180,6 +180,7 @@ impl Args {
             records_dir: self.data_dir.join("dv"),
             init_leaf_records: self.init_leaf_records,
             attester_rounds: self.dv_attester_rounds,
+            chain_id: spec.deposit_chain_id,
         });
         Ok(Config {
             distributed,
@@ -346,6 +347,7 @@ mod tests {
         assert!(!distributed.init_leaf_records);
         assert_eq!(distributed.records_dir, std::path::Path::new("/data/dv"));
         assert_eq!(distributed.attester_rounds, 3);
+        assert_eq!(distributed.chain_id, 1);
         assert!(config(&[]).distributed.is_none());
     }
 
